@@ -3,10 +3,50 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {
+  clampBloomIntensity,
+  clampMotionBlurIntensity,
+  DEFAULT_BLOOM_INTENSITY,
+  DEFAULT_MOTION_BLUR_INTENSITY,
+} from './graphics';
 import type { CameraMode, GamePhase, GraphicsQuality } from './types';
 
 export const MOTION_BLUR_MIN_SPEED_MS = 3.5; // ~12.6 km/h activation threshold
 export const MOTION_BLUR_MAX_SPEED_MS = 19.5; // ~70.2 km/h aero sprint peak
+
+export interface BloomTargetParams {
+  enabled: boolean;
+  strength: number;
+  radius: number;
+  threshold: number;
+}
+
+/**
+ * Pure deterministic mapping from the user's Bloom Intensity slider (0..100%)
+ * to UnrealBloomPass parameters calibrated for linear HDR sky/sun/headlight glow
+ * without ever washing out the blue daylight sky.
+ */
+export function computeBloomParams(bloomIntensityPercent: number): BloomTargetParams {
+  const clamped = clampBloomIntensity(bloomIntensityPercent);
+  if (clamped <= 0) {
+    return {
+      enabled: false,
+      strength: 0,
+      radius: 0.42,
+      threshold: 0.9,
+    };
+  }
+  const norm = clamped / 100;
+  return {
+    enabled: true,
+    // Gentle non-linear curve gives fine control at low display contrast while allowing vivid glow near 100%
+    strength: Math.pow(norm, 1.15) * 0.95,
+    radius: 0.34 + norm * 0.24,
+    // Threshold stays cleanly above blue sky luminance (~0.24..0.63) so only sun, bright cloud crowns & lights bloom
+    threshold: 0.94 - norm * 0.14,
+  };
+}
 
 export interface MotionBlurTargetParams {
   /** Normalized speed-driven radial motion blur intensity (0..1) */
@@ -44,12 +84,14 @@ export function computeMotionBlurParams(
   steerAngle: number,
   cameraMode: CameraMode,
   phase: GamePhase,
-  maxSpeedMs = MOTION_BLUR_MAX_SPEED_MS
+  maxSpeedMs = MOTION_BLUR_MAX_SPEED_MS,
+  intensityPercent = 100
 ): MotionBlurTargetParams {
   const baseCenterY =
     cameraMode === 'cockpit' ? 0.56 : cameraMode === 'hood' ? 0.53 : 0.50;
+  const intensityScale = clampMotionBlurIntensity(intensityPercent) / 100;
 
-  if (phase === 'title') {
+  if (phase === 'title' || intensityScale <= 0) {
     return {
       strength: 0,
       centerX: 0.5,
@@ -69,12 +111,13 @@ export function computeMotionBlurParams(
     1
   );
 
-  // Smooth progressive ramp: tactile peripheral flow at cruise (35-45 km/h), intense rush at sprint (60-70 km/h)
-  const strength = Math.pow(norm, 1.55) * 0.92;
+  // Smooth progressive ramp tuned for tactile road/verge speed perception in cockpit & chase views
+  const cameraSpeedBoost = cameraMode === 'chase' ? 0.96 : 0.92;
+  const strength = clamp(Math.pow(norm, 1.55) * cameraSpeedBoost * intensityScale, 0, 1.0);
   const centerX = 0.5 - clamp(steerAngle * 0.14, -0.09, 0.09);
-  const turnShear = clamp(steerAngle, -0.6, 0.6) * norm * 0.26;
-  const chromaticAmount = smoothstep(0.32, 1.0, norm) * 0.0042;
-  const vignetteAmount = norm * norm * 0.16;
+  const turnShear = clamp(steerAngle, -0.6, 0.6) * norm * 0.26 * intensityScale;
+  const chromaticAmount = smoothstep(0.32, 1.0, norm) * 0.0042 * intensityScale;
+  const vignetteAmount = norm * norm * 0.14 * intensityScale;
   const cockpitProtect = cameraMode === 'cockpit' ? 1.0 : 0.0;
 
   return {
@@ -146,11 +189,14 @@ export const SpeedMotionBlurShader = {
       vec2 aspectDelta = vec2(delta.x * uAspect * 0.62, delta.y);
       float radialDist = length(aspectDelta);
 
-      // Sharp central focal ellipse protects road ahead & upcoming signage, ramping into strong peripheral blur
-      float edgeMask = smoothstep(0.15, 0.68, radialDist);
+      // Sharp central focal ellipse protects road ahead & upcoming signage, ramping into peripheral blur
+      float edgeMask = smoothstep(0.16, 0.68, radialDist);
 
-      // Emphasize ground-rush slightly in the lower peripheral road shoulders
-      float groundRush = 1.0 + smoothstep(uCenter.y, 0.0, vUv.y) * 0.38;
+      // Protect the open sky & clouds above the horizon so moving >14 km/h stays as crisp as stationary view
+      float skyClarityMask = 1.0 - smoothstep(uCenter.y + 0.015, uCenter.y + 0.18, vUv.y);
+
+      // Emphasize ground-rush along lower peripheral road shoulders, dry-stone walls, and verges
+      float groundRush = 1.0 + smoothstep(uCenter.y, 0.0, vUv.y) * 0.42;
 
       // Gently preserve the bottom-center bike computer & handlebar stem in first-person Rider view
       float cockpitZone =
@@ -158,7 +204,7 @@ export const SpeedMotionBlurShader = {
         smoothstep(0.32, 0.08, vUv.y);
       float protectFactor = 1.0 - cockpitZone * uCockpitProtect * 0.72;
 
-      float blurMask = edgeMask * groundRush * protectFactor;
+      float blurMask = edgeMask * groundRush * protectFactor * skyClarityMask;
 
       // Combine outward radial zoom vector with subtle tangential cornering shear
       vec2 radialDir = delta;
@@ -184,17 +230,17 @@ export const SpeedMotionBlurShader = {
 
       vec3 blurred = accum / max(totalWeight, 1e-4);
 
-      // Subtle peripheral chromatic dispersion at high aero sprint pace
-      if (uChromatic > 0.0001) {
-        vec2 caOffset = delta * uChromatic * edgeMask * protectFactor;
+      // Subtle peripheral chromatic dispersion along lower peripheral speed zone (never over sky)
+      if (uChromatic > 0.0001 && skyClarityMask > 0.01) {
+        vec2 caOffset = delta * uChromatic * edgeMask * protectFactor * skyClarityMask;
         float rChan = texture2D(tDiffuse, clamp(vUv + caOffset, vec2(0.001), vec2(0.999))).r;
         float bChan = texture2D(tDiffuse, clamp(vUv - caOffset, vec2(0.001), vec2(0.999))).b;
         blurred.r = mix(blurred.r, rChan, 0.42);
         blurred.b = mix(blurred.b, bChan, 0.42);
       }
 
-      // Subtle peripheral tunnel vignette to heighten sprint focus without darkening sky/foliage colors
-      float vig = 1.0 - smoothstep(0.38, 1.05, radialDist) * uVignette;
+      // Subtle lower-peripheral tunnel vignette to heighten sprint focus while keeping sky vivid and clear
+      float vig = 1.0 - smoothstep(0.42, 1.05, radialDist) * uVignette * skyClarityMask;
       blurred *= vig;
 
       gl_FragColor = vec4(blurred, baseColor.a);
@@ -216,7 +262,10 @@ export interface MotionBlurPostProcessor {
   setSize: (width: number, height: number, pixelRatio: number) => void;
   setQuality: (quality: GraphicsQuality) => void;
   setEnabled: (enabled: boolean) => void;
+  setMotionBlurIntensity: (intensityPercent: number) => void;
+  setBloomIntensity: (intensityPercent: number) => void;
   getCurrentStrength: () => number;
+  getBloomStrength: () => number;
   dispose: () => void;
 }
 
@@ -249,6 +298,17 @@ export function createMotionBlurPostProcessor(
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
 
+  // Half-resolution linear-HDR UnrealBloomPass for low GPU overhead and clean sun/light glow
+  const initialBloom = computeBloomParams(DEFAULT_BLOOM_INTENSITY);
+  const bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+    initialBloom.strength,
+    initialBloom.radius,
+    initialBloom.threshold
+  );
+  bloomPass.enabled = !isSoftwareGl && initialBloom.enabled;
+  composer.addPass(bloomPass);
+
   const blurPass = new ShaderPass(SpeedMotionBlurShader);
   blurPass.material.defines = {
     BLUR_SAMPLES:
@@ -262,6 +322,8 @@ export function createMotionBlurPostProcessor(
 
   // Smoothly damped uniform state (zero allocations in per-frame update)
   let enabled = true;
+  let motionBlurIntensity = DEFAULT_MOTION_BLUR_INTENSITY;
+  let bloomParams: BloomTargetParams = initialBloom;
   let curStrength = 0;
   let curCenterX = 0.5;
   let curCenterY = 0.56;
@@ -269,6 +331,15 @@ export function createMotionBlurPostProcessor(
   let curChromatic = 0;
   let curVignette = 0;
   let curCockpitProtect = 1.0;
+
+  function syncBloomPass() {
+    const active = !isSoftwareGl && bloomParams.enabled && bloomParams.strength > 0.001;
+    bloomPass.enabled = active;
+    bloomPass.strength = active ? bloomParams.strength : 0;
+    bloomPass.radius = bloomParams.radius;
+    bloomPass.threshold = bloomParams.threshold;
+  }
+  syncBloomPass();
 
   function applyUniforms(elapsedSeconds: number, aspect: number) {
     const u = blurPass.uniforms;
@@ -292,7 +363,7 @@ export function createMotionBlurPostProcessor(
       elapsedSeconds: number,
       aspect: number
     ) => {
-      if (!enabled) {
+      if (!enabled || motionBlurIntensity <= 0) {
         curStrength = 0;
         curTurnShear = 0;
         curChromatic = 0;
@@ -302,7 +373,14 @@ export function createMotionBlurPostProcessor(
         applyUniforms(elapsedSeconds, aspect);
         return;
       }
-      const target = computeMotionBlurParams(speedMs, steerAngle, cameraMode, phase);
+      const target = computeMotionBlurParams(
+        speedMs,
+        steerAngle,
+        cameraMode,
+        phase,
+        MOTION_BLUR_MAX_SPEED_MS,
+        motionBlurIntensity
+      );
       if (phase === 'title') {
         curStrength = 0;
         curCenterX = target.centerX;
@@ -326,9 +404,13 @@ export function createMotionBlurPostProcessor(
     },
 
     render: () => {
-      // Bypass offscreen render target + MSAA resolve + OutputPass whenever motion blur is inactive
-      // (title screen, standstill, slow cruise, or user-disabled) for maximum FPS on all GPUs.
-      if (!enabled || curStrength <= 0.003) {
+      const blurActive = enabled && motionBlurIntensity > 0 && curStrength > 0.003;
+      const bloomActive = bloomPass.enabled && bloomPass.strength > 0.001;
+      blurPass.enabled = blurActive;
+
+      // Bypass offscreen render target + MSAA resolve + OutputPass whenever both Bloom and
+      // Motion Blur are inactive for maximum FPS (visual output matches identically via sky tonemapping).
+      if (!blurActive && !bloomActive) {
         renderer.render(scene, camera);
       } else {
         composer.render();
@@ -338,6 +420,10 @@ export function createMotionBlurPostProcessor(
     setSize: (nextW: number, nextH: number, nextPixelRatio: number) => {
       composer.setPixelRatio(nextPixelRatio);
       composer.setSize(Math.max(1, nextW), Math.max(1, nextH));
+      bloomPass.setSize(
+        Math.max(1, Math.floor(nextW * 0.5)),
+        Math.max(1, Math.floor(nextH * 0.5))
+      );
     },
 
     setQuality: (quality: GraphicsQuality) => {
@@ -366,9 +452,25 @@ export function createMotionBlurPostProcessor(
       }
     },
 
+    setMotionBlurIntensity: (intensityPercent: number) => {
+      motionBlurIntensity = clampMotionBlurIntensity(intensityPercent);
+      if (motionBlurIntensity <= 0) {
+        curStrength = 0;
+        blurPass.enabled = false;
+      }
+    },
+
+    setBloomIntensity: (intensityPercent: number) => {
+      bloomParams = computeBloomParams(intensityPercent);
+      syncBloomPass();
+    },
+
     getCurrentStrength: () => curStrength,
 
+    getBloomStrength: () => (bloomPass.enabled ? bloomPass.strength : 0),
+
     dispose: () => {
+      bloomPass.dispose();
       blurPass.dispose();
       outputPass.dispose();
       renderPass.dispose();

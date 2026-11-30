@@ -1,5 +1,12 @@
 import * as THREE from 'three';
-import type { AtmosphereState, WeatherMode } from './types';
+import {
+  AdaptiveCloudLodController,
+  createVolumetricCloudTaaPipeline,
+  type CloudLodTelemetry,
+  type SharedCloudShaderUniforms,
+  type VolumetricCloudTaaPipeline,
+} from './cloudTaaLod';
+import type { AtmosphereState, GraphicsQuality, WeatherMode } from './types';
 
 export interface SkyCloudLayerParams {
   /** Continuous UV drift speed across the sky dome (units/sec) */
@@ -252,9 +259,230 @@ export function computeVolumetricCloudUniforms(
   };
 }
 
+export interface VolumetricCloudQualityConfig {
+  marchSteps: number;
+  lightSteps: number;
+}
+
+/**
+ * Pure quality-preset mapping for volumetric cloud raymarching step counts.
+ * Pairs with Interleaved Gradient Noise jitter and a pre-baked 3D FBM LUT so
+ * 6-10 steps stay smooth and fluffy at a fraction of procedural hash cost.
+ */
+export function getVolumetricCloudQualityConfig(
+  quality: GraphicsQuality
+): VolumetricCloudQualityConfig {
+  switch (quality) {
+    case 'low':
+      return { marchSteps: 6, lightSteps: 1 };
+    case 'medium':
+      return { marchSteps: 8, lightSteps: 2 };
+    case 'high':
+    default:
+      return { marchSteps: 10, lightSteps: 2 };
+  }
+}
+
+function hashLattice3D(x: number, y: number, z: number, seed: number): number {
+  let h =
+    Math.imul(x, 374761393) ^
+    Math.imul(y, 668265263) ^
+    Math.imul(z, 2147483647) ^
+    Math.imul(seed, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+interface PeriodicNoiseOctave {
+  period: number;
+  grid: Float32Array;
+  i0: Uint8Array;
+  i1: Uint8Array;
+  u: Float32Array;
+}
+
+function buildPeriodicOctave(size: number, period: number, seed: number): PeriodicNoiseOctave {
+  const grid = new Float32Array(period * period * period);
+  let idx = 0;
+  for (let z = 0; z < period; z++) {
+    for (let y = 0; y < period; y++) {
+      for (let x = 0; x < period; x++) {
+        grid[idx++] = hashLattice3D(x, y, z, seed);
+      }
+    }
+  }
+
+  const i0 = new Uint8Array(size);
+  const i1 = new Uint8Array(size);
+  const u = new Float32Array(size);
+  for (let k = 0; k < size; k++) {
+    const p = (k / size) * period;
+    const base = Math.floor(p) % period;
+    const f = p - Math.floor(p);
+    i0[k] = base;
+    i1[k] = (base + 1) % period;
+    // C2-continuous quintic fade eliminates cubic grid creases completely
+    u[k] = f * f * f * (f * (f * 6 - 15) + 10);
+  }
+
+  return { period, grid, i0, i1, u };
+}
+
+function fillPeriodicOctaveRow(
+  oct: PeriodicNoiseOctave,
+  size: number,
+  y: number,
+  z: number,
+  out: Float32Array
+): void {
+  const P = oct.period;
+  const g = oct.grid;
+  const i0 = oct.i0;
+  const i1 = oct.i1;
+  const u = oct.u;
+  const y0 = i0[y] * P;
+  const y1 = i1[y] * P;
+  const z0 = i0[z] * P * P;
+  const z1 = i1[z] * P * P;
+  const uy = u[y];
+  const uz = u[z];
+
+  const base00 = z0 + y0;
+  const base10 = z0 + y1;
+  const base01 = z1 + y0;
+  const base11 = z1 + y1;
+
+  for (let x = 0; x < size; x++) {
+    const x0 = i0[x];
+    const x1 = i1[x];
+    const ux = u[x];
+
+    const c000 = g[base00 + x0];
+    const nx00 = c000 + (g[base00 + x1] - c000) * ux;
+    const c010 = g[base10 + x0];
+    const nx10 = c010 + (g[base10 + x1] - c010) * ux;
+    const c001 = g[base01 + x0];
+    const nx01 = c001 + (g[base01 + x1] - c001) * ux;
+    const c011 = g[base11 + x0];
+    const nx11 = c011 + (g[base11 + x1] - c011) * ux;
+
+    const nxy0 = nx00 + (nx10 - nx00) * uy;
+    const nxy1 = nx01 + (nx11 - nx01) * uy;
+    out[x] = nxy0 + (nxy1 - nxy0) * uz;
+  }
+}
+
+/**
+ * Generates a deterministic, 100% seamlessly tileable 3D RGBA cloud noise volume:
+ * - R: 4-octave periodic 3D FBM cumulus base shape (periods 4, 8, 16, 32)
+ * - G: High-frequency fluffy cauliflower billow edge-erosion detail (periods 8, 16, 32)
+ * - B: Smooth low-frequency 3D domain-warp X offset (periods 2, 4)
+ * - A: Smooth low-frequency 3D domain-warp Z offset (periods 2, 4)
+ *
+ * Pre-baking this volume lets the GPU sample 4-octave FBM + detail + warp via hardware
+ * trilinear filtering instead of evaluating hundreds of procedural 3D hashes per pixel.
+ */
+export function generateCloudNoise3DData(size = 64): Uint8Array {
+  const octBase0 = buildPeriodicOctave(size, 4, 11);
+  const octBase1 = buildPeriodicOctave(size, 8, 23);
+  const octBase2 = buildPeriodicOctave(size, 16, 37);
+  const octBase3 = buildPeriodicOctave(size, 32, 53);
+
+  const octDetail0 = buildPeriodicOctave(size, 8, 67);
+  const octDetail1 = buildPeriodicOctave(size, 16, 79);
+  const octDetail2 = buildPeriodicOctave(size, 32, 89);
+
+  const octWarpX0 = buildPeriodicOctave(size, 2, 101);
+  const octWarpX1 = buildPeriodicOctave(size, 4, 113);
+  const octWarpZ0 = buildPeriodicOctave(size, 2, 131);
+  const octWarpZ1 = buildPeriodicOctave(size, 4, 149);
+
+  const r0 = new Float32Array(size);
+  const r1 = new Float32Array(size);
+  const r2 = new Float32Array(size);
+  const r3 = new Float32Array(size);
+  const d0Row = new Float32Array(size);
+  const d1Row = new Float32Array(size);
+  const d2Row = new Float32Array(size);
+  const wx0 = new Float32Array(size);
+  const wx1 = new Float32Array(size);
+  const wz0 = new Float32Array(size);
+  const wz1 = new Float32Array(size);
+
+  const data = new Uint8Array(size * size * size * 4);
+  let ptr = 0;
+
+  for (let z = 0; z < size; z++) {
+    for (let y = 0; y < size; y++) {
+      fillPeriodicOctaveRow(octBase0, size, y, z, r0);
+      fillPeriodicOctaveRow(octBase1, size, y, z, r1);
+      fillPeriodicOctaveRow(octBase2, size, y, z, r2);
+      fillPeriodicOctaveRow(octBase3, size, y, z, r3);
+
+      fillPeriodicOctaveRow(octDetail0, size, y, z, d0Row);
+      fillPeriodicOctaveRow(octDetail1, size, y, z, d1Row);
+      fillPeriodicOctaveRow(octDetail2, size, y, z, d2Row);
+
+      fillPeriodicOctaveRow(octWarpX0, size, y, z, wx0);
+      fillPeriodicOctaveRow(octWarpX1, size, y, z, wx1);
+      fillPeriodicOctaveRow(octWarpZ0, size, y, z, wz0);
+      fillPeriodicOctaveRow(octWarpZ1, size, y, z, wz1);
+
+      for (let x = 0; x < size; x++) {
+        // R: 4-octave sculpted cumulus FBM calibrated to match original threshold response
+        const fbmRaw = 0.52 * r0[x] + 0.26 * r1[x] + 0.13 * r2[x] + 0.09 * r3[x];
+        const fbm = Math.max(0, Math.min(1, 0.475 + (fbmRaw - 0.5) * 1.24));
+
+        // G: Fluffy rounded cauliflower billow detail for crisp volumetric cloud crowns
+        const billow0 = 1.0 - Math.abs(d0Row[x] * 2.0 - 1.0);
+        const detailRaw = 0.34 * billow0 + 0.40 * d1Row[x] + 0.26 * d2Row[x];
+        const detail = Math.max(0, Math.min(1, 0.5 + (detailRaw - 0.52) * 1.35));
+
+        // B & A: Smooth organic domain warp vectors (low-frequency macro churn)
+        const wx = 0.68 * wx0[x] + 0.32 * wx1[x];
+        const wz = 0.68 * wz0[x] + 0.32 * wz1[x];
+
+        data[ptr++] = (fbm * 255 + 0.5) | 0;
+        data[ptr++] = (detail * 255 + 0.5) | 0;
+        data[ptr++] = (Math.max(0, Math.min(1, wx)) * 255 + 0.5) | 0;
+        data[ptr++] = (Math.max(0, Math.min(1, wz)) * 255 + 0.5) | 0;
+      }
+    }
+  }
+
+  return data;
+}
+
+function createCloudNoise3DTexture(size = 64): THREE.Data3DTexture {
+  const data = generateCloudNoise3DData(size);
+  const tex = new THREE.Data3DTexture(data, size, size, size);
+  tex.format = THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapR = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.unpackAlignment = 1;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export interface SkyAndWeatherSystem {
   group: THREE.Group;
   setCloudsEnabled: (enabled: boolean) => void;
+  setQuality: (quality: GraphicsQuality) => void;
+  setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => void;
+  invalidateCloudHistory: () => void;
+  getCloudLodTelemetry: () => CloudLodTelemetry;
+  renderClouds: (
+    renderer: THREE.WebGLRenderer,
+    camera: THREE.PerspectiveCamera,
+    frameDeltaMs: number,
+    dtSec: number,
+    freezeLod?: boolean
+  ) => void;
   update: (
     dt: number,
     elapsed: number,
@@ -273,11 +501,17 @@ const SKY_VERT = /* glsl */ `
   varying vec3 vWorldDir;
   void main() {
     vWorldDir = normalize(position);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vec4 clipPos = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // Project onto exact far plane (z/w = 1.0) so hardware Early-Z skips every pixel
+    // occluded by terrain, mountains, trees, stone walls, road, and bicycle cockpit.
+    gl_Position = clipPos.xyww;
   }
 `;
 
 const SKY_FRAG = /* glsl */ `
+  uniform sampler2D uCloudTaaTex;
+  uniform vec2 uViewportInvSize;
+  uniform float uCloudsActive;
   uniform vec3 uZenith;
   uniform vec3 uMid;
   uniform vec3 uHorizon;
@@ -288,25 +522,7 @@ const SKY_FRAG = /* glsl */ `
   uniform float uMoonOpacity;
   uniform float uStarOpacity;
   uniform float uTime;
-  uniform float uDaylightFactor;
-  uniform float uCloudDrift;
-  uniform float uCloudMorph;
-  uniform float uCloudCoverage;
-  uniform float uCloudLayerOpacity;
-  uniform float uCloudDensity;
-  uniform float uCloudBase;
-  uniform float uCloudTop;
-  uniform float uCloudBillowScale;
-  uniform float uCloudTurbulence;
-  uniform float uCloudSilverLining;
-  uniform float uCirrusOpacity;
-  uniform float uTwilightWarmth;
-  uniform vec3 uTwilightTint;
-  uniform float uLightningFlash;
-  uniform float uStormFactor;
   uniform float uHotSunFactor;
-  uniform vec3 uCloudColorTop;
-  uniform vec3 uCloudColorBottom;
 
   varying vec3 vWorldDir;
 
@@ -316,132 +532,15 @@ const SKY_FRAG = /* glsl */ `
     return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
   }
 
-  float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-  }
-
-  float noise2D(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-  }
-
-  float noise3D(vec3 p) {
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    vec3 u = f * f * (3.0 - 2.0 * f);
-
-    float n000 = hash(i + vec3(0.0, 0.0, 0.0));
-    float n100 = hash(i + vec3(1.0, 0.0, 0.0));
-    float n010 = hash(i + vec3(0.0, 1.0, 0.0));
-    float n110 = hash(i + vec3(1.0, 1.0, 0.0));
-    float n001 = hash(i + vec3(0.0, 0.0, 1.0));
-    float n101 = hash(i + vec3(1.0, 0.0, 1.0));
-    float n011 = hash(i + vec3(0.0, 1.0, 1.0));
-    float n111 = hash(i + vec3(1.0, 1.0, 1.0));
-
-    float nx00 = mix(n000, n100, u.x);
-    float nx10 = mix(n010, n110, u.x);
-    float nx01 = mix(n001, n101, u.x);
-    float nx11 = mix(n011, n111, u.x);
-
-    float nxy0 = mix(nx00, nx10, u.y);
-    float nxy1 = mix(nx01, nx11, u.y);
-    return mix(nxy0, nxy1, u.z);
-  }
-
-  float fbm3D(vec3 p) {
-    float v = 0.0;
-    float amp = 0.52;
-    for (int i = 0; i < 4; i++) {
-      v += amp * noise3D(p);
-      // Mild rotation/offset per octave to avoid axial alignment artifacts
-      p = vec3(
-        p.x * 1.62 - p.z * 1.22 + 7.3,
-        p.y * 2.02 + 3.1,
-        p.x * 1.22 + p.z * 1.62 - 5.9
-      );
-      amp *= 0.48;
-    }
-    return v;
-  }
-
-  float cloudFbm2D(vec2 p) {
-    float v = 0.0;
-    float amp = 0.54;
-    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-    for (int i = 0; i < 3; i++) {
-      v += amp * noise2D(p);
-      p = rot * p * 2.08 + vec2(11.4, -6.7);
-      amp *= 0.47;
-    }
-    return v;
-  }
-
-  // Curved atmospheric shell distance along ray dir (origin at top of sphere radius R_EARTH)
-  float intersectSkyShell(float dirY, float shellHeight) {
-    const float R_EARTH = 56.0;
-    float b = R_EARTH * dirY;
-    float c = 2.0 * R_EARTH * shellHeight + shellHeight * shellHeight;
-    return -b + sqrt(max(0.0, b * b + c));
-  }
-
-  // Dual-lobe Henyey-Greenstein phase function for crisp silver linings & soft back-scatter
-  float hgPhase(float cosTheta, float g) {
-    float g2 = g * g;
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(0.08, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
-  }
-
-  // Volumetric 3D cumulus/stratocumulus density sampler
-  float sampleVolumetricCloud(vec3 p, float heightFrac) {
-    // Slow wind drift + gentle vertical/swirl morph evolution
-    vec3 advected = vec3(
-      p.x * uCloudBillowScale - uCloudDrift * 3.4,
-      p.y * 0.92 - uCloudMorph * 0.42,
-      p.z * uCloudBillowScale - uCloudDrift * 1.25
-    );
-
-    // Low-frequency macro billow field + domain warp for turbulent storm anvils
-    float warp = noise3D(advected * 0.48 + vec3(uCloudMorph * 0.35, 0.0, -uCloudMorph * 0.25));
-    vec3 warpedPos = advected + vec3(warp - 0.5, (warp - 0.5) * 0.4, 0.5 - warp) * (0.45 + uCloudTurbulence * 0.95);
-
-    float baseShape = fbm3D(warpedPos);
-
-    // Sculpted vertical cumulus height profile: flat cloud base, round cauliflower crowns
-    float bottomRamp = smoothstep(0.0, 0.20, heightFrac);
-    float topRamp = 1.0 - smoothstep(0.46 + uStormFactor * 0.22, 1.0, heightFrac);
-    float heightProfile = bottomRamp * topRamp;
-
-    // Coverage threshold shifts smoothly from sparse clear cumulus to dense overcast storm deck
-    float thresh = mix(0.69, 0.26, clamp(uCloudCoverage, 0.0, 1.0));
-    float density = smoothstep(thresh, thresh + 0.30, baseShape) * heightProfile;
-
-    // High-frequency billow edge erosion (stronger near cloud tops for fluffy 3D cauliflower silhouettes)
-    if (density > 0.002) {
-      float detail = noise3D(warpedPos * 2.65 + vec3(0.0, -uCloudMorph * 0.7, 0.0));
-      float erosion = mix(0.16, 0.36, heightFrac) * (1.0 - uStormFactor * 0.22);
-      density = max(0.0, density - (1.0 - detail) * erosion);
-    }
-
-    return density;
-  }
-
   void main() {
     vec3 dir = normalize(vWorldDir);
     float h = clamp(dir.y, 0.0, 1.0);
 
-    // 1. Three-band stylized sky gradient matching the bright cerulean references
+    // 1. Native full-resolution three-band stylized sky gradient
     vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.28, h));
     col = mix(col, uZenith, smoothstep(0.24, 0.85, h));
 
-    // 2. Sun halo + disk (with scorching summer solar corona on hot sunny days)
+    // 2. Native full-resolution sun halo + crisp solar disk + hot summer corona
     vec3 sunN = normalize(uSunDir);
     float sunDot = max(dot(dir, sunN), 0.0);
     float sunGlow = pow(sunDot, 8.0) * (0.38 + uHotSunFactor * 0.24) + pow(sunDot, 64.0) * (0.65 + uHotSunFactor * 0.55);
@@ -460,20 +559,21 @@ const SKY_FRAG = /* glsl */ `
     // Subtle warm shimmering heat-haze band right above the horizon on hot sunny afternoons
     if (uHotSunFactor > 0.01 && dir.y > -0.02 && dir.y < 0.14) {
       float band = (1.0 - smoothstep(0.0, 0.12, abs(dir.y - 0.012))) * smoothstep(-0.02, 0.015, dir.y);
-      float shimmerWave = sin(dir.x * 46.0 + dir.z * 38.0 + uTime * 5.2 + noise2D(dir.xz * 18.0 + vec2(0.0, -uTime * 1.4)) * 4.5);
+      float hazeN = 0.5 + 0.5 * sin(dir.x * 19.0 - uTime * 1.4) * cos(dir.z * 17.0 + uTime * 1.1);
+      float shimmerWave = sin(dir.x * 46.0 + dir.z * 38.0 + uTime * 5.2 + hazeN * 4.5);
       float shimmer = (0.62 + 0.38 * shimmerWave) * band * uHotSunFactor;
       vec3 heatGlow = mix(vec3(0.96, 0.94, 0.84), vec3(1.0, 0.93, 0.74), pow(sunDot, 2.0));
       col = mix(col, heatGlow, shimmer * 0.26);
     }
 
-    // 3. Moon halo + crisp full disk
+    // 3. Native full-resolution moon halo + crisp full disk
     vec3 moonN = normalize(uMoonDir);
     float moonDot = max(dot(dir, moonN), 0.0);
     float moonGlow = pow(moonDot, 16.0) * 0.22;
     float moonDisk = smoothstep(0.9985, 0.9994, moonDot);
     col += vec3(0.84, 0.90, 1.0) * (moonGlow + moonDisk * 1.15) * uMoonOpacity;
 
-    // 4. Procedural twinkling stars in upper night sky (rendered behind volumetric clouds so clouds naturally occlude them)
+    // 4. Native full-resolution twinkling stars (rendered behind clouds so clouds occlude them cleanly)
     if (uStarOpacity > 0.01 && dir.y > 0.08) {
       vec3 grid = dir * 130.0;
       vec3 cell = floor(grid);
@@ -488,124 +588,20 @@ const SKY_FRAG = /* glsl */ `
       }
     }
 
-    // 5. High-altitude wispy cirrus veil (subtle depth layer above main volumetric cumulus deck)
-    if (dir.y > 0.02 && uCirrusOpacity > 0.01 && uCloudLayerOpacity > 0.01) {
-      float cirrusDist = intersectSkyShell(dir.y, uCloudTop + 1.15);
-      vec2 cirrusUv = (dir.xz * cirrusDist) * 0.14 - vec2(uCloudDrift * 1.15, uCloudDrift * 0.42);
-      float cWarp = noise2D(cirrusUv * 1.4 + vec2(2.3, -1.7)) * 0.45;
-      float cRaw = cloudFbm2D(cirrusUv + vec2(cWarp, -cWarp * 0.6));
-      float cirrusMask = smoothstep(0.58, 0.86, cRaw) * smoothstep(0.02, 0.18, dir.y);
-      vec3 cirrusCol = mix(uCloudColorTop, uTwilightTint, uTwilightWarmth * 0.42);
-      cirrusCol += uSunColor * pow(sunDot, 6.0) * 0.28 * uSunOpacity;
-      col = mix(col, cirrusCol, clamp(cirrusMask * uCirrusOpacity * (0.45 + uCloudLayerOpacity * 0.55), 0.0, 0.45));
+    // 5. Composite temporally upsampled (TAA) premultiplied volumetric clouds in a single lookup
+    if (uCloudsActive > 0.5 && dir.y > 0.004) {
+      vec2 screenUv = clamp(gl_FragCoord.xy * uViewportInvSize, vec2(0.001), vec2(0.999));
+      vec4 cloudSample = texture2D(uCloudTaaTex, screenUv);
+      col = col * (1.0 - clamp(cloudSample.a, 0.0, 1.0)) + cloudSample.rgb;
     }
 
-    // 6. Procedural Volumetric Raymarched Clouds (curved spherical shell, Beer-Lambert + Powder + HG scattering)
-    if (dir.y > 0.004 && uCloudCoverage > 0.01 && uCloudLayerOpacity > 0.01) {
-      float tStart = intersectSkyShell(dir.y, uCloudBase);
-      float tEnd = intersectSkyShell(dir.y, uCloudTop);
-      // Cap horizon grazing march span so distant clouds remain crisp & fast
-      float marchSpan = min(tEnd - tStart, 18.0);
-      const int STEPS = 12;
-      float stepSize = marchSpan / float(STEPS);
-
-      // Per-pixel jitter removes slice banding cleanly
-      float jitter = hash21(gl_FragCoord.xy + fract(uTime * 0.07) * 37.0);
-      float t = tStart + stepSize * jitter;
-
-      // Primary volumetric light source transitions seamlessly between sun (day/dawn/dusk) and moon (night)
-      float useSun = clamp(uDaylightFactor * 1.45 + uTwilightWarmth * 0.65, 0.0, 1.0);
-      vec3 lightDir = normalize(mix(moonN, sunN, useSun));
-      if (lightDir.y < 0.04) {
-        lightDir = normalize(vec3(lightDir.x, 0.08, lightDir.z));
-      }
-      float cosTheta = dot(dir, lightDir);
-      float phase = mix(hgPhase(cosTheta, 0.62), hgPhase(cosTheta, -0.22), 0.34);
-      float phaseBoost = 0.72 + phase * (1.15 * uCloudSilverLining);
-
-      // Direct light color adapts across day, amber dawn, coral-pink dusk, and silver-blue moonlit night
-      vec3 moonLightCol = vec3(0.62, 0.74, 0.95) * (0.38 + uMoonOpacity * 0.48);
-      vec3 sunLightCol = mix(uSunColor, uTwilightTint * 1.25, uTwilightWarmth * 0.55);
-      vec3 directCol = mix(moonLightCol, sunLightCol, useSun);
-
-      // Ambient top/bottom cloud palette with warm dawn/dusk underbelly glow
-      vec3 ambBottom = mix(uCloudColorBottom, uTwilightTint * 0.78, uTwilightWarmth * 0.48);
-      vec3 ambTop = mix(uCloudColorTop, mix(uCloudColorTop, uTwilightTint * 1.15, 0.45), uTwilightWarmth * 0.5);
-
-      vec3 accumLight = vec3(0.0);
-      float transmittance = 1.0;
-      float slabThickness = max(0.25, uCloudTop - uCloudBase);
-
-      for (int i = 0; i < STEPS; i++) {
-        vec3 samplePos = dir * t;
-        // Curved shell altitude above ground
-        const float R_EARTH = 56.0;
-        vec3 fromCenter = samplePos + vec3(0.0, R_EARTH, 0.0);
-        float alt = length(fromCenter) - R_EARTH;
-        float hFrac = clamp((alt - uCloudBase) / slabThickness, 0.0, 1.0);
-
-        float dens = sampleVolumetricCloud(samplePos, hFrac);
-        if (dens > 0.002) {
-          // 3-step directional light march for genuine volumetric self-shadowing & bright silver edges
-          float lightOpticalDepth = 0.0;
-          float lStep = slabThickness * 0.24;
-          for (int j = 1; j <= 3; j++) {
-            vec3 lPos = samplePos + lightDir * (lStep * float(j));
-            float lAlt = length(lPos + vec3(0.0, R_EARTH, 0.0)) - R_EARTH;
-            float lHFrac = clamp((lAlt - uCloudBase) / slabThickness, 0.0, 1.0);
-            if (lHFrac >= 0.0 && lHFrac <= 1.0) {
-              lightOpticalDepth += sampleVolumetricCloud(lPos, lHFrac) * lStep;
-            }
-          }
-
-          float extinction = lightOpticalDepth * uCloudDensity * 1.45;
-          float beer = exp(-extinction);
-          // Powder sugar effect deepens shadowed creases & lifts sunlit billows
-          float powder = 1.0 - exp(-extinction * 2.15);
-          float directEnergy = mix(beer, beer * (0.48 + 0.92 * powder), 0.55) * phaseBoost;
-
-          // Multi-scattering floor keeps clouds airy & stylized rather than pitch-black charcoal
-          float heightAmbient = smoothstep(0.05, 0.88, hFrac);
-          vec3 ambientSample = mix(ambBottom, ambTop, heightAmbient);
-
-          // Direct sunlit / moonlit crown + warm twilight under-illumination
-          vec3 litSample = ambientSample * (0.64 + 0.36 * heightAmbient)
-            + directCol * directEnergy * (0.58 + 0.48 * useSun) * (1.0 - uStormFactor * 0.36);
-
-          // Dramatic internal storm lightning glow inside dense thunderhead cores
-          if (uLightningFlash > 0.01) {
-            float coreGlow = smoothstep(0.15, 0.65, dens) * (1.0 - hFrac * 0.45);
-            litSample += vec3(0.76, 0.87, 1.0) * coreGlow * uLightningFlash * 2.4;
-          }
-
-          // Beer-Lambert step integration
-          float sigma = dens * uCloudDensity * stepSize * 0.72;
-          float stepAlpha = 1.0 - exp(-sigma);
-          accumLight += transmittance * litSample * stepAlpha;
-          transmittance *= (1.0 - stepAlpha);
-
-          if (transmittance < 0.025) {
-            transmittance = 0.025;
-            break;
-          }
-        }
-        t += stepSize;
-      }
-
-      float cloudAlpha = (1.0 - transmittance);
-      if (cloudAlpha > 0.002) {
-        // Soft aerial perspective horizon dissolve so distant volumetric clouds blend into horizon mist
-        float horizonFade = smoothstep(0.006, 0.135, dir.y);
-        float distMist = smoothstep(14.0, 34.0, tStart);
-        vec3 cloudFinal = accumLight / max(cloudAlpha, 0.001);
-        cloudFinal = mix(cloudFinal, uHorizon, distMist * 0.62);
-
-        float finalBlend = clamp(cloudAlpha * horizonFade * clamp(uCloudLayerOpacity * 1.35 + 0.25, 0.0, 1.0), 0.0, 0.98);
-        col = mix(col, cloudFinal, finalBlend);
-      }
-    }
-
-    gl_FragColor = vec4(col, 1.0);
+    // Convert sRGB-authored sky + cloud radiance to calibrated scene-linear HDR space so
+    // direct rendering (stationary) and EffectComposer/Bloom/MotionBlur (moving) pass
+    // through the exact same ACES tone mapping + sRGB encoding with zero washout or fogging.
+    vec3 linearCol = pow(max(col, vec3(0.0)), vec3(2.2)) * 0.88;
+    gl_FragColor = vec4(linearCol, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -723,22 +719,32 @@ function createMountainRing(): { mesh: THREE.Mesh; mat: THREE.MeshStandardMateri
   return { mesh, mat };
 }
 
-export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
+export function createSkyAndWeatherSystem(
+  initialQuality: GraphicsQuality = 'high',
+  renderer?: THREE.WebGLRenderer,
+  initialDrawingWidth = 1280,
+  initialDrawingHeight = 720,
+  isSoftwareGl = false
+): SkyAndWeatherSystem {
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  // 1. Custom GLSL Procedural Volumetric Cloud Sky Dome
-  const skyUniforms = {
-    uZenith: { value: new THREE.Color(0x1f8ff2) },
-    uMid: { value: new THREE.Color(0x5cc7fc) },
+  // 1. Pre-baked Seamless 3D Cloud Noise LUT + Low-Res TAA Upsampling + Adaptive Frame-Time LOD
+  const cloudNoise3DTex = createCloudNoise3DTexture(64);
+  disposables.push(cloudNoise3DTex);
+
+  let currentQuality: GraphicsQuality = initialQuality;
+  const lodController = new AdaptiveCloudLodController(isSoftwareGl);
+  const _drawSize = new THREE.Vector2(initialDrawingWidth, initialDrawingHeight);
+
+  const sharedCloudUniforms: SharedCloudShaderUniforms = {
+    uCloudNoise3D: { value: cloudNoise3DTex },
     uHorizon: { value: new THREE.Color(0xc2ebfc) },
     uSunDir: { value: new THREE.Vector3(0.4, 0.75, -0.5) },
     uSunColor: { value: new THREE.Color(0xfff5d8) },
     uSunOpacity: { value: 1.0 },
     uMoonDir: { value: new THREE.Vector3(-0.4, 0.5, 0.5) },
     uMoonOpacity: { value: 0.0 },
-    uStarOpacity: { value: 0.0 },
-    uTime: { value: 0 },
     uDaylightFactor: { value: 1.0 },
     uCloudDrift: { value: 0 },
     uCloudMorph: { value: 0 },
@@ -755,13 +761,50 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
     uTwilightTint: { value: new THREE.Color(0xffa65c) },
     uLightningFlash: { value: 0.0 },
     uStormFactor: { value: 0.0 },
-    uHotSunFactor: { value: 0.0 },
     uCloudColorTop: { value: new THREE.Color(0xffffff) },
     uCloudColorBottom: { value: new THREE.Color(0xbcd0ea) },
+  };
+
+  let taaPipeline: VolumetricCloudTaaPipeline | null = null;
+  if (renderer) {
+    renderer.getDrawingBufferSize(_drawSize);
+    taaPipeline = createVolumetricCloudTaaPipeline(
+      renderer,
+      sharedCloudUniforms,
+      Math.max(2, _drawSize.x || initialDrawingWidth),
+      Math.max(2, _drawSize.y || initialDrawingHeight),
+      initialQuality
+    );
+    disposables.push(taaPipeline);
+  }
+
+  const skyUniforms = {
+    uCloudTaaTex: { value: taaPipeline ? taaPipeline.getTexture() : null },
+    uViewportInvSize: {
+      value: new THREE.Vector2(
+        1 / Math.max(1, _drawSize.x || initialDrawingWidth),
+        1 / Math.max(1, _drawSize.y || initialDrawingHeight)
+      ),
+    },
+    uCloudsActive: { value: 0.0 },
+    uZenith: { value: new THREE.Color(0x1f8ff2) },
+    uMid: { value: new THREE.Color(0x5cc7fc) },
+    uHorizon: sharedCloudUniforms.uHorizon,
+    uSunDir: sharedCloudUniforms.uSunDir,
+    uSunColor: sharedCloudUniforms.uSunColor,
+    uSunOpacity: sharedCloudUniforms.uSunOpacity,
+    uMoonDir: sharedCloudUniforms.uMoonDir,
+    uMoonOpacity: sharedCloudUniforms.uMoonOpacity,
+    uStarOpacity: { value: 0.0 },
+    uTime: { value: 0 },
+    uHotSunFactor: { value: 0.0 },
   };
   let cloudDriftPhase = 0;
   let cloudMorphPhase = 0;
   let cloudsEnabled = true;
+  let lastWeather: WeatherMode | undefined;
+  let lastTimeOfDay: number | undefined;
+  let lastLightningFlash = 0;
 
   const skyGeo = new THREE.SphereGeometry(920, 32, 20);
   const skyMat = new THREE.ShaderMaterial({
@@ -769,11 +812,17 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
     fragmentShader: SKY_FRAG,
     uniforms: skyUniforms,
     side: THREE.BackSide,
+    depthTest: true,
     depthWrite: false,
+    depthFunc: THREE.LessEqualDepth,
     fog: false,
+    toneMapped: true,
   });
   const skyMesh = new THREE.Mesh(skyGeo, skyMat);
   skyMesh.frustumCulled = false;
+  // Render LAST in the opaque pass so terrain, mountains, trees, walls & bike write depth first,
+  // enabling Hardware Early-Z to skip sky & cloud compositing on all occluded pixels.
+  skyMesh.renderOrder = 1000;
   group.add(skyMesh);
   disposables.push(skyGeo, skyMat);
 
@@ -842,6 +891,8 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
       float intensity = (coreLine * tailFade + softGlow * tailFade * 0.65 + headSpark * 2.2) * uAlpha;
       if (intensity < 0.004) discard;
       gl_FragColor = vec4(col * intensity, clamp(intensity, 0.0, 1.0));
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
     }
   `;
 
@@ -982,6 +1033,19 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
     cloudDriftPhase += dt * skyCloudParams.driftSpeed;
     cloudMorphPhase += dt * volCloud.morphSpeed;
 
+    // Reset temporal cloud history cleanly when weather switches or time of day is scrubbed abruptly
+    if (
+      lastWeather !== weather ||
+      (timeOfDay !== undefined &&
+        lastTimeOfDay !== undefined &&
+        Math.min(Math.abs(timeOfDay - lastTimeOfDay), 24 - Math.abs(timeOfDay - lastTimeOfDay)) > 0.25)
+    ) {
+      taaPipeline?.invalidateHistory();
+    }
+    lastWeather = weather;
+    lastTimeOfDay = timeOfDay;
+    lastLightningFlash = lightningFlash;
+
     skyUniforms.uZenith.value.setRGB(atmo.skyZenith.r, atmo.skyZenith.g, atmo.skyZenith.b);
     skyUniforms.uMid.value.setRGB(atmo.skyMid.r, atmo.skyMid.g, atmo.skyMid.b);
     skyUniforms.uHorizon.value.setRGB(atmo.skyHorizon.r, atmo.skyHorizon.g, atmo.skyHorizon.b);
@@ -992,34 +1056,35 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
     skyUniforms.uMoonOpacity.value = atmo.moonDiskOpacity;
     skyUniforms.uStarOpacity.value = atmo.starOpacity;
     skyUniforms.uTime.value = elapsed;
-    skyUniforms.uDaylightFactor.value = atmo.daylightFactor;
-    skyUniforms.uCloudDrift.value = cloudDriftPhase;
-    skyUniforms.uCloudMorph.value = cloudMorphPhase;
-    skyUniforms.uCloudCoverage.value = cloudsEnabled ? volCloud.coverage : 0;
-    skyUniforms.uCloudLayerOpacity.value = cloudsEnabled ? skyCloudParams.layerOpacity : 0;
-    skyUniforms.uCloudDensity.value = volCloud.density;
-    skyUniforms.uCloudBase.value = volCloud.altitudeBase;
-    skyUniforms.uCloudTop.value = volCloud.altitudeTop;
-    skyUniforms.uCloudBillowScale.value = volCloud.billowScale;
-    skyUniforms.uCloudTurbulence.value = volCloud.turbulence;
-    skyUniforms.uCloudSilverLining.value = volCloud.silverLining;
-    skyUniforms.uCirrusOpacity.value = cloudsEnabled ? volCloud.cirrusOpacity : 0;
-    skyUniforms.uTwilightWarmth.value = volCloud.twilightWarmth;
-    skyUniforms.uTwilightTint.value.setRGB(
+    skyUniforms.uHotSunFactor.value =
+      weather === 'sunny' ? THREE.MathUtils.clamp((atmo.daylightFactor - 0.32) / 0.55, 0, 1) : 0;
+
+    sharedCloudUniforms.uDaylightFactor.value = atmo.daylightFactor;
+    sharedCloudUniforms.uCloudDrift.value = cloudDriftPhase;
+    sharedCloudUniforms.uCloudMorph.value = cloudMorphPhase;
+    sharedCloudUniforms.uCloudCoverage.value = cloudsEnabled ? volCloud.coverage : 0;
+    sharedCloudUniforms.uCloudLayerOpacity.value = cloudsEnabled ? skyCloudParams.layerOpacity : 0;
+    sharedCloudUniforms.uCloudDensity.value = volCloud.density;
+    sharedCloudUniforms.uCloudBase.value = volCloud.altitudeBase;
+    sharedCloudUniforms.uCloudTop.value = volCloud.altitudeTop;
+    sharedCloudUniforms.uCloudBillowScale.value = volCloud.billowScale;
+    sharedCloudUniforms.uCloudTurbulence.value = volCloud.turbulence;
+    sharedCloudUniforms.uCloudSilverLining.value = volCloud.silverLining;
+    sharedCloudUniforms.uCirrusOpacity.value = cloudsEnabled ? volCloud.cirrusOpacity : 0;
+    sharedCloudUniforms.uTwilightWarmth.value = volCloud.twilightWarmth;
+    sharedCloudUniforms.uTwilightTint.value.setRGB(
       volCloud.twilightTint.r,
       volCloud.twilightTint.g,
       volCloud.twilightTint.b
     );
-    skyUniforms.uLightningFlash.value = volCloud.lightningGlow;
-    skyUniforms.uStormFactor.value = skyCloudParams.stormIntensity;
-    skyUniforms.uHotSunFactor.value =
-      weather === 'sunny' ? THREE.MathUtils.clamp((atmo.daylightFactor - 0.32) / 0.55, 0, 1) : 0;
-    skyUniforms.uCloudColorTop.value.setRGB(
+    sharedCloudUniforms.uLightningFlash.value = volCloud.lightningGlow;
+    sharedCloudUniforms.uStormFactor.value = skyCloudParams.stormIntensity;
+    sharedCloudUniforms.uCloudColorTop.value.setRGB(
       atmo.cloudColorTop.r,
       atmo.cloudColorTop.g,
       atmo.cloudColorTop.b
     );
-    skyUniforms.uCloudColorBottom.value.setRGB(
+    sharedCloudUniforms.uCloudColorBottom.value.setRGB(
       atmo.cloudColorBottom.r,
       atmo.cloudColorBottom.g,
       atmo.cloudColorBottom.b
@@ -1135,12 +1200,78 @@ export function createSkyAndWeatherSystem(): SkyAndWeatherSystem {
   return {
     group,
     setCloudsEnabled: (enabled: boolean) => {
+      const prev = cloudsEnabled;
       cloudsEnabled = enabled;
       if (!enabled) {
-        skyUniforms.uCloudCoverage.value = 0;
-        skyUniforms.uCloudLayerOpacity.value = 0;
-        skyUniforms.uCirrusOpacity.value = 0;
+        sharedCloudUniforms.uCloudCoverage.value = 0;
+        sharedCloudUniforms.uCloudLayerOpacity.value = 0;
+        sharedCloudUniforms.uCirrusOpacity.value = 0;
+        skyUniforms.uCloudsActive.value = 0;
+        taaPipeline?.invalidateHistory();
+      } else if (!prev) {
+        taaPipeline?.invalidateHistory();
       }
+    },
+    setQuality: (quality: GraphicsQuality) => {
+      if (currentQuality !== quality) {
+        currentQuality = quality;
+        taaPipeline?.invalidateHistory();
+      }
+    },
+    setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => {
+      const w = Math.max(2, Math.floor(drawingBufferWidth));
+      const h = Math.max(2, Math.floor(drawingBufferHeight));
+      skyUniforms.uViewportInvSize.value.set(1 / w, 1 / h);
+      taaPipeline?.setSize(w, h);
+    },
+    invalidateCloudHistory: () => {
+      taaPipeline?.invalidateHistory();
+    },
+    getCloudLodTelemetry: () => lodController.getTelemetry(currentQuality),
+    renderClouds: (
+      ren: THREE.WebGLRenderer,
+      camera: THREE.PerspectiveCamera,
+      frameDeltaMs: number,
+      dtSec: number,
+      freezeLod = false
+    ) => {
+      if (!taaPipeline) {
+        skyUniforms.uCloudsActive.value = 0;
+        return;
+      }
+      ren.getDrawingBufferSize(_drawSize);
+      const drawW = Math.max(2, _drawSize.x);
+      const drawH = Math.max(2, _drawSize.y);
+      skyUniforms.uViewportInvSize.value.set(1 / drawW, 1 / drawH);
+      taaPipeline.setSize(drawW, drawH);
+
+      const lodSettings = lodController.update(
+        frameDeltaMs,
+        dtSec,
+        currentQuality,
+        freezeLod
+      );
+      const cloudsActive =
+        cloudsEnabled &&
+        sharedCloudUniforms.uCloudLayerOpacity.value > 0.01 &&
+        (sharedCloudUniforms.uCloudCoverage.value > 0.01 ||
+          sharedCloudUniforms.uCirrusOpacity.value > 0.01);
+
+      if (!cloudsActive) {
+        skyUniforms.uCloudsActive.value = 0;
+        taaPipeline.render(ren, camera, false, lodSettings, lastLightningFlash);
+        return;
+      }
+
+      const resolvedTex = taaPipeline.render(
+        ren,
+        camera,
+        true,
+        lodSettings,
+        lastLightningFlash
+      );
+      skyUniforms.uCloudTaaTex.value = resolvedTex;
+      skyUniforms.uCloudsActive.value = 1.0;
     },
     update,
     dispose: () => {

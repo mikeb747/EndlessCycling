@@ -14,9 +14,19 @@ export const MIN_FOV = 50;
 export const MAX_FOV = 105;
 export const DEFAULT_FOV = 70;
 
+export const MIN_MOTION_BLUR_INTENSITY = 0;
+export const MAX_MOTION_BLUR_INTENSITY = 100;
+export const DEFAULT_MOTION_BLUR_INTENSITY = 65;
+
+export const MIN_BLOOM_INTENSITY = 0;
+export const MAX_BLOOM_INTENSITY = 100;
+export const DEFAULT_BLOOM_INTENSITY = 25;
+
 export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   fov: DEFAULT_FOV,
   motionBlur: true,
+  motionBlurIntensity: DEFAULT_MOTION_BLUR_INTENSITY,
+  bloomIntensity: DEFAULT_BLOOM_INTENSITY,
   particles: true,
   fpsOverlay: true,
 };
@@ -30,6 +40,20 @@ export function clampFov(value: number): number {
   return Math.round(Math.max(MIN_FOV, Math.min(MAX_FOV, value)));
 }
 
+export function clampMotionBlurIntensity(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MOTION_BLUR_INTENSITY;
+  return Math.round(
+    Math.max(MIN_MOTION_BLUR_INTENSITY, Math.min(MAX_MOTION_BLUR_INTENSITY, value))
+  );
+}
+
+export function clampBloomIntensity(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_BLOOM_INTENSITY;
+  return Math.round(
+    Math.max(MIN_BLOOM_INTENSITY, Math.min(MAX_BLOOM_INTENSITY, value))
+  );
+}
+
 export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSettings {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_ADVANCED_GRAPHICS };
@@ -38,6 +62,14 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
   return {
     fov: typeof obj.fov === 'number' ? clampFov(obj.fov) : DEFAULT_FOV,
     motionBlur: typeof obj.motionBlur === 'boolean' ? obj.motionBlur : true,
+    motionBlurIntensity:
+      typeof obj.motionBlurIntensity === 'number'
+        ? clampMotionBlurIntensity(obj.motionBlurIntensity)
+        : DEFAULT_MOTION_BLUR_INTENSITY,
+    bloomIntensity:
+      typeof obj.bloomIntensity === 'number'
+        ? clampBloomIntensity(obj.bloomIntensity)
+        : DEFAULT_BLOOM_INTENSITY,
     particles: typeof obj.particles === 'boolean' ? obj.particles : true,
     fpsOverlay: typeof obj.fpsOverlay === 'boolean' ? obj.fpsOverlay : true,
   };

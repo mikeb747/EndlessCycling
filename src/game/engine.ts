@@ -169,7 +169,15 @@ export function createDrivingGameEngine(
   // 5. Build Procedural World, Flora, Sky/Weather & Composite First-Person Roadster
   const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
   const distanceFogUniforms = createDistanceFogUniforms();
-  const skyWeather = createSkyAndWeatherSystem();
+  const _drawBufSize = new THREE.Vector2();
+  renderer.getDrawingBufferSize(_drawBufSize);
+  const skyWeather = createSkyAndWeatherSystem(
+    currentGraphics.quality,
+    renderer,
+    _drawBufSize.x,
+    _drawBufSize.y,
+    isSoftwareGl
+  );
   let worldFlora = createWorldFloraSystem(track, textures, currentGraphics);
   const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
   const tireSpray = createTireSpraySystem();
@@ -199,6 +207,8 @@ export function createDrivingGameEngine(
     currentGraphics.quality
   );
   motionBlur.setEnabled(advancedGraphics.motionBlur);
+  motionBlur.setMotionBlurIntensity(advancedGraphics.motionBlurIntensity);
+  motionBlur.setBloomIntensity(advancedGraphics.bloomIntensity);
   worldFlora.setParticlesEnabled(advancedGraphics.particles);
   tireSpray.setEnabled(advancedGraphics.particles);
 
@@ -207,6 +217,9 @@ export function createDrivingGameEngine(
       ? 1
       : Math.min(window.devicePixelRatio, nextCfg.maxPixelRatio);
     renderer.setPixelRatio(nextPixelRatio);
+    renderer.getDrawingBufferSize(_drawBufSize);
+    skyWeather.setSize(_drawBufSize.x, _drawBufSize.y);
+    skyWeather.setQuality(nextCfg.quality);
     motionBlur.setQuality(nextCfg.quality);
     motionBlur.setSize(
       container.clientWidth || window.innerWidth,
@@ -292,6 +305,8 @@ export function createDrivingGameEngine(
   function applyPerfTogglesToScene() {
     skyWeather.setCloudsEnabled(perfToggles.volumetricClouds);
     motionBlur.setEnabled(advancedGraphics.motionBlur && perfToggles.motionBlur);
+    motionBlur.setMotionBlurIntensity(advancedGraphics.motionBlurIntensity);
+    motionBlur.setBloomIntensity(perfToggles.motionBlur ? advancedGraphics.bloomIntensity : 0);
     worldFlora.setFeatureVisibility('terrain', perfToggles.terrain);
     worldFlora.setFeatureVisibility('treesAndBushes', perfToggles.treesAndBushes);
     worldFlora.setFeatureVisibility('grassAndFlowers', perfToggles.grassAndFlowers);
@@ -355,6 +370,7 @@ export function createDrivingGameEngine(
         height: renderer.domElement.height,
         shadowsEnabled: renderer.shadowMap.enabled,
         quality: currentGraphics.quality,
+        cloudLod: skyWeather.getCloudLodTelemetry(),
       },
       toggles: { ...perfToggles },
       benchmarkRunning: benchmark.running,
@@ -488,6 +504,8 @@ export function createDrivingGameEngine(
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h);
+    renderer.getDrawingBufferSize(_drawBufSize);
+    skyWeather.setSize(_drawBufSize.x, _drawBufSize.y);
     motionBlur.setSize(w, h, renderer.getPixelRatio());
   }
   const resizeObserver = new ResizeObserver(handleResize);
@@ -1019,6 +1037,13 @@ export function createDrivingGameEngine(
       elapsedSeconds,
       camera.aspect
     );
+    skyWeather.renderClouds(
+      renderer,
+      camera,
+      frameDeltaMs,
+      phase === 'paused' ? 0 : rawDt,
+      benchmark.running || phase === 'paused'
+    );
     motionBlur.render();
     if (measurePerf) {
       cpuRenderMs = performance.now() - tMark;
@@ -1072,6 +1097,9 @@ export function createDrivingGameEngine(
       const prevPhase = phase;
       phase = nextPhase;
       forceShadowRefresh = true;
+      if (prevPhase !== nextPhase) {
+        skyWeather.invalidateCloudHistory();
+      }
       audio.setPaused(nextPhase !== 'playing');
       if (nextPhase === 'playing') {
         clearInputs();
@@ -1118,6 +1146,9 @@ export function createDrivingGameEngine(
       applyPerfTogglesToScene();
     },
     setCameraMode: (mode: CameraMode) => {
+      if (cameraMode !== mode) {
+        skyWeather.invalidateCloudHistory();
+      }
       cameraMode = mode;
       if (mode === 'chase') {
         _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));

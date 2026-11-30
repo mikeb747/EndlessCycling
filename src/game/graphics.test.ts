@@ -1,14 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clampBloomIntensity,
   clampFov,
+  clampMotionBlurIntensity,
   computeCameraTargetFov,
+  DEFAULT_BLOOM_INTENSITY,
   DEFAULT_FOV,
   DEFAULT_GRAPHICS_QUALITY,
+  DEFAULT_MOTION_BLUR_INTENSITY,
   getGraphicsConfig,
   isGraphicsQuality,
+  MAX_BLOOM_INTENSITY,
   MAX_FOV,
+  MAX_MOTION_BLUR_INTENSITY,
+  MIN_BLOOM_INTENSITY,
   MIN_FOV,
+  MIN_MOTION_BLUR_INTENSITY,
   normalizeAdvancedGraphics,
 } from './graphics';
 import { computeRoadSurfaceLift, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET } from './track';
@@ -98,6 +106,39 @@ test('advanced graphics FoV clamping and camera target FoV calculation behave pr
   const titleWide = computeCameraTargetFov(95, 'cockpit', 'title', 0);
   assert.equal(titleDefault, 54);
   assert.ok(titleWide > titleDefault);
+});
+
+test('motion blur and bloom intensity clamping and normalization handle bounds and legacy payloads', () => {
+  assert.equal(clampMotionBlurIntensity(-15), MIN_MOTION_BLUR_INTENSITY);
+  assert.equal(clampMotionBlurIntensity(180), MAX_MOTION_BLUR_INTENSITY);
+  assert.equal(clampMotionBlurIntensity(Number.NaN), DEFAULT_MOTION_BLUR_INTENSITY);
+  assert.equal(clampMotionBlurIntensity(72.4), 72);
+
+  assert.equal(clampBloomIntensity(-10), MIN_BLOOM_INTENSITY);
+  assert.equal(clampBloomIntensity(140), MAX_BLOOM_INTENSITY);
+  assert.equal(clampBloomIntensity(Number.NaN), DEFAULT_BLOOM_INTENSITY);
+  assert.equal(clampBloomIntensity(34.6), 35);
+
+  // Legacy saved settings lacking motionBlurIntensity/bloomIntensity get safe defaults
+  const legacy = normalizeAdvancedGraphics({
+    fov: 80,
+    motionBlur: true,
+    particles: false,
+    fpsOverlay: true,
+  });
+  assert.equal(legacy.motionBlurIntensity, DEFAULT_MOTION_BLUR_INTENSITY);
+  assert.equal(legacy.bloomIntensity, DEFAULT_BLOOM_INTENSITY);
+
+  const custom = normalizeAdvancedGraphics({
+    fov: 75,
+    motionBlur: true,
+    motionBlurIntensity: 90,
+    bloomIntensity: 60,
+    particles: true,
+    fpsOverlay: false,
+  });
+  assert.equal(custom.motionBlurIntensity, 90);
+  assert.equal(custom.bloomIntensity, 60);
 });
 
 test('computeRoadSurfaceLift keeps bike tires flush above the raised tarmac ribbon and blends off-road', () => {

@@ -1,3 +1,4 @@
+import type { CloudLodTelemetry } from './cloudTaaLod';
 import type { GraphicsQuality } from './types';
 
 export type PerfFeatureKey =
@@ -24,7 +25,7 @@ export const PERF_FEATURES: readonly PerfFeatureMeta[] = [
     key: 'volumetricClouds',
     label: 'Volumetric Sky Clouds',
     costType: 'GPU Fragment',
-    detail: '12-step raymarched 3D FBM + 3-step light march per sky pixel',
+    detail: 'Low-res TAA upsampled 3D-LUT clouds + dynamic <40 FPS LOD',
   },
   {
     key: 'shadows',
@@ -105,6 +106,7 @@ export interface PerfRendererStats {
   height: number;
   shadowsEnabled: boolean;
   quality: GraphicsQuality;
+  cloudLod?: CloudLodTelemetry;
 }
 
 export interface PerfRawFeatureSample {

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeBloomParams,
   computeMotionBlurParams,
   MOTION_BLUR_MAX_SPEED_MS,
   MOTION_BLUR_MIN_SPEED_MS,
+  SpeedMotionBlurShader,
 } from './motionBlur';
 
 test('motion blur stays completely disabled on title screen and below activation speed', () => {
@@ -56,4 +58,38 @@ test('cockpit view enables bottom-center clarity protection while chase view doe
   assert.equal(cockpit.cockpitProtect, 1);
   assert.equal(chase.cockpitProtect, 0);
   assert.ok(cockpit.centerY > chase.centerY);
+});
+
+test('motion blur intensity slider scales speed perception cleanly across cockpit and chase views', () => {
+  for (const mode of ['cockpit', 'chase'] as const) {
+    const off = computeMotionBlurParams(16, 0.2, mode, 'playing', MOTION_BLUR_MAX_SPEED_MS, 0);
+    const subtle = computeMotionBlurParams(16, 0.2, mode, 'playing', MOTION_BLUR_MAX_SPEED_MS, 30);
+    const medium = computeMotionBlurParams(16, 0.2, mode, 'playing', MOTION_BLUR_MAX_SPEED_MS, 65);
+    const intense = computeMotionBlurParams(16, 0.2, mode, 'playing', MOTION_BLUR_MAX_SPEED_MS, 100);
+
+    assert.equal(off.strength, 0);
+    assert.ok(subtle.strength > 0 && subtle.strength < medium.strength);
+    assert.ok(medium.strength < intense.strength && intense.strength <= 1.0);
+    assert.ok(Math.abs(intense.turnShear) > Math.abs(subtle.turnShear));
+  }
+  assert.ok(
+    SpeedMotionBlurShader.fragmentShader.includes('skyClarityMask'),
+    'expected motion blur shader to preserve upper-sky clarity while moving'
+  );
+});
+
+test('computeBloomParams disables bloom at 0% and scales glow strength smoothly up to 100%', () => {
+  const off = computeBloomParams(0);
+  assert.equal(off.enabled, false);
+  assert.equal(off.strength, 0);
+
+  const low = computeBloomParams(25);
+  const mid = computeBloomParams(55);
+  const high = computeBloomParams(100);
+
+  assert.equal(low.enabled, true);
+  assert.ok(low.strength > 0 && low.strength < mid.strength && mid.strength < high.strength);
+  assert.ok(low.radius < high.radius);
+  // Threshold stays cleanly above blue daylight sky luminance (~0.24..0.63) to avoid sky fogging
+  assert.ok(high.threshold >= 0.78 && low.threshold >= 0.85);
 });

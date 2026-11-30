@@ -410,7 +410,9 @@ export default function App() {
         <PauseModal
           hud={hud}
           graphicsQuality={graphicsQuality}
+          advancedGraphics={advancedGraphics}
           onChangeGraphics={handleChangeGraphics}
+          onChangeAdvancedGraphics={handleChangeAdvancedGraphics}
           onOpenPerfAnalyzer={handleOpenPerfFromPause}
           onResume={handleResume}
           onRestart={handleRestart}

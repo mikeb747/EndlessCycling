@@ -12,7 +12,9 @@ import {
   CLOUD_ORBIT_MIN_RADIUS,
   computeSkyCloudLayerParams,
   computeVisibleCloudCount,
+  generateCloudNoise3DData,
   getShootingStarHalfHourSlot,
+  getVolumetricCloudQualityConfig,
   isShootingStarWindow,
 } from './skyAndWeather';
 
@@ -188,4 +190,39 @@ test('shooting star schedule activates every 30 minutes strictly between 20:00 a
   assert.equal(getShootingStarHalfHourSlot(2.5), 5);
   assert.equal(getShootingStarHalfHourSlot(3.0), 6);
 });
+
+test('pre-baked 3D cloud noise LUT is deterministic, well-ranged, and quality presets scale step counts', () => {
+  const size = 32;
+  const volA = generateCloudNoise3DData(size);
+  const volB = generateCloudNoise3DData(size);
+
+  assert.equal(volA.length, size * size * size * 4);
+  assert.deepEqual(volA, volB, '3D cloud noise LUT generation must be deterministic');
+
+  let sumR = 0;
+  let minR = 255;
+  let maxR = 0;
+  let minG = 255;
+  let maxG = 0;
+  for (let i = 0; i < volA.length; i += 4) {
+    const r = volA[i];
+    const g = volA[i + 1];
+    sumR += r;
+    if (r < minR) minR = r;
+    if (r > maxR) maxR = r;
+    if (g < minG) minG = g;
+    if (g > maxG) maxG = g;
+  }
+  const meanR = sumR / (size * size * size) / 255;
+  assert.ok(meanR > 0.40 && meanR < 0.56, `expected balanced base FBM mean, got ${meanR}`);
+  assert.ok(maxR - minR > 120, 'base FBM channel must span rich cumulus contrast');
+  assert.ok(maxG - minG > 120, 'detail billow channel must span crisp erosion contrast');
+
+  const low = getVolumetricCloudQualityConfig('low');
+  const med = getVolumetricCloudQualityConfig('medium');
+  const high = getVolumetricCloudQualityConfig('high');
+  assert.ok(low.marchSteps < med.marchSteps && med.marchSteps < high.marchSteps);
+  assert.ok(low.lightSteps <= med.lightSteps && med.lightSteps <= high.lightSteps);
+});
+
 

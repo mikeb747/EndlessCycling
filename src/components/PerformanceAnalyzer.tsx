@@ -132,6 +132,29 @@ export const PerformanceAnalyzer: React.FC<PerformanceAnalyzerProps> = ({
             <span>
               {snapshot.renderer.programs} shaders · {snapshot.renderer.textures} tex
             </span>
+            {snapshot.renderer.cloudLod && (
+              <span className="w-full pt-1 border-t border-[rgba(246,243,232,0.08)] flex items-center justify-between text-[10px] text-[#9db0a2]">
+                <span>
+                  Cloud TAA {Math.round(snapshot.renderer.cloudLod.rawResolutionScale * 100)}%→
+                  {Math.round(snapshot.renderer.cloudLod.taaResolutionScale * 100)}% ·{' '}
+                  {snapshot.renderer.cloudLod.marchSteps} steps
+                  {snapshot.renderer.cloudLod.updateInterval > 1
+                    ? ` · 1/${snapshot.renderer.cloudLod.updateInterval}× rate`
+                    : ''}
+                </span>
+                <span
+                  className={
+                    snapshot.renderer.cloudLod.tier === 0
+                      ? 'text-[#7ee288]'
+                      : snapshot.renderer.cloudLod.tier === 1
+                        ? 'text-[#e9b44c]'
+                        : 'text-[#f07a6a]'
+                  }
+                >
+                  LOD {snapshot.renderer.cloudLod.tier}
+                </span>
+              </span>
+            )}
           </div>
 
           {/* 2. Automated Real Feature Cost Scan */}

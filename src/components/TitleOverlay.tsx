@@ -1,11 +1,7 @@
 import React, { useState } from 'react';
-import {
-  DEFAULT_FOV,
-  GRAPHICS_PRESETS,
-  MAX_FOV,
-  MIN_FOV,
-} from '../game/graphics';
+import { GRAPHICS_PRESETS } from '../game/graphics';
 import type { AdvancedGraphicsSettings, GraphicsQuality } from '../game/types';
+import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
 
 interface TitleOverlayProps {
   graphicsQuality: GraphicsQuality;
@@ -187,173 +183,16 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
           {showAdvanced && (
             <div
               id="advanced-graphics-panel"
-              className="w-[min(340px,88vw)] rounded-xl bg-[rgba(24,36,29,0.94)] border border-[rgba(246,243,232,0.22)] px-4 py-3 text-left shadow-[0_12px_28px_rgba(10,18,14,0.48)]"
+              className="w-[min(350px,88vw)] max-h-[54vh] overflow-y-auto rounded-xl bg-[rgba(24,36,29,0.94)] border border-[rgba(246,243,232,0.22)] px-4 py-3 text-left shadow-[0_12px_28px_rgba(10,18,14,0.48)]"
               role="region"
               aria-label="Advanced Graphics Options"
             >
-              {/* Field of View Slider */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="title-fov-slider"
-                    className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]"
-                  >
-                    Field of View (FoV)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono-num text-xs font-semibold text-[#e9b44c]">
-                      {advancedGraphics.fov}°
-                    </span>
-                    {advancedGraphics.fov !== DEFAULT_FOV && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          onChangeAdvancedGraphics({ fov: DEFAULT_FOV });
-                        }}
-                        className="text-[10px] font-semibold text-[#b7c5ba] hover:text-[#f6f3e8] underline underline-offset-2 cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <input
-                  id="title-fov-slider"
-                  type="range"
-                  min={MIN_FOV}
-                  max={MAX_FOV}
-                  step={1}
-                  value={advancedGraphics.fov}
-                  onChange={(e) =>
-                    onChangeAdvancedGraphics({ fov: Number(e.target.value) })
-                  }
-                  className="dales-fov-slider w-full"
-                  aria-label="Field of View degrees"
-                />
-                <div className="flex justify-between text-[10px] text-[#9eb0a3] font-mono-num">
-                  <span>{MIN_FOV}° Narrow</span>
-                  <span>{DEFAULT_FOV}° Default</span>
-                  <span>{MAX_FOV}° Wide</span>
-                </div>
-              </div>
-
-              {/* Speed Motion Blur Toggle */}
-              <div className="mt-3 pt-2.5 border-t border-[rgba(246,243,232,0.12)] flex items-center justify-between gap-3">
-                <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
-                  Speed Motion Blur
-                </span>
-                <div className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]">
-                  <button
-                    type="button"
-                    aria-pressed={advancedGraphics.motionBlur}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ motionBlur: true });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      advancedGraphics.motionBlur
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    On
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={!advancedGraphics.motionBlur}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ motionBlur: false });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      !advancedGraphics.motionBlur
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    Off
-                  </button>
-                </div>
-              </div>
-
-              {/* Wind & Ambient Particles Toggle */}
-              <div className="mt-2.5 pt-2.5 border-t border-[rgba(246,243,232,0.12)] flex items-center justify-between gap-3">
-                <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
-                  Wind Particles
-                </span>
-                <div className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]">
-                  <button
-                    type="button"
-                    aria-pressed={advancedGraphics.particles}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ particles: true });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      advancedGraphics.particles
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    On
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={!advancedGraphics.particles}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ particles: false });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      !advancedGraphics.particles
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    Off
-                  </button>
-                </div>
-              </div>
-
-              {/* Real-Time FPS Overlay Toggle (On by Default) */}
-              <div className="mt-2.5 pt-2.5 border-t border-[rgba(246,243,232,0.12)] flex items-center justify-between gap-3">
-                <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
-                  FPS Overlay
-                </span>
-                <div className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]">
-                  <button
-                    type="button"
-                    aria-pressed={advancedGraphics.fpsOverlay}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ fpsOverlay: true });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      advancedGraphics.fpsOverlay
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    On
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={!advancedGraphics.fpsOverlay}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onChangeAdvancedGraphics({ fpsOverlay: false });
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                      !advancedGraphics.fpsOverlay
-                        ? 'bg-[#e9b44c] text-[#16221b]'
-                        : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
-                    }`}
-                  >
-                    Off
-                  </button>
-                </div>
-              </div>
+              <AdvancedGraphicsPanel
+                idPrefix="title"
+                advancedGraphics={advancedGraphics}
+                onChangeAdvancedGraphics={onChangeAdvancedGraphics}
+                compact
+              />
             </div>
           )}
         </div>

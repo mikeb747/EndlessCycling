@@ -30,6 +30,10 @@ export interface AdvancedGraphicsSettings {
   fov: number;
   /** Whether speed-driven radial motion blur post-processing is enabled */
   motionBlur: boolean;
+  /** Speed-driven radial motion blur intensity percentage (0..100, default 65) */
+  motionBlurIntensity: number;
+  /** Dynamic HDR bloom post-processing intensity percentage (0..100, default 25) */
+  bloomIntensity: number;
   /** Whether procedural wind particles (leaves, twigs, debris, sun-motes) are enabled */
   particles: boolean;
   /** Whether the real-time FPS counter overlay is displayed (default true) */

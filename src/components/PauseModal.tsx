@@ -1,11 +1,14 @@
 import React from 'react';
 import { GRAPHICS_PRESETS } from '../game/graphics';
-import type { GraphicsQuality, HudSnapshot } from '../game/types';
+import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot } from '../game/types';
+import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
 
 interface PauseModalProps {
   hud: HudSnapshot;
   graphicsQuality: GraphicsQuality;
+  advancedGraphics: AdvancedGraphicsSettings;
   onChangeGraphics: (quality: GraphicsQuality) => void;
+  onChangeAdvancedGraphics: (patch: Partial<AdvancedGraphicsSettings>) => void;
   onOpenPerfAnalyzer: () => void;
   onResume: () => void;
   onRestart: () => void;
@@ -34,7 +37,9 @@ function formatClock(sec: number): string {
 export const PauseModal: React.FC<PauseModalProps> = ({
   hud,
   graphicsQuality,
+  advancedGraphics,
   onChangeGraphics,
+  onChangeAdvancedGraphics,
   onOpenPerfAnalyzer,
   onResume,
   onRestart,
@@ -42,29 +47,29 @@ export const PauseModal: React.FC<PauseModalProps> = ({
 }) => {
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center bg-[rgba(12,20,16,0.62)] p-4"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[rgba(12,20,16,0.58)] p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="pause-modal-title"
     >
-      <div className="w-full max-w-sm rounded-2xl bg-[#18241d] border border-[rgba(246,243,232,0.22)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] p-6 text-[#f6f3e8]">
+      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-2xl bg-[#18241d] border border-[rgba(246,243,232,0.22)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] p-5 sm:p-6 text-[#f6f3e8]">
         <h2
           id="pause-modal-title"
           className="font-display text-2xl font-bold text-center text-[#f6f3e8]"
         >
           Ride Paused
         </h2>
-        <p className="mt-1 text-center text-xs text-[#b7c5ba]">
+        <p className="mt-0.5 text-center text-xs text-[#b7c5ba]">
           {hud.zoneName}
         </p>
 
         {/* 3 crisp tabular-nums run stats */}
-        <div className="mt-4 grid grid-cols-3 gap-2 border-y border-[rgba(246,243,232,0.12)] py-3.5 text-center">
+        <div className="mt-3.5 grid grid-cols-3 gap-2 border-y border-[rgba(246,243,232,0.12)] py-3 text-center">
           <div>
             <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
               LAP
             </div>
-            <div className="mt-1 font-mono-num text-xl font-bold text-[#f6f3e8]">
+            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
               {hud.lap}
             </div>
           </div>
@@ -72,7 +77,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
               TIME
             </div>
-            <div className="mt-1 font-mono-num text-xl font-bold text-[#e9b44c]">
+            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#e9b44c]">
               {formatClock(hud.lapTime)}
             </div>
           </div>
@@ -80,15 +85,15 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
               DIST
             </div>
-            <div className="mt-1 font-mono-num text-xl font-bold text-[#f6f3e8]">
+            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
               {hud.distanceKm.toFixed(1)} km
             </div>
           </div>
         </div>
 
-        {/* Graphics Quality Option */}
-        <div className="mt-4 pb-4 border-b border-[rgba(246,243,232,0.12)]">
-          <div className="flex items-center justify-between mb-2">
+        {/* Graphics Quality Preset */}
+        <div className="mt-3.5 pb-3.5 border-b border-[rgba(246,243,232,0.12)]">
+          <div className="flex items-center justify-between mb-1.5">
             <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
               GRAPHICS QUALITY
             </span>
@@ -112,7 +117,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                     e.currentTarget.blur();
                     onChangeGraphics(preset);
                   }}
-                  className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     active
                       ? 'bg-[#e9b44c] text-[#16221b]'
                       : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
@@ -123,49 +128,70 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               );
             })}
           </div>
-          <p className="mt-2 text-center text-[11px] text-[#9db0a2]">
+          <p className="mt-1.5 text-center text-[11px] text-[#9db0a2]">
             {QUALITY_HINTS[graphicsQuality]}
           </p>
         </div>
 
-        <div className="mt-4 flex flex-col gap-2.5">
+        {/* Advanced Graphics Settings (FoV, Motion Blur Toggle & Intensity, Bloom, Particles, FPS) */}
+        <div
+          className="mt-3.5 pb-3.5 border-b border-[rgba(246,243,232,0.12)]"
+          role="region"
+          aria-label="Advanced Graphics Settings"
+        >
+          <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2] mb-2">
+            ADVANCED GRAPHICS SETTINGS
+          </div>
+          <div className="rounded-xl bg-[#111b15] border border-[rgba(246,243,232,0.1)] px-3.5 py-3">
+            <AdvancedGraphicsPanel
+              idPrefix="pause"
+              advancedGraphics={advancedGraphics}
+              onChangeAdvancedGraphics={onChangeAdvancedGraphics}
+              compact
+            />
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-col gap-2">
           <button
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
               onResume();
             }}
-            className="w-full py-3 rounded-xl bg-[#e9b44c] hover:bg-[#f0c05e] text-[#16221b] font-semibold text-sm cursor-pointer transition-colors"
+            className="w-full py-2.5 rounded-xl bg-[#e9b44c] hover:bg-[#f0c05e] text-[#16221b] font-semibold text-sm cursor-pointer transition-colors"
           >
             Resume Riding
           </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onOpenPerfAnalyzer();
-            }}
-            className="w-full py-2.5 rounded-xl bg-[#203229] hover:bg-[#2a4236] text-[#d8e6dc] font-medium text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
-          >
-            Performance Analyzer (F3)
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onRestart();
-            }}
-            className="w-full py-2.5 rounded-xl bg-[#24362c] hover:bg-[#2d4437] text-[#f6f3e8] font-medium text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
-          >
-            Restart Circuit
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenPerfAnalyzer();
+              }}
+              className="w-full py-2 rounded-xl bg-[#203229] hover:bg-[#2a4236] text-[#d8e6dc] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
+            >
+              Perf Analyzer (F3)
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onRestart();
+              }}
+              className="w-full py-2 rounded-xl bg-[#24362c] hover:bg-[#2d4437] text-[#f6f3e8] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
+            >
+              Restart Circuit
+            </button>
+          </div>
           <button
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
               onBackToTitle();
             }}
-            className="w-full py-2.5 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-sm cursor-pointer transition-colors"
+            className="w-full py-2 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-xs sm:text-sm cursor-pointer transition-colors"
           >
             Return to Title
           </button>
