@@ -1,0 +1,432 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DrivingHud } from './components/DrivingHud';
+import { PauseModal } from './components/PauseModal';
+import { PerformanceAnalyzer } from './components/PerformanceAnalyzer';
+import { TitleOverlay } from './components/TitleOverlay';
+import { createDrivingGameEngine, type DrivingGameEngine } from './game/engine';
+import type { PerfFeatureKey, PerfSnapshot } from './game/perfProfiler';
+import {
+  DEFAULT_ADVANCED_GRAPHICS,
+  DEFAULT_GRAPHICS_QUALITY,
+  isGraphicsQuality,
+  normalizeAdvancedGraphics,
+} from './game/graphics';
+import { createTrackData } from './game/track';
+import type {
+  AdvancedGraphicsSettings,
+  CameraMode,
+  EnvironmentSettings,
+  GamePhase,
+  GraphicsQuality,
+  HudSnapshot,
+} from './game/types';
+
+function shouldAutostart(): boolean {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') === '1';
+  } catch {
+    return false;
+  }
+}
+
+const GRAPHICS_STORAGE_KEY = 'dales-drive-graphics-quality';
+const ADVANCED_GRAPHICS_STORAGE_KEY = 'dales-drive-advanced-graphics';
+
+function loadInitialGraphicsQuality(): GraphicsQuality {
+  try {
+    const stored = window.localStorage.getItem(GRAPHICS_STORAGE_KEY);
+    if (isGraphicsQuality(stored)) return stored;
+  } catch {
+    // Ignore storage unavailability
+  }
+  return DEFAULT_GRAPHICS_QUALITY;
+}
+
+function loadInitialAdvancedGraphics(): AdvancedGraphicsSettings {
+  try {
+    const raw = window.localStorage.getItem(ADVANCED_GRAPHICS_STORAGE_KEY);
+    if (raw) {
+      return normalizeAdvancedGraphics(JSON.parse(raw));
+    }
+  } catch {
+    // Ignore storage or JSON errors
+  }
+  return { ...DEFAULT_ADVANCED_GRAPHICS };
+}
+
+const INITIAL_ENV: EnvironmentSettings = {
+  timeOfDay: 12.4, // Bright stylized midday matching reference valley art
+  autoCycleTime: true,
+  weather: 'clear',
+  lightOverride: null,
+};
+
+const INITIAL_HUD: HudSnapshot = {
+  speedKmh: 0,
+  gear: '1',
+  rpm: 0,
+  cadenceRpm: 0,
+  lap: 1,
+  lapTime: 0,
+  bestLapTime: null,
+  distanceKm: 0,
+  onRoad: true,
+  zoneName: 'Stonegate Lane',
+  recentCheckpointName: null,
+  lightActive: false,
+  playerX: 0,
+  playerZ: 0,
+  playerHeading: Math.PI,
+  nextCheckpointIndex: 0,
+  timeOfDay: INITIAL_ENV.timeOfDay,
+};
+
+const CAMERA_SEQUENCE: CameraMode[] = ['cockpit', 'hood', 'chase'];
+
+export default function App() {
+  const track = useMemo(() => createTrackData(), []);
+  const [phase, setPhase] = useState<GamePhase>(() =>
+    shouldAutostart() ? 'playing' : 'title'
+  );
+  const [env, setEnv] = useState<EnvironmentSettings>(INITIAL_ENV);
+  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(
+    loadInitialGraphicsQuality
+  );
+  const [advancedGraphics, setAdvancedGraphics] = useState<AdvancedGraphicsSettings>(
+    loadInitialAdvancedGraphics
+  );
+  const [cameraMode, setCameraMode] = useState<CameraMode>('cockpit');
+  const [muted, setMuted] = useState(false);
+  const [dockExpanded, setDockExpanded] = useState(true);
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [fps, setFps] = useState<number | null>(null);
+  const [perfOpen, setPerfOpen] = useState(false);
+  const [perfSnapshot, setPerfSnapshot] = useState<PerfSnapshot | null>(null);
+
+  const canvasMountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<DrivingGameEngine | null>(null);
+  const phaseRef = useRef<GamePhase>(phase);
+  const envRef = useRef<EnvironmentSettings>(env);
+  const graphicsRef = useRef<GraphicsQuality>(graphicsQuality);
+  const advancedGraphicsRef = useRef<AdvancedGraphicsSettings>(advancedGraphics);
+  const hudRef = useRef<HudSnapshot>(hud);
+
+  phaseRef.current = phase;
+  envRef.current = env;
+  graphicsRef.current = graphicsQuality;
+  advancedGraphicsRef.current = advancedGraphics;
+  hudRef.current = hud;
+
+  // Mirror state machine & graphics preset to document.body.dataset
+  useEffect(() => {
+    document.body.dataset.state = phase;
+  }, [phase]);
+
+  useEffect(() => {
+    document.body.dataset.graphics = graphicsQuality;
+  }, [graphicsQuality]);
+
+  // Mount Three.js WebGL engine strictly once (stable isolated canvas container)
+  useEffect(() => {
+    const container = canvasMountRef.current;
+    if (!container) return;
+
+    const engine = createDrivingGameEngine(
+      container,
+      track,
+      phaseRef.current,
+      envRef.current,
+      graphicsRef.current,
+      advancedGraphicsRef.current,
+      {
+        onHudUpdate: (snapshot) => {
+          setHud(snapshot);
+        },
+        onTimeAutoAdvance: (hour) => {
+          setEnv((prev) => ({ ...prev, timeOfDay: hour }));
+        },
+        onFpsUpdate: (measuredFps) => {
+          setFps(measuredFps);
+        },
+        onPerfUpdate: (snapshot) => {
+          setPerfSnapshot(snapshot);
+        },
+      }
+    );
+    engineRef.current = engine;
+
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, [track]);
+
+  const handleStart = useCallback(() => {
+    engineRef.current?.unlockAudio();
+    document.body.dataset.state = 'playing';
+    setPhase('playing');
+    engineRef.current?.setPhase('playing');
+  }, []);
+
+  const handlePause = useCallback(() => {
+    setPhase('paused');
+    engineRef.current?.setPhase('paused');
+  }, []);
+
+  const handleResume = useCallback(() => {
+    engineRef.current?.unlockAudio();
+    setPhase('playing');
+    engineRef.current?.setPhase('playing');
+  }, []);
+
+  const handleRestart = useCallback(() => {
+    engineRef.current?.unlockAudio();
+    engineRef.current?.resetVehicle(true);
+    setPhase('playing');
+    engineRef.current?.setPhase('playing');
+  }, []);
+
+  const handleBackToTitle = useCallback(() => {
+    engineRef.current?.resetVehicle(true);
+    setPhase('title');
+    engineRef.current?.setPhase('title');
+  }, []);
+
+  const handleUpdateEnv = useCallback((patch: Partial<EnvironmentSettings>) => {
+    engineRef.current?.unlockAudio();
+    setEnv((prev) => {
+      const next: EnvironmentSettings = { ...prev, ...patch };
+      // When changing time preset, revert bike Light to auto unless explicitly set
+      if (patch.timeOfDay !== undefined && patch.lightOverride === undefined) {
+        next.lightOverride = null;
+      }
+      engineRef.current?.setEnvironment(next);
+      return next;
+    });
+  }, []);
+
+  const handleCycleCamera = useCallback(() => {
+    setCameraMode((prev) => {
+      const next = CAMERA_SEQUENCE[(CAMERA_SEQUENCE.indexOf(prev) + 1) % CAMERA_SEQUENCE.length];
+      engineRef.current?.setCameraMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      if (!next) {
+        engineRef.current?.unlockAudio();
+      }
+      engineRef.current?.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetToRoad = useCallback(() => {
+    engineRef.current?.resetVehicle(false);
+  }, []);
+
+  const handleChangeGraphics = useCallback((nextQuality: GraphicsQuality) => {
+    setGraphicsQuality(nextQuality);
+    engineRef.current?.setGraphicsQuality(nextQuality);
+    try {
+      window.localStorage.setItem(GRAPHICS_STORAGE_KEY, nextQuality);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleChangeAdvancedGraphics = useCallback(
+    (patch: Partial<AdvancedGraphicsSettings>) => {
+      setAdvancedGraphics((prev) => {
+        const next = normalizeAdvancedGraphics({ ...prev, ...patch });
+        engineRef.current?.setAdvancedGraphics(next);
+        try {
+          window.localStorage.setItem(ADVANCED_GRAPHICS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage errors
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleTogglePerfAnalyzer = useCallback((nextOpen?: boolean) => {
+    setPerfOpen((prev) => {
+      const target = nextOpen !== undefined ? nextOpen : !prev;
+      engineRef.current?.setPerfAnalyzerOpen(target);
+      return target;
+    });
+  }, []);
+
+  const handleOpenPerfFromPause = useCallback(() => {
+    engineRef.current?.unlockAudio();
+    setPhase('playing');
+    engineRef.current?.setPhase('playing');
+    setPerfOpen(true);
+    engineRef.current?.setPerfAnalyzerOpen(true);
+  }, []);
+
+  const handleTogglePerfFeature = useCallback((key: PerfFeatureKey, enabled: boolean) => {
+    engineRef.current?.setPerfFeatureToggle(key, enabled);
+  }, []);
+
+  const handleResetPerfFeatures = useCallback(() => {
+    engineRef.current?.resetPerfFeatureToggles();
+  }, []);
+
+  const handleRunPerfBenchmark = useCallback(() => {
+    engineRef.current?.runPerfBenchmark();
+  }, []);
+
+  // Global keyboard shortcuts (Title Enter/Space, Main Menu/Pause 1/P, Camera C, Light L, Reset R, Mute M, Hide Dock H, Perf Analyzer F3)
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      const isSlider = target && target.tagName === 'INPUT';
+
+      if (e.code === 'F3') {
+        e.preventDefault();
+        handleTogglePerfAnalyzer();
+        return;
+      }
+
+      if (phaseRef.current === 'title') {
+        if (isSlider) return;
+        if (e.code === 'Enter' || e.code === 'Space') {
+          e.preventDefault();
+          handleStart();
+        }
+        return;
+      }
+
+      if (e.code === 'Digit1' || e.code === 'Numpad1' || e.code === 'KeyP') {
+        e.preventDefault();
+        if (phaseRef.current === 'playing') {
+          handlePause();
+        } else if (phaseRef.current === 'paused') {
+          handleResume();
+        }
+        return;
+      }
+
+      if (phaseRef.current !== 'playing' || isSlider) return;
+
+      if (e.code === 'KeyC') {
+        handleCycleCamera();
+      } else if (e.code === 'KeyM') {
+        handleToggleMute();
+      } else if (e.code === 'KeyR') {
+        handleResetToRoad();
+      } else if (e.code === 'KeyH') {
+        setDockExpanded((prev) => !prev);
+      } else if (e.code === 'KeyL') {
+        handleUpdateEnv({ lightOverride: !hudRef.current.lightActive });
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleStart,
+    handlePause,
+    handleResume,
+    handleCycleCamera,
+    handleToggleMute,
+    handleResetToRoad,
+    handleUpdateEnv,
+    handleTogglePerfAnalyzer,
+  ]);
+
+  return (
+    <main className="relative w-screen h-screen overflow-hidden bg-[#1a2822]">
+      {/* Isolated WebGL canvas mount container (never torn down by React HUD state updates) */}
+      <div
+        ref={canvasMountRef}
+        data-testid="game-canvas-container"
+        className="fixed inset-0 w-full h-full"
+      />
+
+      {phase === 'title' && (
+        <TitleOverlay
+          graphicsQuality={graphicsQuality}
+          advancedGraphics={advancedGraphics}
+          onChangeGraphics={handleChangeGraphics}
+          onChangeAdvancedGraphics={handleChangeAdvancedGraphics}
+          onStart={handleStart}
+        />
+      )}
+
+      {phase !== 'title' && (
+        <DrivingHud
+          hud={hud}
+          env={env}
+          cameraMode={cameraMode}
+          muted={muted}
+          dockExpanded={dockExpanded}
+          track={track}
+          onUpdateEnv={handleUpdateEnv}
+          onToggleDock={() => setDockExpanded((prev) => !prev)}
+          onCycleCamera={handleCycleCamera}
+          onToggleMute={handleToggleMute}
+          onResetToRoad={handleResetToRoad}
+          onPause={handlePause}
+        />
+      )}
+
+      {advancedGraphics.fpsOverlay && fps !== null && (
+        <div
+          data-testid="fps-overlay"
+          aria-label={`Frames per second: ${fps}`}
+          className={`fixed pointer-events-none select-none rounded-lg bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] px-2.5 py-1 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1.5 ${
+            phase === 'title'
+              ? 'top-4 right-4 sm:top-5 sm:right-5 z-30'
+              : 'top-[64px] right-4 sm:top-[68px] sm:right-5 z-20'
+          }`}
+        >
+          <span
+            className={`font-mono-num text-xs font-bold leading-none ${
+              fps >= 50
+                ? 'text-[#7ee288]'
+                : fps >= 30
+                  ? 'text-[#e9b44c]'
+                  : 'text-[#f07a6a]'
+            }`}
+          >
+            {fps}
+          </span>
+          <span className="text-[10px] font-semibold tracking-wider uppercase text-[#c2cfc5] leading-none">
+            FPS
+          </span>
+        </div>
+      )}
+
+      {phase === 'paused' && (
+        <PauseModal
+          hud={hud}
+          graphicsQuality={graphicsQuality}
+          onChangeGraphics={handleChangeGraphics}
+          onOpenPerfAnalyzer={handleOpenPerfFromPause}
+          onResume={handleResume}
+          onRestart={handleRestart}
+          onBackToTitle={handleBackToTitle}
+        />
+      )}
+
+      {perfOpen && (
+        <PerformanceAnalyzer
+          snapshot={perfSnapshot}
+          onToggleFeature={handleTogglePerfFeature}
+          onResetFeatures={handleResetPerfFeatures}
+          onRunBenchmark={handleRunPerfBenchmark}
+          onClose={() => handleTogglePerfAnalyzer(false)}
+        />
+      )}
+    </main>
+  );
+}

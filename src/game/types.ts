@@ -1,0 +1,228 @@
+export type GamePhase = 'title' | 'playing' | 'paused';
+
+export type WeatherMode = 'sunny' | 'clear' | 'cloudy' | 'rain' | 'fog' | 'storm';
+
+export type CameraMode = 'cockpit' | 'hood' | 'chase';
+
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export interface GraphicsConfig {
+  quality: GraphicsQuality;
+  label: string;
+  shadowsEnabled: boolean;
+  shadowMapSize: number;
+  maxPixelRatio: number;
+  wallDetail: 'box' | 'sculpted';
+  copingStonesPerSegment: number;
+  foliageDetail: number;
+  floraDensity: number;
+  treeCastShadow: boolean;
+  bushCastShadow: boolean;
+  bumpScaleMultiplier: number;
+  /** 0 = lightweight flat/basic (low), 1 = textured grass & leaf shading (medium), 2 = rich multi-scale grass & dappled translucent leaf shading (high) */
+  foliageShadingLevel: 0 | 1 | 2;
+  /** Number of low-detail dark-green distant hill trees (0 on low, >0 on medium & high) */
+  distantHillTreeCount: number;
+}
+
+export interface AdvancedGraphicsSettings {
+  /** Base Rider Field of View in degrees (50..105, default 70) */
+  fov: number;
+  /** Whether speed-driven radial motion blur post-processing is enabled */
+  motionBlur: boolean;
+  /** Whether procedural wind particles (leaves, twigs, debris, sun-motes) are enabled */
+  particles: boolean;
+  /** Whether the real-time FPS counter overlay is displayed (default true) */
+  fpsOverlay: boolean;
+}
+
+export interface EnvironmentSettings {
+  /** Hour of day in [0, 24) */
+  timeOfDay: number;
+  /** Whether time of day advances automatically */
+  autoCycleTime: boolean;
+  /** Current weather preset */
+  weather: WeatherMode;
+  /** Manual bike light override: null = auto based on lighting/weather */
+  lightOverride: boolean | null;
+}
+
+export interface DrivingInput {
+  throttle: number; // 0..1
+  brake: number; // 0..1
+  steer: number; // -1 (right) .. +1 (left)
+  handbrake: boolean;
+}
+
+export interface TrackPoint {
+  x: number;
+  y: number;
+  z: number;
+  tx: number; // unit tangent x
+  ty: number; // unit tangent y
+  tz: number; // unit tangent z
+  rx: number; // unit right vector x (perpendicular to tangent on XZ)
+  rz: number; // unit right vector z
+  s: number; // cumulative arc length (m)
+  curvature: number; // signed horizontal curvature
+  hasStoneWallLeft: boolean;
+  hasStoneWallRight: boolean;
+  hasFarmGateRight: boolean;
+  zoneName: string;
+}
+
+export interface CheckpointDef {
+  index: number;
+  sampleIndex: number;
+  s: number;
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  tz: number;
+  name: string;
+  signLabel: string;
+}
+
+export interface DistanceMarkerDef {
+  index: number;
+  sampleIndex: number;
+  s: number;
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  /** Lateral side of the road: +1 = right verge, -1 = left verge */
+  side: 1 | -1;
+  /** Remaining distance along the track to the next major checkpoint (meters) */
+  remainingMeters: number;
+  /** Index of the upcoming checkpoint in track.checkpoints */
+  checkpointIndex: number;
+  /** Short uppercase checkpoint label (e.g. 'DALES') */
+  checkpointLabel: string;
+  /** Full scenic zone name of the upcoming checkpoint */
+  checkpointName: string;
+}
+
+export interface RoadQueryResult {
+  sampleIndex: number;
+  s: number;
+  centerX: number;
+  centerY: number;
+  centerZ: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  /** Signed lateral offset along right vector (positive = right of centerline) */
+  lateralOffset: number;
+  distance: number;
+  onRoad: boolean;
+  hasStoneWallLeft: boolean;
+  hasStoneWallRight: boolean;
+  zoneName: string;
+}
+
+export interface VehicleState {
+  x: number;
+  y: number;
+  z: number;
+  /** Heading in radians (0 = +Z, Math.PI/2 = +X) */
+  heading: number;
+  /** Forward speed in m/s (negative = reverse) */
+  speed: number;
+  /** Lateral slip velocity in m/s */
+  lateralSpeed: number;
+  /** Current steered wheel angle in radians (+ = left) */
+  steerAngle: number;
+  /** Visual steering wheel rotation in radians */
+  wheelTurn: number;
+  /** Pitch angle from terrain slope + acceleration/braking */
+  pitch: number;
+  /** Body roll angle from cornering */
+  roll: number;
+  /** Normalized pedaling effort / cadence (0..1) */
+  rpm: number;
+  /** Real pedaling cadence in revolutions per minute (0..115 RPM) */
+  cadenceRpm: number;
+  /** Forward gear number 1..22 */
+  gear: string;
+  /** Whether currently on tarmac */
+  onRoad: boolean;
+  /** Total distance traveled in meters */
+  distanceMeters: number;
+  /** Current lap number (1-indexed) */
+  lap: number;
+  /** Current lap elapsed seconds */
+  lapTime: number;
+  /** Best completed lap time in seconds (null if none yet) */
+  bestLapTime: number | null;
+  /** Index of next checkpoint to pass */
+  nextCheckpointIndex: number;
+  /** Current road arc length s */
+  trackS: number;
+  /** Current scenic zone name */
+  zoneName: string;
+  /** Brief checkpoint banner message */
+  recentCheckpointName: string | null;
+  recentCheckpointTimer: number;
+  /** Normalized impact trauma for camera shake (0..1) */
+  trauma: number;
+}
+
+export interface HudSnapshot {
+  speedKmh: number;
+  gear: string;
+  rpm: number;
+  cadenceRpm: number;
+  lap: number;
+  lapTime: number;
+  bestLapTime: number | null;
+  distanceKm: number;
+  onRoad: boolean;
+  zoneName: string;
+  recentCheckpointName: string | null;
+  lightActive: boolean;
+  playerX: number;
+  playerZ: number;
+  playerHeading: number;
+  nextCheckpointIndex: number;
+  timeOfDay: number;
+}
+
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface AtmosphereState {
+  skyZenith: RgbColor;
+  skyMid: RgbColor;
+  skyHorizon: RgbColor;
+  fogColor: RgbColor;
+  fogDensity: number;
+  sunDirection: { x: number; y: number; z: number };
+  sunColor: RgbColor;
+  sunIntensity: number;
+  sunDiskOpacity: number;
+  moonDirection: { x: number; y: number; z: number };
+  moonIntensity: number;
+  moonDiskOpacity: number;
+  hemiSkyColor: RgbColor;
+  hemiGroundColor: RgbColor;
+  hemiIntensity: number;
+  cloudColorTop: RgbColor;
+  cloudColorBottom: RgbColor;
+  cloudCoverage: number; // 0..1
+  starOpacity: number; // 0..1
+  rainIntensity: number; // 0..1
+  windStrength: number; // 0..1
+  roadWetness: number; // 0..1
+  autoLight: boolean;
+  daylightFactor: number; // 0 (night) .. 1 (midday)
+  exposure: number;
+}

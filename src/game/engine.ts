@@ -1,0 +1,1231 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { SpatialListenerPose } from './ambientAudioModel';
+import { computeAtmosphere } from './atmosphere';
+import { createGameAudioEngine } from './audio';
+import { createVehicleCockpitRig } from './cockpit';
+import {
+  applyDistanceFogToObject,
+  computeDistanceFogParams,
+  createDistanceFogUniforms,
+  syncDistanceFogUniforms,
+} from './distanceFog';
+import { createWorldFloraSystem } from './flora';
+import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
+import { createMotionBlurPostProcessor } from './motionBlur';
+import {
+  computeFeatureCostRanking,
+  createDefaultPerfToggles,
+  PERF_FEATURES,
+  PerfRollingTracker,
+  type PerfFeatureCostResult,
+  type PerfFeatureKey,
+  type PerfFeatureToggles,
+  type PerfRawFeatureSample,
+  type PerfSnapshot,
+} from './perfProfiler';
+import { createInitialVehicleState, stepVehicle } from './physics';
+import { computeBikeSwayAndCameraShake } from './rideFeel';
+import { createSkyAndWeatherSystem } from './skyAndWeather';
+import { createProceduralTextures } from './textures';
+import { createTireSpraySystem } from './tireSpray';
+import { computeRoadSurfaceLift, type TrackData } from './track';
+import type {
+  AdvancedGraphicsSettings,
+  CameraMode,
+  DrivingInput,
+  EnvironmentSettings,
+  GamePhase,
+  GraphicsConfig,
+  GraphicsQuality,
+  HudSnapshot,
+  VehicleState,
+} from './types';
+
+export interface EngineCallbacks {
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onTimeAutoAdvance?: (hour: number) => void;
+  onFpsUpdate?: (fps: number) => void;
+  onPerfUpdate?: (snapshot: PerfSnapshot) => void;
+}
+
+export interface DrivingGameEngine {
+  setPhase: (phase: GamePhase) => void;
+  setEnvironment: (env: EnvironmentSettings) => void;
+  setGraphicsQuality: (quality: GraphicsQuality) => void;
+  setAdvancedGraphics: (settings: AdvancedGraphicsSettings) => void;
+  setCameraMode: (mode: CameraMode) => void;
+  setMuted: (muted: boolean) => void;
+  resetVehicle: (fullLapReset?: boolean) => void;
+  unlockAudio: () => void;
+  setPerfAnalyzerOpen: (open: boolean) => void;
+  setPerfFeatureToggle: (key: PerfFeatureKey, enabled: boolean) => void;
+  resetPerfFeatureToggles: () => void;
+  runPerfBenchmark: () => void;
+  dispose: () => void;
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probeCanvas = document.createElement('canvas');
+    const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export function createDrivingGameEngine(
+  container: HTMLElement,
+  track: TrackData,
+  initialPhase: GamePhase,
+  initialEnv: EnvironmentSettings,
+  initialGraphics: GraphicsQuality,
+  initialAdvanced: AdvancedGraphicsSettings,
+  callbacks: EngineCallbacks
+): DrivingGameEngine {
+  const isSoftwareGl = detectSoftwareWebGL();
+  let currentGraphics: GraphicsConfig = getGraphicsConfig(initialGraphics);
+  let advancedGraphics: AdvancedGraphicsSettings = normalizeAdvancedGraphics(initialAdvanced);
+
+  // 1. Renderer setup (Three.js studio PBR + Software-WebGL guard + Graphics Quality)
+  const renderer = new THREE.WebGLRenderer({
+    antialias: !isSoftwareGl,
+    powerPreference: 'high-performance',
+  });
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.1;
+  renderer.setPixelRatio(
+    isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, currentGraphics.maxPixelRatio)
+  );
+  const initialShadowsOn = currentGraphics.shadowsEnabled && !isSoftwareGl;
+  renderer.shadowMap.enabled = initialShadowsOn;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = initialShadowsOn;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+
+  renderer.domElement.style.display = 'block';
+  renderer.domElement.style.width = '100%';
+  renderer.domElement.style.height = '100%';
+  container.innerHTML = '';
+  container.appendChild(renderer.domElement);
+
+  // 2. Scene, Environment Reflections & Horizon-Matched Fog
+  const scene = new THREE.Scene();
+  const fog = new THREE.FogExp2(0xbbe3fa, 0.00145);
+  scene.fog = fog;
+  scene.background = new THREE.Color(0x5cc7fc);
+
+  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environment = envTex;
+  scene.environmentIntensity = 0.4;
+  pmremGenerator.dispose();
+
+  // 3. Camera
+  const camera = new THREE.PerspectiveCamera(
+    64,
+    (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
+    0.1,
+    1300
+  );
+
+  // 4. Lighting Rig (Warm Sun Key + Cool Hemisphere Fill, crisp tight shadow frustum)
+  const hemiLight = new THREE.HemisphereLight(0x8fd6ff, 0x5c8a3a, 0.8);
+  scene.add(hemiLight);
+
+  const sunLight = new THREE.DirectionalLight(0xfff6dd, 2.75);
+  sunLight.position.set(60, 110, -40);
+  sunLight.castShadow = initialShadowsOn;
+  sunLight.shadow.mapSize.width = currentGraphics.shadowMapSize;
+  sunLight.shadow.mapSize.height = currentGraphics.shadowMapSize;
+  sunLight.shadow.camera.near = 6;
+  sunLight.shadow.camera.far = 200;
+  function applyShadowFrustum(quality: GraphicsQuality) {
+    const shadowSpan = quality === 'high' ? 38 : 32;
+    sunLight.shadow.camera.left = -shadowSpan;
+    sunLight.shadow.camera.right = shadowSpan;
+    sunLight.shadow.camera.top = shadowSpan;
+    sunLight.shadow.camera.bottom = -shadowSpan;
+    sunLight.shadow.camera.updateProjectionMatrix();
+  }
+  applyShadowFrustum(currentGraphics.quality);
+  sunLight.shadow.bias = -0.0004;
+  sunLight.shadow.normalBias = 0.035;
+  scene.add(sunLight, sunLight.target);
+
+  // Subtle moonlight fill when sun sets
+  const moonLight = new THREE.DirectionalLight(0x9cb8f0, 0.0);
+  moonLight.position.set(-40, 80, 50);
+  scene.add(moonLight);
+
+  // 5. Build Procedural World, Flora, Sky/Weather & Composite First-Person Roadster
+  const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
+  const distanceFogUniforms = createDistanceFogUniforms();
+  const skyWeather = createSkyAndWeatherSystem();
+  let worldFlora = createWorldFloraSystem(track, textures, currentGraphics);
+  const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
+  const tireSpray = createTireSpraySystem();
+
+  // Attach custom distance-based atmospheric fog shader to terrain, hills, flora & bike
+  applyDistanceFogToObject(skyWeather.group, distanceFogUniforms);
+  applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+  applyDistanceFogToObject(vehicleRig.root, distanceFogUniforms);
+
+  scene.add(skyWeather.group);
+  scene.add(worldFlora.group);
+  scene.add(vehicleRig.root);
+  scene.add(tireSpray.group);
+
+  if (!isSoftwareGl) {
+    renderer.compile(scene, camera);
+  }
+
+  // 5b. Speed-driven dynamic motion blur post-processing pipeline
+  const motionBlur = createMotionBlurPostProcessor(
+    renderer,
+    scene,
+    camera,
+    container.clientWidth || window.innerWidth,
+    Math.max(1, container.clientHeight || window.innerHeight),
+    isSoftwareGl,
+    currentGraphics.quality
+  );
+  motionBlur.setEnabled(advancedGraphics.motionBlur);
+  worldFlora.setParticlesEnabled(advancedGraphics.particles);
+  tireSpray.setEnabled(advancedGraphics.particles);
+
+  function applyRendererGraphics(nextCfg: GraphicsConfig) {
+    const nextPixelRatio = isSoftwareGl
+      ? 1
+      : Math.min(window.devicePixelRatio, nextCfg.maxPixelRatio);
+    renderer.setPixelRatio(nextPixelRatio);
+    motionBlur.setQuality(nextCfg.quality);
+    motionBlur.setSize(
+      container.clientWidth || window.innerWidth,
+      Math.max(1, container.clientHeight || window.innerHeight),
+      nextPixelRatio
+    );
+    const prevShadows = renderer.shadowMap.enabled;
+    const nextShadows = nextCfg.shadowsEnabled && perfToggles.shadows && !isSoftwareGl;
+    renderer.shadowMap.enabled = nextShadows;
+    sunLight.castShadow = nextShadows;
+    applyShadowFrustum(nextCfg.quality);
+
+    if (
+      sunLight.shadow.mapSize.width !== nextCfg.shadowMapSize ||
+      sunLight.shadow.mapSize.height !== nextCfg.shadowMapSize
+    ) {
+      sunLight.shadow.mapSize.set(nextCfg.shadowMapSize, nextCfg.shadowMapSize);
+      if (sunLight.shadow.map) {
+        sunLight.shadow.map.dispose();
+        sunLight.shadow.map = null;
+      }
+    }
+    forceShadowRefresh = true;
+    renderer.shadowMap.needsUpdate = nextShadows;
+
+    // Recompile scene materials when shadow map state flips on GPU so shadows toggle cleanly
+    if (prevShadows !== nextShadows) {
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.material) {
+          if (Array.isArray(mesh.material)) {
+            mesh.material.forEach((m) => {
+              m.needsUpdate = true;
+            });
+          } else {
+            mesh.material.needsUpdate = true;
+          }
+        }
+      });
+    }
+  }
+
+  // 5c. Performance Analyzer & Live Feature Isolator State
+  let perfOpen = false;
+  let perfToggles: PerfFeatureToggles = createDefaultPerfToggles();
+  const perfTracker = new PerfRollingTracker();
+  let perfEmitAccum = 0;
+
+  interface BenchmarkState {
+    running: boolean;
+    stepIndex: number; // -1 = baseline, 0..PERF_FEATURES.length-1 = isolate feature i
+    stepFrames: number;
+    frameTimeSum: number;
+    drawCallsSum: number;
+    trianglesSum: number;
+    measuredSamples: number;
+    baselineFrameMs: number;
+    baselineDrawCalls: number;
+    baselineTriangles: number;
+    rawSamples: PerfRawFeatureSample[];
+    savedToggles: PerfFeatureToggles;
+    lastResults: PerfFeatureCostResult[];
+    lastBaselineMs: number | null;
+  }
+
+  const benchmark: BenchmarkState = {
+    running: false,
+    stepIndex: -1,
+    stepFrames: 0,
+    frameTimeSum: 0,
+    drawCallsSum: 0,
+    trianglesSum: 0,
+    measuredSamples: 0,
+    baselineFrameMs: 16.6,
+    baselineDrawCalls: 0,
+    baselineTriangles: 0,
+    rawSamples: [],
+    savedToggles: createDefaultPerfToggles(),
+    lastResults: [],
+    lastBaselineMs: null,
+  };
+
+  function applyPerfTogglesToScene() {
+    skyWeather.setCloudsEnabled(perfToggles.volumetricClouds);
+    motionBlur.setEnabled(advancedGraphics.motionBlur && perfToggles.motionBlur);
+    worldFlora.setFeatureVisibility('terrain', perfToggles.terrain);
+    worldFlora.setFeatureVisibility('treesAndBushes', perfToggles.treesAndBushes);
+    worldFlora.setFeatureVisibility('grassAndFlowers', perfToggles.grassAndFlowers);
+    worldFlora.setFeatureVisibility('roadDetails', perfToggles.roadDetails);
+    const particlesOn = advancedGraphics.particles && perfToggles.particles;
+    worldFlora.setParticlesEnabled(particlesOn);
+    tireSpray.setEnabled(particlesOn);
+
+    const prevShadows = renderer.shadowMap.enabled;
+    const nextShadows = currentGraphics.shadowsEnabled && perfToggles.shadows && !isSoftwareGl;
+    renderer.shadowMap.enabled = nextShadows;
+    sunLight.castShadow = nextShadows;
+    if (nextShadows) {
+      forceShadowRefresh = true;
+      renderer.shadowMap.needsUpdate = true;
+    }
+    if (prevShadows !== nextShadows) {
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.material) {
+          if (Array.isArray(mesh.material)) {
+            mesh.material.forEach((m) => {
+              m.needsUpdate = true;
+            });
+          } else {
+            mesh.material.needsUpdate = true;
+          }
+        }
+      });
+    }
+  }
+
+  function buildPerfSnapshot(): PerfSnapshot {
+    const summary = perfTracker.getSummary();
+    const totalSteps = PERF_FEATURES.length + 1;
+    const progress = benchmark.running
+      ? Math.min(1, (benchmark.stepIndex + 1 + benchmark.stepFrames / 18) / totalSteps)
+      : benchmark.lastResults.length > 0
+        ? 1
+        : 0;
+    const stepLabel = benchmark.running
+      ? benchmark.stepIndex < 0
+        ? 'Measuring full scene baseline…'
+        : `Isolating ${PERF_FEATURES[benchmark.stepIndex].label}…`
+      : null;
+
+    return {
+      avgFps: summary.avgFps,
+      onePercentLowFps: summary.onePercentLowFps,
+      frameTimeMs: summary.frameTimeMs,
+      cpu: summary.cpu,
+      renderer: {
+        drawCalls: renderer.info.render.calls,
+        triangles: renderer.info.render.triangles,
+        lines: renderer.info.render.lines,
+        geometries: renderer.info.memory.geometries,
+        textures: renderer.info.memory.textures,
+        programs: renderer.info.programs ? renderer.info.programs.length : 0,
+        pixelRatio: renderer.getPixelRatio(),
+        width: renderer.domElement.width,
+        height: renderer.domElement.height,
+        shadowsEnabled: renderer.shadowMap.enabled,
+        quality: currentGraphics.quality,
+      },
+      toggles: { ...perfToggles },
+      benchmarkRunning: benchmark.running,
+      benchmarkProgress: progress,
+      benchmarkStepLabel: stepLabel,
+      benchmarkResults: benchmark.lastResults,
+      benchmarkBaselineMs: benchmark.lastBaselineMs,
+    };
+  }
+
+  function stepBenchmarkFrame(frameDeltaMs: number) {
+    if (!benchmark.running) return;
+
+    const WARMUP_FRAMES = 4;
+    const MEASURE_FRAMES = 14;
+    benchmark.stepFrames++;
+
+    if (benchmark.stepFrames > WARMUP_FRAMES) {
+      benchmark.frameTimeSum += Math.max(0.5, Math.min(250, frameDeltaMs));
+      benchmark.drawCallsSum += renderer.info.render.calls;
+      benchmark.trianglesSum += renderer.info.render.triangles;
+      benchmark.measuredSamples++;
+    }
+
+    if (benchmark.measuredSamples >= MEASURE_FRAMES) {
+      const avgMs = benchmark.frameTimeSum / benchmark.measuredSamples;
+      const avgCalls = benchmark.drawCallsSum / benchmark.measuredSamples;
+      const avgTris = benchmark.trianglesSum / benchmark.measuredSamples;
+
+      if (benchmark.stepIndex < 0) {
+        benchmark.baselineFrameMs = avgMs;
+        benchmark.baselineDrawCalls = avgCalls;
+        benchmark.baselineTriangles = avgTris;
+      } else {
+        const feat = PERF_FEATURES[benchmark.stepIndex];
+        benchmark.rawSamples.push({
+          key: feat.key,
+          disabledFrameMs: avgMs,
+          disabledDrawCalls: avgCalls,
+          disabledTriangles: avgTris,
+        });
+      }
+
+      benchmark.stepIndex++;
+      benchmark.stepFrames = 0;
+      benchmark.frameTimeSum = 0;
+      benchmark.drawCallsSum = 0;
+      benchmark.trianglesSum = 0;
+      benchmark.measuredSamples = 0;
+
+      if (benchmark.stepIndex >= PERF_FEATURES.length) {
+        // Complete: restore user's toggles and compute ranked cost breakdown
+        benchmark.running = false;
+        perfToggles = { ...benchmark.savedToggles };
+        applyPerfTogglesToScene();
+        benchmark.lastBaselineMs = benchmark.baselineFrameMs;
+        benchmark.lastResults = computeFeatureCostRanking(
+          benchmark.baselineFrameMs,
+          benchmark.baselineDrawCalls,
+          benchmark.baselineTriangles,
+          benchmark.rawSamples
+        );
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
+      } else {
+        // Isolate next feature (disable ONLY this feature relative to full baseline)
+        perfToggles = createDefaultPerfToggles();
+        perfToggles[PERF_FEATURES[benchmark.stepIndex].key] = false;
+        applyPerfTogglesToScene();
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
+      }
+    }
+  }
+
+  // 6. Audio & State
+  const audio = createGameAudioEngine();
+  audio.setTreeAnchors(worldFlora.treeAnchors);
+  audio.setPaused(initialPhase !== 'playing');
+  let phase: GamePhase = initialPhase;
+  let env: EnvironmentSettings = { ...initialEnv };
+  let cameraMode: CameraMode = 'cockpit';
+  let vehicleState: VehicleState = createInitialVehicleState(track);
+
+  // Keyboard input hub (listens on window, clears on blur/visibilitychange)
+  const keysPressed = new Set<string>();
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'ArrowLeft' ||
+      e.code === 'ArrowRight' ||
+      e.code === 'Space'
+    ) {
+      if (phase === 'playing') {
+        e.preventDefault();
+      }
+    }
+    if (phase === 'playing') {
+      audio.unlock();
+    }
+    keysPressed.add(e.code);
+  }
+
+  function onKeyUp(e: KeyboardEvent) {
+    keysPressed.delete(e.code);
+  }
+
+  function clearInputs() {
+    keysPressed.clear();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) clearInputs();
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', clearInputs);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  // WebGL context loss safety
+  function onContextLost(e: Event) {
+    e.preventDefault();
+  }
+  renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+
+  // Responsive ResizeObserver
+  function handleResize() {
+    const w = container.clientWidth || window.innerWidth;
+    const h = Math.max(1, container.clientHeight || window.innerHeight);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+    motionBlur.setSize(w, h, renderer.getPixelRatio());
+  }
+  const resizeObserver = new ResizeObserver(handleResize);
+  resizeObserver.observe(container);
+  window.addEventListener('resize', handleResize);
+
+  // Pre-allocated scratch math helpers (zero GC inside tick!)
+  const _carPos = new THREE.Vector3();
+  const _camTargetPos = new THREE.Vector3();
+  const _camLookAt = new THREE.Vector3();
+  const _camCurrentPos = new THREE.Vector3();
+  const _camCurrentLook = new THREE.Vector3();
+  const _forwardVec = new THREE.Vector3();
+  const _rightVec = new THREE.Vector3();
+  const _upVec = new THREE.Vector3(0, 1, 0);
+  const _localOffset = new THREE.Vector3();
+  const _quat = new THREE.Quaternion();
+  const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const _camWorldPos = new THREE.Vector3();
+  const _camWorldForward = new THREE.Vector3();
+  const _camWorldUp = new THREE.Vector3();
+  const _bikeLightPos = new THREE.Vector3();
+  const _bikeLightDir = new THREE.Vector3();
+  const _listenerPose: SpatialListenerPose = {
+    x: 0,
+    y: 2,
+    z: 0,
+    forwardX: 0,
+    forwardY: 0,
+    forwardZ: -1,
+    upX: 0,
+    upY: 1,
+    upZ: 0,
+  };
+
+  let cameraInitialized = false;
+  let lastTimeMs = performance.now();
+  let elapsedSeconds = 0;
+  let hudAccum = 0;
+  let timeSyncAccum = 0;
+  let fpsFrames = 0;
+  let fpsWindowStartMs = lastTimeMs;
+  let forceShadowRefresh = true;
+  let lastShadowSnapX = Number.NaN;
+  let lastShadowSnapZ = Number.NaN;
+  let lastShadowSunX = Number.NaN;
+  let lastShadowSunY = Number.NaN;
+  let shadowMoveFrameCounter = 0;
+  let lightningFlash = 0;
+  let nextLightningTimer = 4.5;
+  let lastWallThudTime = -10;
+  let frameId = 0;
+  let disposed = false;
+
+  function readDrivingInput(): DrivingInput {
+    const up = keysPressed.has('KeyW') || keysPressed.has('ArrowUp');
+    const down = keysPressed.has('KeyS') || keysPressed.has('ArrowDown');
+    const left = keysPressed.has('KeyA') || keysPressed.has('ArrowLeft');
+    const right = keysPressed.has('KeyD') || keysPressed.has('ArrowRight');
+    const handbrake = keysPressed.has('Space');
+    return {
+      throttle: up ? 1 : 0,
+      brake: down ? 1 : 0,
+      steer: (left ? 1 : 0) - (right ? 1 : 0),
+      handbrake,
+    };
+  }
+
+  let vehicleVisualY = vehicleState.y;
+  let vehicleRoadDistance = 0;
+  let smoothedFrameSway = 0;
+
+  function syncVehicleTransform(v: VehicleState, frameSwayRoll = 0) {
+    const roadQuery = track.queryRoad(v.x, v.z);
+    vehicleRoadDistance = roadQuery.distance;
+    vehicleVisualY = v.y + computeRoadSurfaceLift(roadQuery.distance);
+    vehicleRig.root.position.set(v.x, vehicleVisualY, v.z);
+    // In vehicleRig local space, +Z is forward, +X is left when heading=0 -> rotation.y = heading.
+    // Adding frameSwayRoll around local Z rocks the top of the bike frame left & right around the tire contact line (y = 0)!
+    _euler.set(-v.pitch, v.heading, v.roll + frameSwayRoll, 'YXZ');
+    vehicleRig.root.quaternion.setFromEuler(_euler);
+    vehicleRig.root.updateMatrixWorld(true);
+  }
+
+  function computeHudSnapshot(lightActive: boolean): HudSnapshot {
+    return {
+      speedKmh: Math.round(Math.abs(vehicleState.speed) * 3.6),
+      gear: vehicleState.gear,
+      rpm: vehicleState.rpm,
+      cadenceRpm: vehicleState.cadenceRpm,
+      lap: vehicleState.lap,
+      lapTime: vehicleState.lapTime,
+      bestLapTime: vehicleState.bestLapTime,
+      distanceKm: vehicleState.distanceMeters / 1000,
+      onRoad: vehicleState.onRoad,
+      zoneName: vehicleState.zoneName,
+      recentCheckpointName: vehicleState.recentCheckpointName,
+      lightActive,
+      playerX: vehicleState.x,
+      playerZ: vehicleState.z,
+      playerHeading: vehicleState.heading,
+      nextCheckpointIndex: vehicleState.nextCheckpointIndex,
+      timeOfDay: env.timeOfDay,
+    };
+  }
+
+  // Place vehicle at spawn immediately so frame 0 is grounded & framed
+  syncVehicleTransform(vehicleState);
+
+  function afterDraw(cb: () => void) {
+    if (disposed) return;
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    if (gl && typeof gl.fenceSync === 'function') {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    } else {
+      frameId = window.setTimeout(cb, 80);
+    }
+  }
+
+  function tick() {
+    if (disposed) return;
+
+    const nowMs = performance.now();
+    const frameDeltaMs = Math.max(1, nowMs - lastTimeMs);
+    const rawDt = frameDeltaMs / 1000;
+    lastTimeMs = nowMs;
+    const dt = Math.min(rawDt, 0.05);
+    const measurePerf = perfOpen || benchmark.running;
+    let tMark = measurePerf ? performance.now() : 0;
+    let cpuPhysicsMs = 0;
+    let cpuSkyMs = 0;
+    let cpuFloraMs = 0;
+    let cpuSprayMs = 0;
+    let cpuAudioMs = 0;
+    let cpuRenderMs = 0;
+
+    if (phase !== 'paused') {
+      elapsedSeconds += dt;
+    }
+
+    // Auto-cycle time of day smoothly if enabled (~1 full 24h cycle every 96 seconds)
+    if (phase !== 'paused' && env.autoCycleTime) {
+      env.timeOfDay = (env.timeOfDay + dt * 0.25) % 24;
+      timeSyncAccum += dt;
+      if (timeSyncAccum >= 0.25) {
+        timeSyncAccum = 0;
+        callbacks.onTimeAutoAdvance?.(env.timeOfDay);
+      }
+    }
+
+    // Storm lightning controller
+    if (phase !== 'paused' && env.weather === 'storm') {
+      nextLightningTimer -= dt;
+      if (nextLightningTimer <= 0) {
+        lightningFlash = 1.0;
+        nextLightningTimer = 4.5 + Math.random() * 6.5;
+        audio.playThunder();
+      }
+      lightningFlash = Math.max(0, lightningFlash - dt * 3.8);
+    } else {
+      lightningFlash = 0;
+    }
+
+    const atmo = computeAtmosphere(env.timeOfDay, env.weather, lightningFlash);
+    const lightActive =
+      env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
+
+    // Update cyclist physics during playing phase
+    let input: DrivingInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
+    if (phase === 'playing') {
+      input = readDrivingInput();
+      const stepRes = stepVehicle(vehicleState, input, track, env.weather, dt);
+      vehicleState = stepRes.state;
+      if (stepRes.passedCheckpoint) {
+        audio.playCheckpointChime(stepRes.completedLap);
+      }
+      if (stepRes.hitWall && elapsedSeconds - lastWallThudTime > 0.35) {
+        lastWallThudTime = elapsedSeconds;
+        audio.playWallThud();
+      }
+    }
+
+    // Hide rider's own head/torso only in 1st-person Rider view so nothing clips into the camera
+    vehicleRig.setFirstPersonMode(phase !== 'title' && cameraMode === 'cockpit');
+
+    // Update cyclist animations (steering fork, spinning aero wheels, speed-scaled IK pedaling, torso lean, live bike computer, central Light)
+    const nightBacklight = 1 - atmo.daylightFactor;
+    const isPedaling = phase === 'playing' && input.throttle > 0 && vehicleState.speed > 0.15;
+    const speedRatio = Math.min(1, Math.abs(vehicleState.speed) / 19.5);
+    const dynamicCadenceRpm = isPedaling
+      ? Math.round(
+          Math.max(18, Math.min(120, vehicleState.cadenceRpm * (0.78 + 0.28 * speedRatio)))
+        )
+      : 0;
+    vehicleRig.update(
+      phase === 'paused' ? 0 : dt,
+      vehicleState.speed,
+      vehicleState.wheelTurn,
+      vehicleState.steerAngle,
+      phase === 'playing' ? input.steer : 0,
+      dynamicCadenceRpm,
+      isPedaling,
+      vehicleState.gear,
+      lightActive,
+      nightBacklight
+    );
+
+    // Compute speed-scaled bike pedal sway (top of frame rocks left-right as rider pedals) & camera shake
+    const rideFeel = computeBikeSwayAndCameraShake({
+      speedMs: phase === 'title' ? 0 : vehicleState.speed,
+      crankAngle: vehicleRig.getCrankAngle(),
+      isPedaling,
+      cadenceRpm: dynamicCadenceRpm,
+      onRoad: vehicleState.onRoad,
+      trauma: vehicleState.trauma,
+      elapsed: elapsedSeconds,
+      cameraMode,
+    });
+    if (phase !== 'paused') {
+      smoothedFrameSway = THREE.MathUtils.damp(
+        smoothedFrameSway,
+        phase === 'title' ? 0 : rideFeel.frameSwayRoll,
+        12,
+        dt
+      );
+    }
+
+    syncVehicleTransform(vehicleState, smoothedFrameSway);
+    _carPos.set(vehicleState.x, vehicleVisualY, vehicleState.z);
+
+    // Update atmosphere lights, distance-based atmospheric fog shader & tone mapping
+    renderer.toneMappingExposure = atmo.exposure;
+    fog.color.setRGB(atmo.fogColor.r, atmo.fogColor.g, atmo.fogColor.b);
+    fog.density = atmo.fogDensity;
+    (scene.background as THREE.Color).setRGB(atmo.skyHorizon.r, atmo.skyHorizon.g, atmo.skyHorizon.b);
+
+    hemiLight.color.setRGB(atmo.hemiSkyColor.r, atmo.hemiSkyColor.g, atmo.hemiSkyColor.b);
+    hemiLight.groundColor.setRGB(
+      atmo.hemiGroundColor.r,
+      atmo.hemiGroundColor.g,
+      atmo.hemiGroundColor.b
+    );
+    hemiLight.intensity = atmo.hemiIntensity;
+
+    sunLight.color.setRGB(atmo.sunColor.r, atmo.sunColor.g, atmo.sunColor.b);
+    sunLight.intensity = atmo.sunIntensity;
+    // Snap shadow frustum anchor to a 0.5m world grid to eliminate shadow texel swimming
+    // and avoid redundant shadow-map passes when stationary
+    const shadowSnapX = Math.round(_carPos.x * 2) * 0.5;
+    const shadowSnapY = Math.round(_carPos.y * 2) * 0.5;
+    const shadowSnapZ = Math.round(_carPos.z * 2) * 0.5;
+    sunLight.position.set(
+      shadowSnapX + atmo.sunDirection.x * 110,
+      shadowSnapY + Math.max(12, atmo.sunDirection.y * 110),
+      shadowSnapZ + atmo.sunDirection.z * 110
+    );
+    sunLight.target.position.set(shadowSnapX, shadowSnapY, shadowSnapZ);
+    sunLight.target.updateMatrixWorld();
+
+    if (renderer.shadowMap.enabled) {
+      const movedCell = shadowSnapX !== lastShadowSnapX || shadowSnapZ !== lastShadowSnapZ;
+      const sunMoved =
+        Math.abs(atmo.sunDirection.x - lastShadowSunX) > 0.002 ||
+        Math.abs(atmo.sunDirection.y - lastShadowSunY) > 0.002;
+      if (forceShadowRefresh || movedCell || sunMoved) {
+        renderer.shadowMap.needsUpdate = true;
+        forceShadowRefresh = false;
+        lastShadowSnapX = shadowSnapX;
+        lastShadowSnapZ = shadowSnapZ;
+        lastShadowSunX = atmo.sunDirection.x;
+        lastShadowSunY = atmo.sunDirection.y;
+        shadowMoveFrameCounter = 0;
+      } else if (phase === 'playing' && Math.abs(vehicleState.speed) > 0.05) {
+        shadowMoveFrameCounter++;
+        // High updates cyclist shadow every moving frame; Medium updates every 2nd moving frame for extra FPS
+        if (currentGraphics.quality === 'high' || shadowMoveFrameCounter % 2 === 0) {
+          renderer.shadowMap.needsUpdate = true;
+        }
+      }
+    }
+
+    moonLight.intensity = atmo.moonIntensity;
+    moonLight.position.set(
+      _carPos.x + atmo.moonDirection.x * 90,
+      _carPos.y + Math.max(16, atmo.moonDirection.y * 90),
+      _carPos.z + atmo.moonDirection.z * 90
+    );
+
+    scene.environmentIntensity = 0.16 + atmo.daylightFactor * 0.26;
+
+    // Sky & clouds update is synced right after camera orientation so shooting stars align cleanly ahead
+
+    // --- Camera Choreography ---
+    if (phase === 'title') {
+      // Live World Scenic Valley Flyover behind our stylized cyclist on Stonegate Lane!
+      const swayX = Math.sin(elapsedSeconds * 0.28) * 1.65;
+      const bobY = Math.sin(elapsedSeconds * 0.42) * 0.28;
+      _camTargetPos.set(
+        vehicleState.x + 2.25 + swayX,
+        vehicleVisualY + 2.4 + bobY,
+        vehicleState.z + 5.2
+      );
+      _camLookAt.set(
+        vehicleState.x + 0.35,
+        vehicleVisualY + 1.55,
+        vehicleState.z - 28
+      );
+      const titleTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
+      if (!cameraInitialized) {
+        camera.fov = titleTargetFov;
+        camera.updateProjectionMatrix();
+      } else if (Math.abs(titleTargetFov - camera.fov) > 0.002) {
+        camera.fov += (titleTargetFov - camera.fov) * (1 - Math.exp(-9 * dt));
+        camera.updateProjectionMatrix();
+      }
+
+      if (!cameraInitialized) {
+        _camCurrentPos.copy(_camTargetPos);
+        _camCurrentLook.copy(_camLookAt);
+        cameraInitialized = true;
+      } else {
+        const k = 1 - Math.exp(-3.5 * dt);
+        _camCurrentPos.lerp(_camTargetPos, k);
+        _camCurrentLook.lerp(_camLookAt, k);
+      }
+      camera.position.copy(_camCurrentPos);
+      camera.lookAt(_camCurrentLook);
+      camera.rotation.z = 0;
+    } else {
+      // Playing or Paused: First-Person Rider (default), Over-the-Shoulder, or Chase Cam
+      _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
+      _rightVec.set(-_forwardVec.z, 0, _forwardVec.x);
+
+      // Subtle dynamic FOV widening at aero sprint pace around the user's configured base FoV
+      const speedFrac = Math.min(1, Math.abs(vehicleState.speed) / 19.5);
+      const targetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, speedFrac);
+      if (Math.abs(targetFov - camera.fov) > 0.002) {
+        camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6 * dt));
+        camera.updateProjectionMatrix();
+      }
+
+      // Speed-scaled camera shake (road buzz, aero buffeting, cadence bob, trauma & off-road rumble)
+      const shakeX = rideFeel.camShakeX;
+      const shakeY = rideFeel.camShakeY;
+      const shakeRoll = rideFeel.camShakeRoll;
+
+      if (cameraMode === 'cockpit' || cameraMode === 'hood') {
+        const anchor =
+          cameraMode === 'cockpit'
+            ? vehicleRig.cockpitCameraAnchor
+            : vehicleRig.hoodCameraAnchor;
+
+        _localOffset.copy(anchor);
+        _localOffset.x += shakeX;
+        _localOffset.y += shakeY;
+        _camTargetPos.copy(_localOffset).applyMatrix4(vehicleRig.root.matrixWorld);
+
+        // Look smoothly down the lane & slightly into turns
+        const lookAheadDist = 24;
+        const turnLookShift = -vehicleState.steerAngle * 4.5;
+        const pitchDrop = cameraMode === 'cockpit' ? -5.4 : -1.85;
+        _camLookAt.set(
+          _camTargetPos.x + _forwardVec.x * lookAheadDist + _rightVec.x * turnLookShift,
+          _camTargetPos.y + Math.sin(vehicleState.pitch) * lookAheadDist + pitchDrop,
+          _camTargetPos.z + _forwardVec.z * lookAheadDist + _rightVec.z * turnLookShift
+        );
+
+        camera.position.copy(_camTargetPos);
+        camera.lookAt(_camLookAt);
+        // Subtle natural banking roll into turns + speed/cadence micro-roll
+        camera.rotateZ(
+          -vehicleState.roll * (cameraMode === 'cockpit' ? 0.55 : 0.25) - shakeRoll
+        );
+      } else {
+        // Chase Cam behind cyclist with smooth exponential damping + subtle speed shake
+        const chaseDist = 3.85;
+        const chaseHeight = 1.95;
+        _camTargetPos.set(
+          vehicleState.x - _forwardVec.x * chaseDist + _rightVec.x * shakeX,
+          vehicleVisualY + chaseHeight + shakeY,
+          vehicleState.z - _forwardVec.z * chaseDist + _rightVec.z * shakeX
+        );
+        _camLookAt.set(
+          vehicleState.x + _forwardVec.x * 12,
+          vehicleVisualY + 1.15,
+          vehicleState.z + _forwardVec.z * 12
+        );
+
+        const dampPos = 1 - Math.exp(-8.5 * dt);
+        const dampLook = 1 - Math.exp(-10 * dt);
+        _camCurrentPos.lerp(_camTargetPos, dampPos);
+        _camCurrentLook.lerp(_camLookAt, dampLook);
+        camera.position.copy(_camCurrentPos);
+        camera.lookAt(_camCurrentLook);
+        camera.rotateZ(-shakeRoll);
+        _quat.setFromAxisAngle(_upVec, 0);
+      }
+    }
+
+    // Sync 3D spatial audio listener & distance-based fog shader uniforms to rendered camera pose
+    camera.updateMatrixWorld();
+    camera.getWorldPosition(_camWorldPos);
+    const distanceFogParams = computeDistanceFogParams(atmo, env.weather, env.timeOfDay);
+    syncDistanceFogUniforms(distanceFogUniforms, distanceFogParams, _camWorldPos.y);
+    camera.getWorldDirection(_camWorldForward);
+    _camWorldUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+    vehicleRig.getFrontLightWorldRay(_bikeLightPos, _bikeLightDir);
+
+    if (measurePerf) {
+      const now = performance.now();
+      cpuPhysicsMs = now - tMark;
+      tMark = now;
+    }
+
+    // Update volumetric sky, clouds, rain & 30-min night shooting stars aligned with viewer heading
+    skyWeather.update(
+      phase === 'paused' ? 0 : dt,
+      elapsedSeconds,
+      atmo,
+      _carPos,
+      vehicleState.speed,
+      env.weather,
+      env.timeOfDay,
+      _camWorldForward,
+      lightningFlash
+    );
+    if (measurePerf) {
+      const now = performance.now();
+      cpuSkyMs = now - tMark;
+      tMark = now;
+    }
+
+    // Update speed- and weather-scaled tire water/dirt/mud spray particles behind the tires
+    tireSpray.update({
+      dt: phase === 'paused' ? 0 : dt,
+      vehicleX: vehicleState.x,
+      vehicleY: vehicleVisualY,
+      vehicleZ: vehicleState.z,
+      heading: vehicleState.heading,
+      speedMs: vehicleState.speed,
+      steerAngle: vehicleState.steerAngle,
+      onRoad: vehicleState.onRoad,
+      distanceFromRoadCenter: vehicleRoadDistance,
+      weather: env.weather,
+      atmo,
+      cameraQuaternion: camera.quaternion,
+      active: phase === 'playing',
+    });
+    if (measurePerf) {
+      const now = performance.now();
+      cpuSprayMs = now - tMark;
+      tMark = now;
+    }
+
+    // Update wind-swaying flora, dynamic rain puddles, asphalt wear & bike-light-reactive cat-eye studs
+    worldFlora.update(
+      elapsedSeconds,
+      atmo.windStrength,
+      atmo.roadWetness,
+      Math.max(nightBacklight, env.weather === 'fog' ? 0.55 : 0),
+      env.weather,
+      phase === 'paused' ? 0 : dt,
+      atmo,
+      _carPos,
+      lightActive,
+      _camWorldPos,
+      _camWorldForward,
+      env.timeOfDay,
+      _bikeLightPos,
+      _bikeLightDir
+    );
+    if (measurePerf) {
+      const now = performance.now();
+      cpuFloraMs = now - tMark;
+      tMark = now;
+    }
+
+    _listenerPose.x = _camWorldPos.x;
+    _listenerPose.y = _camWorldPos.y;
+    _listenerPose.z = _camWorldPos.z;
+    _listenerPose.forwardX = _camWorldForward.x;
+    _listenerPose.forwardY = _camWorldForward.y;
+    _listenerPose.forwardZ = _camWorldForward.z;
+    _listenerPose.upX = _camWorldUp.x;
+    _listenerPose.upY = _camWorldUp.y;
+    _listenerPose.upZ = _camWorldUp.z;
+
+    audio.update({
+      rpm: vehicleState.rpm,
+      speedMs: vehicleState.speed,
+      throttle: input.throttle,
+      rainIntensity: atmo.rainIntensity,
+      onRoad: vehicleState.onRoad,
+      timeOfDay: env.timeOfDay,
+      weather: env.weather,
+      windStrength: atmo.windStrength,
+      daylightFactor: atmo.daylightFactor,
+      dt: phase === 'paused' ? 0 : dt,
+      elapsed: elapsedSeconds,
+      listener: _listenerPose,
+    });
+    if (measurePerf) {
+      const now = performance.now();
+      cpuAudioMs = now - tMark;
+      tMark = now;
+    }
+
+    motionBlur.update(
+      phase === 'paused' ? 0 : dt,
+      vehicleState.speed,
+      vehicleState.steerAngle,
+      cameraMode,
+      phase,
+      elapsedSeconds,
+      camera.aspect
+    );
+    motionBlur.render();
+    if (measurePerf) {
+      cpuRenderMs = performance.now() - tMark;
+      perfTracker.recordFrame(
+        frameDeltaMs,
+        cpuPhysicsMs,
+        cpuSkyMs,
+        cpuFloraMs,
+        cpuSprayMs,
+        cpuAudioMs,
+        cpuRenderMs
+      );
+      stepBenchmarkFrame(frameDeltaMs);
+      perfEmitAccum += rawDt;
+      if (perfEmitAccum >= 0.22) {
+        perfEmitAccum = 0;
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
+      }
+    }
+
+    // Zero-GC rolling FPS counter (~2.8 Hz updates so UI stays decoupled from render loop)
+    fpsFrames++;
+    const fpsElapsedMs = nowMs - fpsWindowStartMs;
+    if (fpsElapsedMs >= 350) {
+      const measuredFps = Math.max(1, Math.round((fpsFrames * 1000) / fpsElapsedMs));
+      callbacks.onFpsUpdate?.(measuredFps);
+      fpsFrames = 0;
+      fpsWindowStartMs = nowMs;
+    }
+
+    // Throttle React HUD updates to ~10 Hz so React reconciliation stays decoupled from render loop
+    hudAccum += dt;
+    if (hudAccum >= 0.1) {
+      hudAccum = 0;
+      callbacks.onHudUpdate(computeHudSnapshot(lightActive));
+    }
+
+    if (isSoftwareGl) {
+      afterDraw(tick);
+    } else {
+      frameId = requestAnimationFrame(tick);
+    }
+  }
+
+  // Kick off initial HUD snapshot & render loop
+  callbacks.onHudUpdate(computeHudSnapshot(false));
+  tick();
+
+  return {
+    setPhase: (nextPhase: GamePhase) => {
+      const prevPhase = phase;
+      phase = nextPhase;
+      forceShadowRefresh = true;
+      audio.setPaused(nextPhase !== 'playing');
+      if (nextPhase === 'playing') {
+        clearInputs();
+        if (prevPhase === 'title') {
+          // Snap chase camera vector neatly behind cyclist on transition
+          _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
+          _camCurrentPos.set(
+            vehicleState.x - _forwardVec.x * 3.85,
+            vehicleState.y + 1.95,
+            vehicleState.z - _forwardVec.z * 3.85
+          );
+          _camCurrentLook.set(
+            vehicleState.x + _forwardVec.x * 12,
+            vehicleState.y + 1.15,
+            vehicleState.z + _forwardVec.z * 12
+          );
+        }
+      }
+    },
+    setEnvironment: (nextEnv: EnvironmentSettings) => {
+      env = { ...nextEnv };
+      forceShadowRefresh = true;
+      const atmo = computeAtmosphere(env.timeOfDay, env.weather, lightningFlash);
+      const lightOn = env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
+      callbacks.onHudUpdate(computeHudSnapshot(lightOn));
+    },
+    setGraphicsQuality: (nextQuality: GraphicsQuality) => {
+      if (nextQuality === currentGraphics.quality) return;
+      const nextCfg = getGraphicsConfig(nextQuality);
+      currentGraphics = nextCfg;
+      applyRendererGraphics(nextCfg);
+
+      // Rebuild flora & Cotswolds walls cleanly without resetting cyclist or WebGL canvas
+      scene.remove(worldFlora.group);
+      worldFlora.dispose();
+      worldFlora = createWorldFloraSystem(track, textures, nextCfg);
+      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+      scene.add(worldFlora.group);
+      audio.setTreeAnchors(worldFlora.treeAnchors);
+      applyPerfTogglesToScene();
+    },
+    setAdvancedGraphics: (nextAdvanced: AdvancedGraphicsSettings) => {
+      advancedGraphics = normalizeAdvancedGraphics(nextAdvanced);
+      applyPerfTogglesToScene();
+    },
+    setCameraMode: (mode: CameraMode) => {
+      cameraMode = mode;
+      if (mode === 'chase') {
+        _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
+        _camCurrentPos.set(
+          vehicleState.x - _forwardVec.x * 3.85,
+          vehicleState.y + 1.95,
+          vehicleState.z - _forwardVec.z * 3.85
+        );
+        _camCurrentLook.set(
+          vehicleState.x + _forwardVec.x * 12,
+          vehicleState.y + 1.15,
+          vehicleState.z + _forwardVec.z * 12
+        );
+      }
+    },
+    setMuted: (muted: boolean) => {
+      audio.setMuted(muted);
+    },
+    resetVehicle: (fullLapReset = false) => {
+      if (fullLapReset) {
+        vehicleState = createInitialVehicleState(track);
+      } else {
+        // Recover neatly onto the nearest road centerline facing forward
+        const road = track.queryRoad(vehicleState.x, vehicleState.z);
+        vehicleState = {
+          ...vehicleState,
+          x: road.centerX,
+          y: road.centerY,
+          z: road.centerZ,
+          heading: Math.atan2(road.tx, road.tz),
+          speed: 0,
+          lateralSpeed: 0,
+          steerAngle: 0,
+          wheelTurn: 0,
+          pitch: 0,
+          roll: 0,
+          trauma: 0,
+        };
+      }
+      syncVehicleTransform(vehicleState);
+      tireSpray.reset();
+      forceShadowRefresh = true;
+      clearInputs();
+    },
+    unlockAudio: () => {
+      audio.unlock();
+    },
+    setPerfAnalyzerOpen: (open: boolean) => {
+      perfOpen = open;
+      if (open) {
+        perfEmitAccum = 0;
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
+      } else if (benchmark.running) {
+        benchmark.running = false;
+        perfToggles = { ...benchmark.savedToggles };
+        applyPerfTogglesToScene();
+      }
+    },
+    setPerfFeatureToggle: (key: PerfFeatureKey, enabled: boolean) => {
+      if (benchmark.running) return;
+      perfToggles = { ...perfToggles, [key]: enabled };
+      applyPerfTogglesToScene();
+      perfTracker.reset();
+      callbacks.onPerfUpdate?.(buildPerfSnapshot());
+    },
+    resetPerfFeatureToggles: () => {
+      if (benchmark.running) return;
+      perfToggles = createDefaultPerfToggles();
+      applyPerfTogglesToScene();
+      perfTracker.reset();
+      callbacks.onPerfUpdate?.(buildPerfSnapshot());
+    },
+    runPerfBenchmark: () => {
+      if (benchmark.running) return;
+      perfOpen = true;
+      benchmark.savedToggles = { ...perfToggles };
+      benchmark.running = true;
+      benchmark.stepIndex = -1;
+      benchmark.stepFrames = 0;
+      benchmark.frameTimeSum = 0;
+      benchmark.drawCallsSum = 0;
+      benchmark.trianglesSum = 0;
+      benchmark.measuredSamples = 0;
+      benchmark.rawSamples = [];
+      perfToggles = createDefaultPerfToggles();
+      applyPerfTogglesToScene();
+      callbacks.onPerfUpdate?.(buildPerfSnapshot());
+    },
+    dispose: () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearInputs);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('resize', handleResize);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      resizeObserver.disconnect();
+      audio.dispose();
+      skyWeather.dispose();
+      tireSpray.dispose();
+      worldFlora.dispose();
+      vehicleRig.dispose();
+      textures.dispose();
+      envTex.dispose();
+      motionBlur.dispose();
+      renderer.dispose();
+    },
+  };
+}

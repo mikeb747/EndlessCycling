@@ -1,0 +1,313 @@
+import type { GraphicsQuality } from './types';
+
+export type PerfFeatureKey =
+  | 'volumetricClouds'
+  | 'shadows'
+  | 'motionBlur'
+  | 'treesAndBushes'
+  | 'terrain'
+  | 'roadDetails'
+  | 'grassAndFlowers'
+  | 'particles';
+
+export type PerfFeatureToggles = Record<PerfFeatureKey, boolean>;
+
+export interface PerfFeatureMeta {
+  key: PerfFeatureKey;
+  label: string;
+  costType: 'GPU Fragment' | 'GPU Pass' | 'GPU Fillrate' | 'GPU Vertex+Frag' | 'GPU Instanced' | 'CPU + GPU';
+  detail: string;
+}
+
+export const PERF_FEATURES: readonly PerfFeatureMeta[] = [
+  {
+    key: 'volumetricClouds',
+    label: 'Volumetric Sky Clouds',
+    costType: 'GPU Fragment',
+    detail: '12-step raymarched 3D FBM + 3-step light march per sky pixel',
+  },
+  {
+    key: 'shadows',
+    label: 'Dynamic Shadow Map',
+    costType: 'GPU Pass',
+    detail: 'Extra scene depth pass (1024–2048px) + PCFSoft filtering',
+  },
+  {
+    key: 'motionBlur',
+    label: 'Motion Blur Post-FX',
+    costType: 'GPU Fillrate',
+    detail: 'HalfFloat EffectComposer target + radial blur + OutputPass',
+  },
+  {
+    key: 'treesAndBushes',
+    label: 'Trees & Bushes',
+    costType: 'GPU Vertex+Frag',
+    detail: '3D leaf canopy shader, bark fissures, wind sway & shadows',
+  },
+  {
+    key: 'terrain',
+    label: 'Terrain & Grass Shader',
+    costType: 'GPU Fragment',
+    detail: 'Full-viewport procedural grass blades, bump map & fog',
+  },
+  {
+    key: 'roadDetails',
+    label: 'Walls, Verge & Road Props',
+    costType: 'GPU Vertex+Frag',
+    detail: 'Dry-stone walls, coping stones, 3-tex verge blend & arches',
+  },
+  {
+    key: 'grassAndFlowers',
+    label: '3D Grass & Wildflowers',
+    costType: 'GPU Instanced',
+    detail: 'Up to 2,860 wind-swaying instanced clumps + hay bales',
+  },
+  {
+    key: 'particles',
+    label: 'Wind & Tire Spray',
+    costType: 'CPU + GPU',
+    detail: 'Per-frame matrix sim for wind leaves, pollen & tire spray',
+  },
+] as const;
+
+export function createDefaultPerfToggles(): PerfFeatureToggles {
+  return {
+    volumetricClouds: true,
+    shadows: true,
+    motionBlur: true,
+    treesAndBushes: true,
+    terrain: true,
+    roadDetails: true,
+    grassAndFlowers: true,
+    particles: true,
+  };
+}
+
+export interface PerfCpuTimings {
+  physicsMs: number;
+  skyMs: number;
+  floraMs: number;
+  sprayMs: number;
+  audioMs: number;
+  renderMs: number;
+  totalCpuMs: number;
+}
+
+export interface PerfRendererStats {
+  drawCalls: number;
+  triangles: number;
+  lines: number;
+  geometries: number;
+  textures: number;
+  programs: number;
+  pixelRatio: number;
+  width: number;
+  height: number;
+  shadowsEnabled: boolean;
+  quality: GraphicsQuality;
+}
+
+export interface PerfRawFeatureSample {
+  key: PerfFeatureKey;
+  disabledFrameMs: number;
+  disabledDrawCalls: number;
+  disabledTriangles: number;
+}
+
+export interface PerfFeatureCostResult {
+  key: PerfFeatureKey;
+  label: string;
+  costType: PerfFeatureMeta['costType'];
+  detail: string;
+  baselineFrameMs: number;
+  disabledFrameMs: number;
+  savedMs: number;
+  costPct: number;
+  drawCallsSaved: number;
+  trianglesSaved: number;
+}
+
+export interface PerfSnapshot {
+  avgFps: number;
+  onePercentLowFps: number;
+  frameTimeMs: number;
+  cpu: PerfCpuTimings;
+  renderer: PerfRendererStats;
+  toggles: PerfFeatureToggles;
+  benchmarkRunning: boolean;
+  benchmarkProgress: number;
+  benchmarkStepLabel: string | null;
+  benchmarkResults: PerfFeatureCostResult[];
+  benchmarkBaselineMs: number | null;
+}
+
+/**
+ * Pure deterministic ranking of measured live feature isolation samples.
+ * Calculates real frame-time savings (ms and % of baseline frame budget), draw calls saved,
+ * and triangles saved, ranked highest cost first.
+ */
+export function computeFeatureCostRanking(
+  baselineFrameMs: number,
+  baselineDrawCalls: number,
+  baselineTriangles: number,
+  samples: readonly PerfRawFeatureSample[]
+): PerfFeatureCostResult[] {
+  const safeBaseline = Math.max(0.1, baselineFrameMs);
+  const metaByKey = new Map<PerfFeatureKey, PerfFeatureMeta>(
+    PERF_FEATURES.map((f) => [f.key, f])
+  );
+
+  const ranked: PerfFeatureCostResult[] = samples.map((s) => {
+    const meta = metaByKey.get(s.key)!;
+    const savedMs = Math.max(0, safeBaseline - s.disabledFrameMs);
+    const costPct = Math.min(100, (savedMs / safeBaseline) * 100);
+    return {
+      key: s.key,
+      label: meta.label,
+      costType: meta.costType,
+      detail: meta.detail,
+      baselineFrameMs: safeBaseline,
+      disabledFrameMs: Math.max(0.1, s.disabledFrameMs),
+      savedMs,
+      costPct,
+      drawCallsSaved: Math.max(0, Math.round(baselineDrawCalls - s.disabledDrawCalls)),
+      trianglesSaved: Math.max(0, Math.round(baselineTriangles - s.disabledTriangles)),
+    };
+  });
+
+  ranked.sort((a, b) => {
+    if (Math.abs(b.savedMs - a.savedMs) > 0.05) {
+      return b.savedMs - a.savedMs;
+    }
+    if (b.trianglesSaved !== a.trianglesSaved) {
+      return b.trianglesSaved - a.trianglesSaved;
+    }
+    return b.drawCallsSaved - a.drawCallsSaved;
+  });
+
+  return ranked;
+}
+
+/**
+ * Zero-GC rolling frame-time & CPU-subsystem EMA tracker used while the Performance Analyzer is open.
+ */
+export class PerfRollingTracker {
+  private readonly frameRing = new Float32Array(120);
+  private readonly sortedScratch = new Float32Array(120);
+  private ringCursor = 0;
+  private ringCount = 0;
+
+  private physicsMs = 0;
+  private skyMs = 0;
+  private floraMs = 0;
+  private sprayMs = 0;
+  private audioMs = 0;
+  private renderMs = 0;
+  private initialized = false;
+
+  reset() {
+    this.ringCursor = 0;
+    this.ringCount = 0;
+    this.initialized = false;
+    this.physicsMs = 0;
+    this.skyMs = 0;
+    this.floraMs = 0;
+    this.sprayMs = 0;
+    this.audioMs = 0;
+    this.renderMs = 0;
+  }
+
+  recordFrame(
+    frameDeltaMs: number,
+    physicsMs: number,
+    skyMs: number,
+    floraMs: number,
+    sprayMs: number,
+    audioMs: number,
+    renderMs: number
+  ) {
+    const clampedFrame = Math.max(0.5, Math.min(250, frameDeltaMs));
+    this.frameRing[this.ringCursor] = clampedFrame;
+    this.ringCursor = (this.ringCursor + 1) % this.frameRing.length;
+    if (this.ringCount < this.frameRing.length) {
+      this.ringCount++;
+    }
+
+    const alpha = this.initialized ? 0.14 : 1.0;
+    this.initialized = true;
+    this.physicsMs += (physicsMs - this.physicsMs) * alpha;
+    this.skyMs += (skyMs - this.skyMs) * alpha;
+    this.floraMs += (floraMs - this.floraMs) * alpha;
+    this.sprayMs += (sprayMs - this.sprayMs) * alpha;
+    this.audioMs += (audioMs - this.audioMs) * alpha;
+    this.renderMs += (renderMs - this.renderMs) * alpha;
+  }
+
+  getSummary(): {
+    avgFps: number;
+    onePercentLowFps: number;
+    frameTimeMs: number;
+    cpu: PerfCpuTimings;
+  } {
+    const count = this.ringCount;
+    if (count === 0) {
+      return {
+        avgFps: 0,
+        onePercentLowFps: 0,
+        frameTimeMs: 0,
+        cpu: {
+          physicsMs: 0,
+          skyMs: 0,
+          floraMs: 0,
+          sprayMs: 0,
+          audioMs: 0,
+          renderMs: 0,
+          totalCpuMs: 0,
+        },
+      };
+    }
+
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const v = this.frameRing[i];
+      sum += v;
+      this.sortedScratch[i] = v;
+    }
+    const avgFrameMs = sum / count;
+    const avgFps = Math.round(1000 / Math.max(0.5, avgFrameMs));
+
+    // Sort active slice descending (worst frames first) to compute 1% low FPS cleanly
+    const slice = this.sortedScratch.subarray(0, count);
+    slice.sort(); // ascending; highest frame times are at the end
+    const worstBucket = Math.max(1, Math.ceil(count * 0.05));
+    let worstSum = 0;
+    for (let i = count - worstBucket; i < count; i++) {
+      worstSum += slice[i];
+    }
+    const worstFrameMs = worstSum / worstBucket;
+    const onePercentLowFps = Math.round(1000 / Math.max(0.5, worstFrameMs));
+
+    const totalCpuMs =
+      this.physicsMs +
+      this.skyMs +
+      this.floraMs +
+      this.sprayMs +
+      this.audioMs +
+      this.renderMs;
+
+    return {
+      avgFps,
+      onePercentLowFps,
+      frameTimeMs: avgFrameMs,
+      cpu: {
+        physicsMs: this.physicsMs,
+        skyMs: this.skyMs,
+        floraMs: this.floraMs,
+        sprayMs: this.sprayMs,
+        audioMs: this.audioMs,
+        renderMs: this.renderMs,
+        totalCpuMs,
+      },
+    };
+  }
+}

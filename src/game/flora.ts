@@ -1,0 +1,2869 @@
+import * as THREE from 'three';
+import {
+  hash2D,
+  ROAD_HALF_WIDTH,
+  ROAD_SURFACE_OFFSET,
+  WALL_OFFSET,
+  type TrackData,
+} from './track';
+import {
+  createDistanceMarkerTexture,
+  createSignboardTexture,
+  type ProceduralTextureSet,
+} from './textures';
+import { DEFAULT_GRAPHICS_QUALITY, getGraphicsConfig } from './graphics';
+import { sampleMountainRingPoint } from './skyAndWeather';
+import {
+  attachRoadWetnessAndPuddleShader,
+  buildRoadPuddlesMesh,
+  createInitialPuddleSimulationState,
+  createRoadPuddleShaderUniforms,
+  stepPuddleState,
+  syncRoadPuddleUniforms,
+  type PuddleSimulationState,
+} from './puddles';
+import type { AmbientTreeAnchor } from './ambientAudioModel';
+import { attachDistanceTextureLod } from './textureLod';
+import { computeProceduralWindState } from './rideFeel';
+import { createCatEyeStudsSystem, createRoadVergeBlendSystem } from './roadDetails';
+import { createRoadsideShoulderDebrisSystem } from './shoulderDebris';
+import type { AtmosphereState, GraphicsConfig, WeatherMode } from './types';
+
+export type WorldFloraFeatureLayer =
+  | 'terrain'
+  | 'treesAndBushes'
+  | 'grassAndFlowers'
+  | 'roadDetails'
+  | 'particles';
+
+export interface WorldFloraSystem {
+  group: THREE.Group;
+  roadMaterial: THREE.MeshStandardMaterial;
+  roadPuddlesMesh: THREE.InstancedMesh;
+  lanternMaterials: THREE.MeshStandardMaterial[];
+  treeAnchors: AmbientTreeAnchor[];
+  getPuddleState: () => PuddleSimulationState;
+  setParticlesEnabled: (enabled: boolean) => void;
+  setFeatureVisibility: (layer: WorldFloraFeatureLayer, visible: boolean) => void;
+  update: (
+    elapsed: number,
+    windStrength: number,
+    roadWetness: number,
+    nightGlow: number,
+    weather?: WeatherMode,
+    dt?: number,
+    atmo?: AtmosphereState,
+    anchorPos?: THREE.Vector3,
+    lightActive?: boolean,
+    cameraPos?: THREE.Vector3,
+    cameraForward?: THREE.Vector3,
+    timeOfDay?: number,
+    bikeLightPos?: THREE.Vector3,
+    bikeLightDir?: THREE.Vector3
+  ) => void;
+  dispose: () => void;
+}
+
+interface WindShaderUniforms {
+  uWindTime: { value: number };
+  uWindStrength: { value: number };
+  uWindDir: { value: THREE.Vector2 };
+  uWindGust: { value: number };
+}
+
+function attachWindSway(
+  material: THREE.MeshStandardMaterial,
+  uniforms: WindShaderUniforms,
+  swayScale: number,
+  minY = 0.15
+) {
+  material.customProgramCacheKey = () => `wind-sway-v2-${swayScale.toFixed(3)}-${minY.toFixed(2)}`;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = uniforms.uWindTime;
+    shader.uniforms.uWindStrength = uniforms.uWindStrength;
+    shader.uniforms.uWindDir = uniforms.uWindDir;
+    shader.uniforms.uWindGust = uniforms.uWindGust;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         uniform float uWindTime;
+         uniform float uWindStrength;
+         uniform vec2 uWindDir;
+         uniform float uWindGust;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         float windLift = max(0.0, position.y - ${minY.toFixed(2)});
+         vec4 wpInst = vec4(0.0, 0.0, 0.0, 1.0);
+         #ifdef USE_INSTANCING
+           wpInst = instanceMatrix * wpInst;
+         #endif
+         float gustTrav = dot(wpInst.xz, uWindDir) * 0.085;
+         float windAmp = (0.20 + uWindStrength * 1.15) * uWindGust;
+         float primaryPhase = uWindTime * (1.35 + uWindStrength * 2.1) - gustTrav;
+         float secondaryPhase = uWindTime * (2.9 + uWindStrength * 3.4) + wpInst.x * 0.24 - wpInst.z * 0.19;
+         // Directional gust lean + organic back-and-forth sway + fine high-frequency flutter
+         float mainSway = (sin(primaryPhase) * 0.72 + 0.28 * sin(primaryPhase * 1.7 + 1.2) + 0.32 * uWindStrength) * windLift * ${swayScale.toFixed(3)} * windAmp;
+         float crossFlutter = cos(secondaryPhase) * windLift * ${(swayScale * 0.34).toFixed(3)} * windAmp;
+         vec2 perpDir = vec2(-uWindDir.y, uWindDir.x);
+         transformed.xz += uWindDir * mainSway + perpDir * crossFlutter;`
+      );
+  };
+}
+
+/**
+ * Medium & High graphics PBR shader extension for countryside fields:
+ * adds crisp distance-faded procedural grass-blade micro-shading, rolling wind-swept
+ * meadow ripples, sunlit blade-tip warmth, and subtle grass sheen roughness variation.
+ */
+function attachGrassFieldShading(
+  material: THREE.MeshStandardMaterial,
+  uniforms: WindShaderUniforms,
+  shadingLevel: 1 | 2
+) {
+  const isHigh = shadingLevel === 2;
+  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}`;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = uniforms.uWindTime;
+    shader.uniforms.uWindStrength = uniforms.uWindStrength;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         varying vec3 vGrassWorldPos;
+         varying vec3 vGrassWorldNormal;`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+         vec4 grassWp = modelMatrix * vec4(transformed, 1.0);
+         vGrassWorldPos = grassWp.xyz;
+         vGrassWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         uniform float uWindTime;
+         uniform float uWindStrength;
+         varying vec3 vGrassWorldPos;
+         varying vec3 vGrassWorldNormal;
+
+         float grassHash21(vec2 p) {
+           p = fract(p * vec2(123.34, 456.21));
+           p += dot(p, p + 45.32);
+           return fract(p.x * p.y);
+         }
+
+         float grassNoise2D(vec2 p) {
+           vec2 i = floor(p);
+           vec2 f = fract(p);
+           vec2 u = f * f * (3.0 - 2.0 * f);
+           float a = grassHash21(i);
+           float b = grassHash21(i + vec2(1.0, 0.0));
+           float c = grassHash21(i + vec2(0.0, 1.0));
+           float d = grassHash21(i + vec2(1.0, 1.0));
+           return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+         }`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+         float grassCamDist = length(vViewPosition);
+         // Smoothly attenuate high-frequency blade detail with distance to keep far hillsides crisp
+         float nearFade = 1.0 - smoothstep(18.0, 95.0, grassCamDist);
+         float midFade = 1.0 - smoothstep(55.0, 240.0, grassCamDist);
+
+         // Rolling wind-swept meadow waves across open fields
+         float windRate = 0.75 + uWindStrength * 1.15;
+         vec2 windScroll = vec2(uWindTime * windRate * 1.8, uWindTime * windRate * 0.9);
+         float meadowWave = grassNoise2D(vGrassWorldPos.xz * 0.055 - windScroll * 0.12);
+         float gustCrest = sin(vGrassWorldPos.x * 0.16 + vGrassWorldPos.z * 0.11 - uWindTime * (1.2 + uWindStrength * 1.6) + meadowWave * 3.8);
+
+         // Multi-scale directional grass-blade tufts & dark thatch crevices
+         vec2 bladeUvA = vGrassWorldPos.xz * vec2(2.6, 5.4) + vec2(meadowWave * 0.55, 0.0);
+         vec2 bladeUvB = vec2(
+           vGrassWorldPos.x * 4.1 - vGrassWorldPos.z * 2.2,
+           vGrassWorldPos.x * 2.1 + vGrassWorldPos.z * 4.4
+         );
+         float bladeLayerA = grassNoise2D(bladeUvA);
+         float bladeLayerB = grassNoise2D(bladeUvB);
+         float grassBlades = mix(bladeLayerA, bladeLayerB, 0.48);
+
+         // Extra fine crisp blade-tip micro-shading on High graphics preset
+         ${
+           isHigh
+             ? `float microBlade = grassNoise2D(vGrassWorldPos.xz * vec2(9.2, 14.5) + vec2(gustCrest * 0.25, 0.0));
+         grassBlades = mix(grassBlades, microBlade, 0.42 * nearFade);`
+             : ''
+         }
+
+         float turfClump = grassNoise2D(vGrassWorldPos.xz * 0.28);
+         float bladeShade = mix(0.82, 1.17, smoothstep(0.18, 0.86, grassBlades));
+         float clumpShade = mix(0.89, 1.09, turfClump);
+
+         // Apply crisp grass-blade relief and subtle warm sunlit blade-tip highlights
+         float bladeStrength = ${isHigh ? '0.95' : '0.72'};
+         float grassFactor = mix(1.0, bladeShade, nearFade * bladeStrength) * mix(1.0, clumpShade, midFade * 0.85);
+         diffuseColor.rgb *= grassFactor;
+
+         // Sunlit warm golden-lime tint on wind-bent blade crests & gentle emerald depth in troughs
+         float slopeMask = smoothstep(0.55, 0.96, vGrassWorldNormal.y);
+         float tipSun = smoothstep(0.56, 0.92, grassBlades) * nearFade * slopeMask;
+         float waveGlow = (gustCrest * 0.5 + 0.5) * (0.35 + uWindStrength * 0.65) * midFade * slopeMask;
+         diffuseColor.rgb += vec3(0.055, 0.075, 0.012) * (tipSun * ${isHigh ? '0.68' : '0.45'} + waveGlow * ${isHigh ? '0.34' : '0.22'});
+
+         // Deepen steep fell hillsides with slightly darker mossy green contrast
+         float steepness = 1.0 - smoothstep(0.62, 0.92, vGrassWorldNormal.y);
+         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.76, 0.89, 0.76), steepness * 0.36);`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+         // Sunlit grass blade tips catch a subtle velvety grazing sheen vs matte deep thatch
+         float bladeSheen = smoothstep(0.45, 0.88, grassBlades) * nearFade;
+         roughnessFactor = clamp(mix(roughnessFactor, ${isHigh ? '0.72' : '0.78'}, bladeSheen * 0.55), 0.62, 0.98);`
+      );
+  };
+}
+
+/**
+ * Unified Medium & High graphics PBR shader extension for broadleaf oak trees & hedgerow bushes:
+ * preserves wind sway in the vertex shader while adding 3D local-space leaf-cluster dapple,
+ * deep shaded interior pockets, backlit sunlit chlorophyll translucency, and waxy leaf cuticle sheen.
+ */
+function attachLeafCanopyShading(
+  material: THREE.MeshStandardMaterial,
+  uniforms: WindShaderUniforms,
+  swayScale: number,
+  minY: number,
+  shadingLevel: 1 | 2
+) {
+  const isHigh = shadingLevel === 2;
+  material.customProgramCacheKey = () =>
+    `leaf-canopy-v2-L${shadingLevel}-${swayScale.toFixed(3)}-${minY.toFixed(2)}`;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = uniforms.uWindTime;
+    shader.uniforms.uWindStrength = uniforms.uWindStrength;
+    shader.uniforms.uWindDir = uniforms.uWindDir;
+    shader.uniforms.uWindGust = uniforms.uWindGust;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         uniform float uWindTime;
+         uniform float uWindStrength;
+         uniform vec2 uWindDir;
+         uniform float uWindGust;
+         varying vec3 vLeafLocalPos;
+         varying vec3 vLeafWorldNormal;
+         varying vec3 vLeafViewNormal;
+         varying float vLeafSeed;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vLeafLocalPos = position;
+         float windLift = max(0.0, position.y - ${minY.toFixed(2)});
+         vec4 wpInst = vec4(0.0, 0.0, 0.0, 1.0);
+         #ifdef USE_INSTANCING
+           wpInst = instanceMatrix * wpInst;
+         #endif
+         vLeafSeed = fract(sin(dot(wpInst.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
+         float gustTrav = dot(wpInst.xz, uWindDir) * 0.075;
+         float windAmp = (0.20 + uWindStrength * 1.18) * uWindGust;
+         float trunkPhase = uWindTime * (1.25 + uWindStrength * 1.95) - gustTrav;
+         float flutterPhase = uWindTime * (3.6 + uWindStrength * 4.2) + position.x * 1.9 + position.z * 1.7 + vLeafSeed;
+         float trunkFollow = max(0.0, position.y - 0.6) * 0.022 * (sin(trunkPhase) * 0.72 + 0.30 * uWindStrength) * windAmp;
+         float crownBend = (sin(trunkPhase + 0.3) * 0.72 + 0.28 * sin(trunkPhase * 1.65 + 1.1) + 0.32 * uWindStrength) * windLift * ${swayScale.toFixed(3)} * windAmp;
+         float leafFlutter = sin(flutterPhase) * (0.014 + 0.048 * uWindStrength) * uWindGust * clamp(windLift * 0.35, 0.2, 1.2);
+         vec2 perpDir = vec2(-uWindDir.y, uWindDir.x);
+         transformed.xz += uWindDir * (trunkFollow + crownBend) + perpDir * leafFlutter;
+         transformed.y += cos(flutterPhase * 0.9) * leafFlutter * 0.45;`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+         vec3 leafWn = objectNormal;
+         #ifdef USE_INSTANCING
+           leafWn = mat3(instanceMatrix) * leafWn;
+         #endif
+         vLeafWorldNormal = normalize(mat3(modelMatrix) * leafWn);
+         vLeafViewNormal = normalize(transformedNormal);`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         uniform float uWindTime;
+         uniform float uWindStrength;
+         varying vec3 vLeafLocalPos;
+         varying vec3 vLeafWorldNormal;
+         varying vec3 vLeafViewNormal;
+         varying float vLeafSeed;
+
+         // 3D tri-sinusoidal organic leaf-cluster pattern (zero polar distortion on spheres)
+         float leafClusterNoise(vec3 p) {
+           vec3 q = p * 2.15 + vec3(
+             sin(p.y * 2.4 + p.z * 1.9),
+             cos(p.z * 2.3 - p.x * 2.1),
+             sin(p.x * 2.5 + p.y * 1.8)
+           ) * 0.55;
+           float c1 = sin(q.x) * cos(q.y) * sin(q.z);
+           float c2 = cos(q.x * 1.9 - q.z * 1.7) * sin(q.y * 2.1 + q.x * 1.4);
+           return 0.5 + 0.34 * c1 + 0.18 * c2;
+         }`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+         vec3 leafP = vLeafLocalPos + vec3(vLeafSeed, vLeafSeed * 0.61, -vLeafSeed * 0.77);
+         float clusterCoarse = leafClusterNoise(leafP * 0.85);
+         float clusterFine = leafClusterNoise(leafP * 2.35 + vec3(1.7, -2.3, 0.9));
+         ${
+           isHigh
+             ? `float rustle = sin(uWindTime * (2.6 + uWindStrength * 2.4) + dot(leafP, vec3(3.1, 2.7, 3.4))) * 0.5 + 0.5;
+         float leafDapple = mix(clusterCoarse, clusterFine, 0.52) + (rustle - 0.5) * (0.06 + uWindStrength * 0.08);`
+             : `float leafDapple = mix(clusterCoarse, clusterFine, 0.44);`
+         }
+
+         // Deep shaded inner leaf recesses vs proud outer leaf rosettes
+         float pocketAO = mix(${isHigh ? '0.66' : '0.74'}, ${isHigh ? '1.18' : '1.12'}, smoothstep(0.16, 0.84, leafDapple));
+         diffuseColor.rgb *= pocketAO;
+
+         // Backlit golden-green sunlit canopy translucency & cool shaded underside foliage depth
+         vec3 leafN = normalize(vLeafWorldNormal);
+         float sunCrown = smoothstep(-0.15, 0.88, leafN.y);
+         vec3 leafViewDir = normalize(vViewPosition);
+         float rimLight = pow(1.0 - clamp(abs(dot(normalize(vLeafViewNormal), leafViewDir)), 0.0, 1.0), 2.2);
+         float leafHighlight = smoothstep(0.54, 0.9, leafDapple);
+
+         // Warm chlorophyll glow on sunlit outer leaf tips
+         vec3 backlitTint = vec3(0.13, 0.18, 0.025);
+         diffuseColor.rgb += backlitTint * (sunCrown * leafHighlight * ${isHigh ? '0.62' : '0.42'} + rimLight * sunCrown * ${isHigh ? '0.36' : '0.20'});
+
+         // Cool deeper woodland emerald inside shaded underside recesses
+         float underside = smoothstep(0.15, -0.75, leafN.y);
+         diffuseColor.rgb *= mix(vec3(1.0), vec3(0.76, 0.85, 0.88), underside * ${isHigh ? '0.52' : '0.36'});`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+         // Outer sunlit broadleaf faces have a subtle waxy cuticle sheen while interior leaf pockets stay matte
+         float outerLeaf = smoothstep(0.42, 0.86, leafDapple);
+         roughnessFactor = clamp(mix(roughnessFactor + 0.08, ${isHigh ? '0.54' : '0.62'}, outerLeaf * 0.65), 0.48, 0.96);`
+      );
+  };
+}
+
+/**
+ * Medium & High-graphics PBR shader extension for oak tree trunks:
+ * adds furrowed bark micro-relief shading (faded cleanly with distance toward its mean),
+ * grounded mossy root-flare AO near base, canopy underside shadowing near the boughs,
+ * and natural per-tree bark tonal variation.
+ */
+function attachBarkShading(
+  material: THREE.MeshStandardMaterial,
+  level: 1 | 2,
+  windUniforms?: WindShaderUniforms
+) {
+  const isHigh = level === 2;
+  material.customProgramCacheKey = () =>
+    `oak-bark-shading-L${level}-${windUniforms ? 'wind-v2' : 'static'}`;
+  material.onBeforeCompile = (shader) => {
+    if (windUniforms) {
+      shader.uniforms.uWindTime = windUniforms.uWindTime;
+      shader.uniforms.uWindStrength = windUniforms.uWindStrength;
+      shader.uniforms.uWindDir = windUniforms.uWindDir;
+      shader.uniforms.uWindGust = windUniforms.uWindGust;
+    }
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         ${
+           windUniforms
+             ? `uniform float uWindTime;
+         uniform float uWindStrength;
+         uniform vec2 uWindDir;
+         uniform float uWindGust;`
+             : ''
+         }
+         varying vec3 vBarkLocalPos;
+         varying float vBarkSeed;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vBarkLocalPos = position;
+         vec4 barkInstPos = vec4(0.0, 0.0, 0.0, 1.0);
+         #ifdef USE_INSTANCING
+           barkInstPos = instanceMatrix * barkInstPos;
+         #endif
+         vBarkSeed = fract(sin(dot(barkInstPos.xz, vec2(12.9898, 78.233))) * 43758.5453);
+         ${
+           windUniforms
+             ? `float barkLift = max(0.0, position.y - 0.6);
+         float barkGustTrav = dot(barkInstPos.xz, uWindDir) * 0.075;
+         float barkWindAmp = (0.20 + uWindStrength * 1.18) * uWindGust;
+         float barkPhase = uWindTime * (1.25 + uWindStrength * 1.95) - barkGustTrav;
+         float barkBend = barkLift * 0.022 * (sin(barkPhase) * 0.72 + 0.30 * uWindStrength) * barkWindAmp;
+         transformed.xz += uWindDir * barkBend;`
+             : ''
+         }`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         varying vec3 vBarkLocalPos;
+         varying float vBarkSeed;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+         // Procedural vertical bark fissure relief faded smoothly toward its mean at distance to prevent pop-in
+         float barkCamDist = length(vViewPosition);
+         float barkNearFade = 1.0 - smoothstep(${isHigh ? '55.0, 108.0' : '42.0, 82.0'}, barkCamDist);
+         float barkAngle = atan(vBarkLocalPos.x, vBarkLocalPos.z);
+         float furrowA = sin(barkAngle * 14.0 + sin(vBarkLocalPos.y * 2.6 + vBarkSeed * 6.28) * 1.4 + vBarkSeed * 12.0);
+         float furrowB = cos(barkAngle * 27.0 - vBarkLocalPos.y * 1.9 + vBarkSeed * 9.0);
+         float barkRelief = clamp(0.5 + 0.34 * furrowA + 0.16 * furrowB, 0.0, 1.0);
+         float barkReliefMul = mix(${isHigh ? '0.76' : '0.82'}, ${isHigh ? '1.16' : '1.10'}, smoothstep(0.12, 0.88, barkRelief));
+         diffuseColor.rgb *= mix(0.96, barkReliefMul, barkNearFade);
+
+         // Subtle per-tree warm-to-weathered oak bark tonal variation
+         vec3 barkWarmth = mix(vec3(0.92, 0.91, 0.94), vec3(1.08, 1.01, 0.92), vBarkSeed);
+         diffuseColor.rgb *= barkWarmth;
+
+         // Grounded damp soil AO + subtle woodland moss creep at root flare base
+         float baseAO = smoothstep(0.0, 1.05, vBarkLocalPos.y);
+         diffuseColor.rgb *= mix(0.68, 1.0, baseAO);
+         float mossBand = (1.0 - smoothstep(0.15, 1.35, vBarkLocalPos.y)) * smoothstep(0.32, 0.78, barkRelief);
+         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.74, 1.06, 0.62), mossBand * ${isHigh ? '0.42' : '0.30'} * barkNearFade);
+
+         // Soft dappled canopy shadow cast onto upper trunk beneath the oak boughs
+         float crownShade = smoothstep(2.85, 4.55, vBarkLocalPos.y);
+         diffuseColor.rgb *= mix(1.0, 0.72, crownShade);`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+         roughnessFactor = clamp(mix(0.97, ${isHigh ? '0.84' : '0.87'}, smoothstep(0.3, 0.85, barkRelief) * barkNearFade), 0.80, 0.98);`
+      );
+  };
+}
+
+export interface ConformedTerrainField {
+  heights: Float32Array;
+  segs: number;
+  size: number;
+  sampleMeshHeight: (x: number, z: number) => number;
+}
+
+const TERRAIN_CENTER_X = 130;
+const TERRAIN_CENTER_Z = -40;
+const ROAD_EMBANKMENT_OUTER = ROAD_HALF_WIDTH + 0.92;
+
+/**
+ * Computes terrain grid heights conformed strictly beneath the raised roadbed so coarse
+ * terrain triangles never poke up through tarmac on hillsides (e.g. between Fell & Woods)
+ * or vertical road sag curves, while staying flush with the grass verge right outside the road.
+ */
+export function buildConformedTerrainHeights(
+  track: TrackData,
+  size: number,
+  segs: number
+): ConformedTerrainField {
+  const stride = segs + 1;
+  const step = size / segs;
+  const x0 = TERRAIN_CENTER_X - size * 0.5;
+  const z0 = TERRAIN_CENTER_Z - size * 0.5;
+  const heights = new Float32Array(stride * stride);
+
+  // Pass 1: Sample natural blended terrain height & softly recess vertices strictly under tarmac
+  for (let iz = 0; iz <= segs; iz++) {
+    const z = z0 + iz * step;
+    for (let ix = 0; ix <= segs; ix++) {
+      const x = x0 + ix * step;
+      let y = track.groundHeightAt(x, z);
+      const road = track.queryRoad(x, z);
+      if (road.distance < ROAD_HALF_WIDTH + 0.75) {
+        const innerT = THREE.MathUtils.clamp(
+          1 - Math.max(0, road.distance - (ROAD_HALF_WIDTH - 0.35)) / 1.1,
+          0,
+          1
+        );
+        const smoothInner = innerT * innerT * (3 - 2 * innerT);
+        y = Math.min(y, road.centerY - 0.14 * smoothInner);
+      }
+      heights[iz * stride + ix] = y;
+    }
+  }
+
+  function sampleMeshHeight(x: number, z: number): number {
+    const fx = (x - x0) / step;
+    const fz = (z - z0) / step;
+    const ix = Math.max(0, Math.min(segs - 1, Math.floor(fx)));
+    const iz = Math.max(0, Math.min(segs - 1, Math.floor(fz)));
+    const tx = THREE.MathUtils.clamp(fx - ix, 0, 1);
+    const tz = THREE.MathUtils.clamp(fz - iz, 0, 1);
+
+    const i00 = iz * stride + ix;
+    const i10 = i00 + 1;
+    const i01 = i00 + stride;
+    const i11 = i01 + 1;
+
+    // Exact match to Three.js PlaneGeometry quad triangulation (diagonal from (1,0) to (0,1))
+    if (tx + tz <= 1) {
+      return heights[i00] + tx * (heights[i10] - heights[i00]) + tz * (heights[i01] - heights[i00]);
+    }
+    return heights[i11] + (1 - tx) * (heights[i01] - heights[i11]) + (1 - tz) * (heights[i10] - heights[i11]);
+  }
+
+  // Pass 2: Exact triangle clearance pass across the entire closed loop (including mid-segments)
+  // Guarantees zero terrain triangles intrude above (roadSurfaceY - 0.045m) on Low, Medium, or High grids.
+  const pts = track.points;
+  const nPts = pts.length;
+  const latChecks = [-ROAD_HALF_WIDTH, -3.4, -2.0, 0, 2.0, 3.4, ROAD_HALF_WIDTH];
+  const clearanceMargin = 0.045;
+
+  for (let pass = 0; pass < 3; pass++) {
+    let adjustedAny = false;
+    for (let i = 0; i < nPts; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % nPts];
+      for (let sub = 0; sub < 2; sub++) {
+        const frac = sub * 0.5;
+        const px = a.x + (b.x - a.x) * frac;
+        const py = a.y + (b.y - a.y) * frac;
+        const pz = a.z + (b.z - a.z) * frac;
+        const rx = a.rx + (b.rx - a.rx) * frac;
+        const rz = a.rz + (b.rz - a.rz) * frac;
+        const rLen = Math.hypot(rx, rz) || 1;
+        const nrX = rx / rLen;
+        const nrZ = rz / rLen;
+        const maxAllowedY = py + ROAD_SURFACE_OFFSET - clearanceMargin;
+
+        for (let l = 0; l < latChecks.length; l++) {
+          const lat = latChecks[l];
+          const mx = px + nrX * lat;
+          const mz = pz + nrZ * lat;
+          const fx = (mx - x0) / step;
+          const fz = (mz - z0) / step;
+          const ix = Math.max(0, Math.min(segs - 1, Math.floor(fx)));
+          const iz = Math.max(0, Math.min(segs - 1, Math.floor(fz)));
+          const tx = THREE.MathUtils.clamp(fx - ix, 0, 1);
+          const tz = THREE.MathUtils.clamp(fz - iz, 0, 1);
+
+          const i00 = iz * stride + ix;
+          const i10 = i00 + 1;
+          const i01 = i00 + stride;
+          const i11 = i01 + 1;
+
+          let triA: number;
+          let triB: number;
+          let triC: number;
+          let wA: number;
+          let wB: number;
+          let wC: number;
+          if (tx + tz <= 1) {
+            triA = i00;
+            triB = i10;
+            triC = i01;
+            wA = 1 - tx - tz;
+            wB = tx;
+            wC = tz;
+          } else {
+            triA = i11;
+            triB = i01;
+            triC = i10;
+            wA = tx + tz - 1;
+            wB = 1 - tx;
+            wC = 1 - tz;
+          }
+
+          const curY = heights[triA] * wA + heights[triB] * wB + heights[triC] * wC;
+          const excess = curY - maxAllowedY;
+          if (excess > 0) {
+            adjustedAny = true;
+            // Lower any contributing triangle vertex that sits above maxAllowedY
+            const corners = [
+              { idx: triA, w: wA },
+              { idx: triB, w: wB },
+              { idx: triC, w: wC },
+            ];
+            let weightedExcessSum = 0;
+            for (let c = 0; c < 3; c++) {
+              const over = Math.max(0, heights[corners[c].idx] - maxAllowedY);
+              weightedExcessSum += corners[c].w * over;
+            }
+            if (weightedExcessSum > 1e-5) {
+              const dropFactor = Math.min(1, (excess + 0.015) / weightedExcessSum);
+              for (let c = 0; c < 3; c++) {
+                const over = Math.max(0, heights[corners[c].idx] - maxAllowedY);
+                if (over > 0) {
+                  heights[corners[c].idx] -= over * dropFactor;
+                }
+              }
+            } else {
+              // All corners below maxAllowedY except rounding -> drop all 3 uniformly
+              heights[triA] -= excess + 0.01;
+              heights[triB] -= excess + 0.01;
+              heights[triC] -= excess + 0.01;
+            }
+          }
+        }
+      }
+    }
+    if (!adjustedAny) break;
+  }
+
+  return { heights, segs, size, sampleMeshHeight };
+}
+
+/**
+ * Builds the continuous patchwork countryside terrain mesh covering 1040m x 1040m
+ * with vertex colors matching the lush sunlit greens and golden wheat fields of the references.
+ */
+function buildTerrainMesh(
+  track: TrackData,
+  textures: ProceduralTextureSet,
+  graphics: GraphicsConfig,
+  windUniforms: WindShaderUniforms
+): { mesh: THREE.Mesh; sampleMeshHeight: (x: number, z: number) => number } {
+  const size = 1040;
+  const segs = graphics.quality === 'high' ? 112 : graphics.quality === 'medium' ? 96 : 72;
+  const geo = new THREE.PlaneGeometry(size, size, segs, segs);
+  geo.rotateX(-Math.PI / 2);
+  // Center terrain around valley center (130, -40)
+  geo.translate(TERRAIN_CENTER_X, 0, TERRAIN_CENTER_Z);
+
+  const conformed = buildConformedTerrainHeights(track, size, segs);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(pos.count * 3);
+
+  const colMeadow = new THREE.Color('#78c84b'); // Bright sunlit English meadow green
+  const colClover = new THREE.Color('#5fb23d'); // Rich emerald clover pasture
+  const colWheat = new THREE.Color('#d2c567'); // Warm golden hay/wheat patchwork
+  const colWoodland = new THREE.Color('#3f7d36'); // Deep forest floor moss green
+  const colFell = new THREE.Color('#477837'); // Rich dark hillside green
+  const colRock = new THREE.Color('#2f522b'); // Deep dark green upper hill crests
+  const temp = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const y = conformed.heights[i];
+    pos.setY(i, y);
+
+    const patch = track.patchTypeAt(x, z);
+    if (patch === 'wheat') temp.copy(colWheat);
+    else if (patch === 'clover') temp.copy(colClover);
+    else if (patch === 'woodland') temp.copy(colWoodland);
+    else temp.copy(colMeadow);
+
+    // Subtle organic variation + hillside elevation tinting
+    const n = hash2D(Math.floor(x * 0.08), Math.floor(z * 0.08));
+    temp.offsetHSL((n - 0.5) * 0.025, (n - 0.5) * 0.06, (n - 0.5) * 0.05);
+
+    if (y > 20) {
+      const tFell = Math.min(1, (y - 20) / 36);
+      temp.lerp(colFell, tFell * 0.72);
+    }
+    if (y > 46) {
+      const tRock = Math.min(1, (y - 46) / 32);
+      temp.lerp(colRock, tRock * 0.55);
+    }
+
+    colors[i * 3] = temp.r;
+    colors[i * 3 + 1] = temp.g;
+    colors[i * 3 + 2] = temp.b;
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+
+  const useDetailedGrass = graphics.foliageShadingLevel >= 1;
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: useDetailedGrass ? textures.grassDetailMap : textures.grassMap,
+    bumpMap: useDetailedGrass ? textures.grassDetailBump : textures.grassBump,
+    bumpScale: useDetailedGrass
+      ? (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * graphics.bumpScaleMultiplier
+      : 0.14 * graphics.bumpScaleMultiplier,
+    vertexColors: true,
+    roughness: useDetailedGrass ? 0.9 : 0.92,
+    metalness: 0.0,
+  });
+
+  if (graphics.foliageShadingLevel !== 0) {
+    attachGrassFieldShading(mat, windUniforms, graphics.foliageShadingLevel);
+  }
+  attachDistanceTextureLod(mat, graphics.quality, 'ground');
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = graphics.shadowsEnabled;
+  mesh.castShadow = false;
+  return { mesh, sampleMeshHeight: conformed.sampleMeshHeight };
+}
+
+/**
+ * Builds the continuous closed-loop raised weathered tarmac country lane (p.y + ROAD_SURFACE_OFFSET)
+ * with left & right sloped dirt embankment skirts tucked seamlessly into the surrounding grass terrain
+ * so there is zero floating edge gap and zero terrain penetration anywhere on the circuit.
+ */
+function buildRoadMesh(
+  track: TrackData,
+  textures: ProceduralTextureSet,
+  sampleTerrainMeshY: (x: number, z: number) => number
+): { mesh: THREE.Mesh; material: THREE.MeshStandardMaterial } {
+  const pts = track.points;
+  const n = pts.length;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  // 4 cross-section vertices per row:
+  // [0] Left embankment foot (tucked cleanly into terrain)
+  // [1] Left raised road shoulder (-ROAD_HALF_WIDTH)
+  // [2] Right raised road shoulder (+ROAD_HALF_WIDTH)
+  // [3] Right embankment foot (tucked cleanly into terrain)
+  const cols = 4;
+
+  for (let i = 0; i <= n; i++) {
+    const p = pts[i % n];
+    const s = i === n ? track.totalLength : p.s;
+    const roadY = p.y + ROAD_SURFACE_OFFSET;
+
+    const lFootX = p.x - p.rx * ROAD_EMBANKMENT_OUTER;
+    const lFootZ = p.z - p.rz * ROAD_EMBANKMENT_OUTER;
+    const lFootY = Math.min(roadY - 0.06, sampleTerrainMeshY(lFootX, lFootZ) - 0.045);
+
+    const lx = p.x - p.rx * ROAD_HALF_WIDTH;
+    const lz = p.z - p.rz * ROAD_HALF_WIDTH;
+
+    const rx = p.x + p.rx * ROAD_HALF_WIDTH;
+    const rz = p.z + p.rz * ROAD_HALF_WIDTH;
+
+    const rFootX = p.x + p.rx * ROAD_EMBANKMENT_OUTER;
+    const rFootZ = p.z + p.rz * ROAD_EMBANKMENT_OUTER;
+    const rFootY = Math.min(roadY - 0.06, sampleTerrainMeshY(rFootX, rFootZ) - 0.045);
+
+    positions.push(
+      lFootX, lFootY, lFootZ,
+      lx, roadY, lz,
+      rx, roadY, rz,
+      rFootX, rFootY, rFootZ
+    );
+
+    const v = s / 10.5;
+    // Clamp outer embankment UVs right at the outer dirt edge (0.01 / 0.99) so sloped skirts show natural shoulder dirt
+    uvs.push(
+      0.008, v,
+      0.0, v,
+      1.0, v,
+      0.992, v
+    );
+  }
+
+  for (let i = 0; i < n; i++) {
+    const rowA = i * cols;
+    const rowB = (i + 1) * cols;
+    for (let j = 0; j < cols - 1; j++) {
+      const a = rowA + j;
+      const b = rowA + j + 1;
+      const c = rowB + j;
+      const d = rowB + j + 1;
+      // Counter-clockwise from above (+Y normal)
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  // Weld start & end loop seam normals so road reflections have zero join seam at s=0
+  const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute;
+  for (let side = 0; side < cols; side++) {
+    const i0 = side;
+    const iN = n * cols + side;
+    const nx = normAttr.getX(i0) + normAttr.getX(iN);
+    const ny = normAttr.getY(i0) + normAttr.getY(iN);
+    const nz = normAttr.getZ(i0) + normAttr.getZ(iN);
+    const len = Math.hypot(nx, ny, nz) || 1;
+    normAttr.setXYZ(i0, nx / len, ny / len, nz / len);
+    normAttr.setXYZ(iN, nx / len, ny / len, nz / len);
+  }
+  normAttr.needsUpdate = true;
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.roadMap,
+    bumpMap: textures.roadBump,
+    bumpScale: 0.06,
+    roughness: 0.84,
+    metalness: 0.05,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  return { mesh, material };
+}
+
+/**
+ * Builds an organically battered, rough-stacked Cotswolds dry-stone wall segment
+ * with trapezoidal taper (wide base, rounded shoulder top), multi-course limestone
+ * vertex displacement, periodic end-matching (zero seam gaps), and grounded vertex AO.
+ */
+function buildCotswoldWallSegmentGeometry(
+  length: number,
+  height: number,
+  lenSegs: number,
+  hSegs: number
+): THREE.BufferGeometry {
+  // Build cross-section profile clockwise looking from +Z:
+  // bottom-left -> up left battered slope -> rounded crest -> down right battered slope -> bottom-right
+  interface ProfilePt {
+    x: number;
+    y: number;
+    v: number; // 0 at base, 1 at top
+    nx: number;
+    ny: number;
+    side: number; // -1 left, 0 crest, +1 right
+    uWrap: number;
+  }
+
+  const profile: ProfilePt[] = [];
+  const baseHalfW = 0.56;
+  const topHalfW = 0.34;
+  const baseY = -0.22; // Embedded into verge so wall never floats on slopes
+
+  const halfWAt = (t: number) =>
+    baseHalfW * (1 - t * (1 - topHalfW / baseHalfW)) + Math.sin(t * Math.PI) * 0.055;
+
+  // Left battered face (bottom -> top)
+  for (let i = 0; i <= hSegs; i++) {
+    const t = i / hSegs;
+    profile.push({
+      x: -halfWAt(t),
+      y: baseY + t * (height - baseY),
+      v: t,
+      nx: -0.96,
+      ny: 0.28,
+      side: -1,
+      uWrap: t * 0.42,
+    });
+  }
+  // Rounded arched shoulder crest (3 points across top)
+  const topW = halfWAt(1);
+  profile.push(
+    { x: -topW * 0.58, y: height + 0.045, v: 1, nx: -0.35, ny: 0.94, side: 0, uWrap: 0.47 },
+    { x: 0, y: height + 0.072, v: 1, nx: 0, ny: 1, side: 0, uWrap: 0.5 },
+    { x: topW * 0.58, y: height + 0.045, v: 1, nx: 0.35, ny: 0.94, side: 0, uWrap: 0.53 }
+  );
+  // Right battered face (top -> bottom)
+  for (let i = hSegs; i >= 0; i--) {
+    const t = i / hSegs;
+    profile.push({
+      x: halfWAt(t),
+      y: baseY + t * (height - baseY),
+      v: t,
+      nx: 0.96,
+      ny: 0.28,
+      side: 1,
+      uWrap: 1.0 - t * 0.42,
+    });
+  }
+
+  const P = profile.length;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  for (let r = 0; r <= lenSegs; r++) {
+    const zFrac = r / lenSegs;
+    const z = (zFrac - 0.5) * length;
+    // Periodic phase ensures r=0 and r=lenSegs match seamlessly across adjacent wall segments
+    const theta = zFrac * Math.PI * 2;
+    const crestRipple = Math.sin(theta * 2.0 + 0.4) * 0.028 + Math.cos(theta * 3.0) * 0.016;
+
+    for (let j = 0; j < P; j++) {
+      const pt = profile[j];
+      const courseIdx = Math.floor(pt.v * 6.5);
+      const courseWave = Math.sin(pt.v * Math.PI * 7.0 + Math.cos(theta * 2.0 + pt.side * 1.1) * 0.55);
+      const stoneBulge =
+        Math.sin(theta * 3.0 + courseIdx * 2.1 + pt.side * 1.7) * 0.044 +
+        Math.cos(theta * 5.0 - pt.v * 8.5 + pt.side * 0.8) * 0.024;
+
+      const baseDamp = Math.min(1, pt.v * 2.8);
+      const disp = (courseWave * 0.022 + stoneBulge) * baseDamp;
+
+      const vx = pt.x + pt.nx * disp;
+      const vy = pt.y + pt.ny * disp * 0.45 + crestRipple * pt.v;
+
+      positions.push(vx, vy, z);
+      uvs.push(zFrac * 1.85, pt.v * 0.92 + (pt.side === 0 ? 0.08 : 0));
+
+      // Grounded mossy base AO + subtle sunlight variation across protruding limestone blocks
+      const baseAO = 0.72 + Math.min(1, pt.v * 2.4) * 0.28;
+      const stoneShade = Math.max(0.82, Math.min(1.12, 0.96 + disp * 2.1));
+      const mossMix = pt.v < 0.22 ? (1 - pt.v / 0.22) * 0.22 : 0;
+      const cr = baseAO * stoneShade * (1 - mossMix * 0.28);
+      const cg = baseAO * stoneShade * (1 + mossMix * 0.04);
+      const cb = baseAO * stoneShade * (1 - mossMix * 0.36);
+      colors.push(cr, cg, cb);
+    }
+  }
+
+  // Side & crest quad strips (guaranteed outward normals: (c - a) x (b - a) = T_z x T_p)
+  for (let r = 0; r < lenSegs; r++) {
+    const rowA = r * P;
+    const rowB = (r + 1) * P;
+    for (let j = 0; j < P - 1; j++) {
+      const a = rowA + j;
+      const b = rowA + j + 1;
+      const c = rowB + j;
+      const d = rowB + j + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  // Solid closed end caps at -Z and +Z so wall ends at gates look completely solid
+  const addEndCap = (ringOffset: number, flip: boolean) => {
+    const baseIdx = positions.length / 3;
+    const cz = positions[ringOffset * 3 + 2];
+    positions.push(0, height * 0.44, cz);
+    uvs.push(0.5, 0.5);
+    colors.push(0.84, 0.83, 0.8);
+
+    for (let j = 0; j < P; j++) {
+      const src = (ringOffset + j) * 3;
+      positions.push(positions[src], positions[src + 1], positions[src + 2]);
+      uvs.push(0.5 + positions[src] * 0.6, Math.max(0, positions[src + 1] / height));
+      colors.push(colors[src] * 0.92, colors[src + 1] * 0.92, colors[src + 2] * 0.92);
+    }
+    for (let j = 0; j < P - 1; j++) {
+      if (flip) {
+        indices.push(baseIdx, baseIdx + 1 + j + 1, baseIdx + 1 + j);
+      } else {
+        indices.push(baseIdx, baseIdx + 1 + j, baseIdx + 1 + j + 1);
+      }
+    }
+  };
+  addEndCap(0, true);
+  addEndCap(lenSegs * P, false);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Builds an iconic Cotswolds upright "cock-and-hen" rough-hewn limestone coping slab
+ * with beveled rounded edges, tapered crest, and subtle chipped stone asymmetry.
+ */
+function buildCopingStoneGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(0.60, 0.29, 0.21, 4, 4, 2);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    const nx = x / 0.30;
+    const ny = (y + 0.145) / 0.29; // 0 at base, 1 at top
+    const nz = z / 0.105;
+
+    // Smoothly taper top & round corners like hand-dressed weathered limestone
+    const topTaper = 1.0 - ny * 0.22;
+    const edgeRound = 1.0 - 0.16 * (nx * nx * nz * nz + (ny > 0.6 ? (ny - 0.6) * 0.9 : 0));
+    const chipNoise =
+      Math.sin(nx * 3.1 + ny * 4.3) * 0.014 + Math.cos(nz * 2.7 - nx * 2.4) * 0.011;
+
+    x = x * topTaper * edgeRound + chipNoise;
+    z = z * (1.0 - ny * 0.18) * edgeRound + chipNoise * 0.6;
+    // Slight dome arch across the top ridge
+    if (ny > 0.5) {
+      y += (1 - nx * nx) * 0.032 * (ny - 0.5) * 2;
+    }
+
+    pos.setXYZ(i, x, y + 0.11, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Composite Wooden 5-Bar Farm Gate flanked by stacked stone piers.
+ * On Medium/High graphics, uses organically stacked tapered Cotswold limestone drum courses
+ * instead of flat rectangular pier boxes.
+ */
+function createWoodenFarmGate(
+  stoneMat: THREE.MeshStandardMaterial,
+  copingMat: THREE.MeshStandardMaterial,
+  woodMat: THREE.MeshStandardMaterial,
+  ironMat: THREE.MeshStandardMaterial,
+  sculpted: boolean,
+  castShadows: boolean,
+  disposables: Array<{ dispose: () => void }>
+): THREE.Group {
+  const g = new THREE.Group();
+
+  if (sculpted) {
+    // Organic stacked limestone gate piers (5 weathered irregular courses + domed cap)
+    const courseGeo = new THREE.CylinderGeometry(0.46, 0.52, 0.34, 10, 2);
+    const cPos = courseGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < cPos.count; i++) {
+      const x = cPos.getX(i);
+      const y = cPos.getY(i);
+      const z = cPos.getZ(i);
+      const ang = Math.atan2(z, x);
+      const lump = 1.0 + 0.09 * Math.sin(ang * 3 + y * 5) + 0.05 * Math.cos(ang * 5);
+      cPos.setXYZ(i, x * lump, y, z * lump);
+    }
+    courseGeo.computeVertexNormals();
+
+    const capGeo = new THREE.SphereGeometry(0.49, 10, 7, 0, Math.PI * 2, 0, Math.PI * 0.58);
+    capGeo.scale(1.06, 0.62, 1.02);
+    disposables.push(courseGeo, capGeo);
+
+    for (const side of [-2.45, 2.45]) {
+      for (let tier = 0; tier < 5; tier++) {
+        const taper = 1.06 - tier * 0.055;
+        const course = new THREE.Mesh(courseGeo, stoneMat);
+        course.position.set(
+          side + Math.sin(tier * 2.3 + side) * 0.025,
+          0.14 + tier * 0.31,
+          Math.cos(tier * 1.9) * 0.025
+        );
+        course.scale.set(taper, 1.02, taper * 0.96);
+        course.rotation.y = tier * 0.72 + (side > 0 ? 0.5 : 0);
+        course.castShadow = castShadows;
+        course.receiveShadow = true;
+        g.add(course);
+      }
+      const cap = new THREE.Mesh(capGeo, copingMat);
+      cap.position.set(side, 1.56, 0);
+      cap.castShadow = castShadows;
+      cap.receiveShadow = true;
+      g.add(cap);
+    }
+  } else {
+    // Low preset lightweight piers
+    const pierGeo = new THREE.BoxGeometry(0.9, 1.65, 0.9);
+    const capGeo = new THREE.CylinderGeometry(0.42, 0.48, 0.28, 7);
+    disposables.push(pierGeo, capGeo);
+
+    for (const side of [-2.45, 2.45]) {
+      const pier = new THREE.Mesh(pierGeo, stoneMat);
+      pier.position.set(side, 0.825, 0);
+      pier.castShadow = castShadows;
+      pier.receiveShadow = castShadows;
+      g.add(pier);
+
+      const cap = new THREE.Mesh(capGeo, stoneMat);
+      cap.position.set(side, 1.74, 0);
+      cap.castShadow = castShadows;
+      g.add(cap);
+    }
+  }
+
+  // Vertical gate stiles
+  const stileGeo = new THREE.BoxGeometry(0.14, 1.38, 0.12);
+  const railGeo = new THREE.BoxGeometry(3.85, 0.11, 0.07);
+  const diagGeo = new THREE.BoxGeometry(3.95, 0.09, 0.06);
+  const hingeGeo = new THREE.BoxGeometry(0.55, 0.07, 0.09);
+  disposables.push(stileGeo, railGeo, diagGeo, hingeGeo);
+
+  for (const sx of [-1.88, 1.88]) {
+    const stile = new THREE.Mesh(stileGeo, woodMat);
+    stile.position.set(sx, 0.78, 0);
+    stile.castShadow = castShadows;
+    g.add(stile);
+  }
+
+  // 5 horizontal rails
+  const railHeights = [0.28, 0.52, 0.76, 1.0, 1.28];
+  for (const ry of railHeights) {
+    const rail = new THREE.Mesh(railGeo, woodMat);
+    rail.position.set(0, ry, 0);
+    rail.castShadow = castShadows;
+    g.add(rail);
+  }
+
+  // Classic diagonal cross-brace
+  const diag = new THREE.Mesh(diagGeo, woodMat);
+  diag.position.set(0, 0.78, 0.04);
+  diag.rotation.z = 0.25;
+  diag.castShadow = castShadows;
+  g.add(diag);
+
+  // Weathered iron strap hinges
+  for (const hy of [0.32, 1.18]) {
+    const hinge = new THREE.Mesh(hingeGeo, ironMat);
+    hinge.position.set(1.62, hy, 0.02);
+    g.add(hinge);
+  }
+
+  return g;
+}
+
+/**
+ * Scenic Checkpoint Timber Archway + Roadside Touring Signboard + Warm Dusk/Night Lanterns
+ */
+function createCheckpointArch(
+  label: string,
+  woodMat: THREE.MeshStandardMaterial,
+  ironMat: THREE.MeshStandardMaterial,
+  lanternMat: THREE.MeshStandardMaterial,
+  accentHex: string,
+  disposables: Array<{ dispose: () => void }>
+): THREE.Group {
+  const g = new THREE.Group();
+  const halfSpan = ROAD_HALF_WIDTH + 1.1;
+
+  const postGeo = new THREE.CylinderGeometry(0.18, 0.23, 5.4, 8);
+  const crossBeamGeo = new THREE.BoxGeometry(halfSpan * 2 + 1.2, 0.32, 0.28);
+  const braceGeo = new THREE.BoxGeometry(1.5, 0.16, 0.16);
+  const lanternGlassGeo = new THREE.CylinderGeometry(0.18, 0.14, 0.34, 6);
+  const lanternCapGeo = new THREE.ConeGeometry(0.26, 0.18, 6);
+  disposables.push(postGeo, crossBeamGeo, braceGeo, lanternGlassGeo, lanternCapGeo);
+
+  for (const side of [-1, 1]) {
+    const post = new THREE.Mesh(postGeo, woodMat);
+    post.position.set(side * halfSpan, 2.7, 0);
+    post.castShadow = true;
+    post.receiveShadow = true;
+    g.add(post);
+
+    const brace = new THREE.Mesh(braceGeo, woodMat);
+    brace.position.set(side * (halfSpan - 0.55), 4.65, 0);
+    brace.rotation.z = side * 0.78;
+    g.add(brace);
+
+    // Hanging rustic lantern
+    const lantern = new THREE.Mesh(lanternGlassGeo, lanternMat);
+    lantern.position.set(side * (halfSpan - 0.85), 4.15, 0);
+    g.add(lantern);
+
+    const cap = new THREE.Mesh(lanternCapGeo, ironMat);
+    cap.position.set(side * (halfSpan - 0.85), 4.4, 0);
+    g.add(cap);
+  }
+
+  const beam = new THREE.Mesh(crossBeamGeo, woodMat);
+  beam.position.set(0, 5.25, 0);
+  beam.castShadow = true;
+  g.add(beam);
+
+  // Stylized painted signboard centered on arch + roadside marker
+  const signTex = createSignboardTexture(label, accentHex);
+  const signMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: signTex,
+    roughness: 0.55,
+    metalness: 0.04,
+  });
+  const signGeo = new THREE.BoxGeometry(3.4, 1.15, 0.14);
+  disposables.push(signTex, signMat, signGeo);
+
+  const sign = new THREE.Mesh(signGeo, signMat);
+  sign.position.set(0, 5.25, 0.18);
+  g.add(sign);
+
+  // Back face of sign too
+  const signBack = new THREE.Mesh(signGeo, signMat);
+  signBack.position.set(0, 5.25, -0.18);
+  signBack.rotation.y = Math.PI;
+  g.add(signBack);
+
+  return g;
+}
+
+export function createWorldFloraSystem(
+  track: TrackData,
+  textures: ProceduralTextureSet,
+  graphics: GraphicsConfig = getGraphicsConfig(DEFAULT_GRAPHICS_QUALITY)
+): WorldFloraSystem {
+  const group = new THREE.Group();
+  const disposables: Array<{ dispose: () => void }> = [];
+  const windUniforms: WindShaderUniforms = {
+    uWindTime: { value: 0 },
+    uWindStrength: { value: 0.25 },
+    uWindDir: { value: new THREE.Vector2(0.86, 0.51) },
+    uWindGust: { value: 1.0 },
+  };
+  const isSculpted = graphics.wallDetail === 'sculpted';
+  const bumpMul = graphics.bumpScaleMultiplier;
+
+  // Organize scene layers into toggleable sub-groups for live performance isolation
+  const terrainLayerGroup = new THREE.Group();
+  const roadDetailsGroup = new THREE.Group();
+  const treesAndBushesGroup = new THREE.Group();
+  const grassAndFlowersGroup = new THREE.Group();
+  group.add(terrainLayerGroup, roadDetailsGroup, treesAndBushesGroup, grassAndFlowersGroup);
+
+  // 1. Terrain & Raised Tarmac Road with Sloped Embankment Skirt
+  const { mesh: terrainMesh, sampleMeshHeight } = buildTerrainMesh(
+    track,
+    textures,
+    graphics,
+    windUniforms
+  );
+  terrainLayerGroup.add(terrainMesh);
+  disposables.push(terrainMesh.geometry, terrainMesh.material as THREE.Material);
+
+  const { mesh: roadMesh, material: roadMaterial } = buildRoadMesh(
+    track,
+    textures,
+    sampleMeshHeight
+  );
+  roadMesh.receiveShadow = graphics.shadowsEnabled;
+  roadMaterial.bumpScale = 0.06 * bumpMul;
+  const roadWearIntensity =
+    graphics.quality === 'low' ? 0.76 : graphics.quality === 'medium' ? 0.92 : 1.0;
+  const roadPuddleUniforms = createRoadPuddleShaderUniforms(
+    textures.roadWearMap,
+    roadWearIntensity
+  );
+  let puddleState = createInitialPuddleSimulationState();
+  attachRoadWetnessAndPuddleShader(roadMaterial, roadPuddleUniforms);
+  attachDistanceTextureLod(roadMaterial, graphics.quality, 'road');
+  group.add(roadMesh);
+  disposables.push(roadMesh.geometry, roadMaterial);
+
+  // 1a-verge. Multi-texture irregular dirt-to-grass verge blend ribbon draped along the road embankment
+  const roadVergeBlend = createRoadVergeBlendSystem(
+    track,
+    textures,
+    graphics.shadowsEnabled,
+    sampleMeshHeight
+  );
+  roadDetailsGroup.add(roadVergeBlend.mesh);
+  disposables.push(roadVergeBlend);
+
+  // 1a. Regular-interval Reflective Cat-Eye Road Studs (2 static InstancedMesh draw calls)
+  const catEyeStuds = createCatEyeStudsSystem(track, graphics.shadowsEnabled);
+  roadDetailsGroup.add(catEyeStuds.group);
+  disposables.push(catEyeStuds);
+
+  // 1b. Dynamic Road Surface Puddles (appear when weather is set to 'rain' / 'storm' with wet-asphalt & water reflections)
+  const {
+    mesh: roadPuddlesMesh,
+    material: roadPuddleMat,
+    geometry: roadPuddleGeo,
+  } = buildRoadPuddlesMesh(track, textures.puddleMap, roadPuddleUniforms);
+  roadDetailsGroup.add(roadPuddlesMesh);
+  disposables.push(roadPuddleGeo, roadPuddleMat);
+
+  // Shared materials
+  const stoneMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.stoneMap,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.24 * bumpMul,
+    vertexColors: isSculpted,
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+  const pierStoneMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.stoneMap,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.22 * bumpMul,
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+  const copingStoneMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.copingStoneMap,
+    bumpMap: textures.copingStoneBump,
+    bumpScale: 0.19 * bumpMul,
+    roughness: 0.93,
+    metalness: 0.02,
+  });
+  const mossCapMat = new THREE.MeshStandardMaterial({
+    color: 0x6ba638,
+    roughness: 0.94,
+    metalness: 0.0,
+  });
+  const woodMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.woodMap,
+    bumpMap: textures.woodBump,
+    bumpScale: 0.12 * bumpMul,
+    roughness: 0.82,
+    metalness: 0.03,
+  });
+  const ironMat = new THREE.MeshStandardMaterial({
+    color: 0x353b3e,
+    roughness: 0.45,
+    metalness: 0.72,
+  });
+  const haySideMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.haySideMap,
+    bumpMap: textures.haySideBump,
+    bumpScale: 0.24 * bumpMul,
+    roughness: 0.94,
+    metalness: 0.0,
+  });
+  const hayEndMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.hayEndMap,
+    bumpMap: textures.hayEndBump,
+    bumpScale: 0.28 * bumpMul,
+    roughness: 0.94,
+    metalness: 0.0,
+  });
+  attachDistanceTextureLod(stoneMat, graphics.quality, 'prop');
+  attachDistanceTextureLod(pierStoneMat, graphics.quality, 'prop');
+  attachDistanceTextureLod(copingStoneMat, graphics.quality, 'prop');
+  attachDistanceTextureLod(woodMat, graphics.quality, 'prop');
+  attachDistanceTextureLod(haySideMat, graphics.quality, 'prop');
+  attachDistanceTextureLod(hayEndMat, graphics.quality, 'prop');
+
+  const lanternMaterials: THREE.MeshStandardMaterial[] = [];
+  disposables.push(
+    stoneMat,
+    pierStoneMat,
+    copingStoneMat,
+    mossCapMat,
+    woodMat,
+    ironMat,
+    haySideMat,
+    hayEndMat
+  );
+
+  // 2. Dry-Stone Walls (Sculpted Cotswolds Battered Walls + Upright Coping Stones on Medium/High,
+  //    lightweight BoxGeometry on Low) & Wooden 5-Bar Farm Gates
+  const wallSegLength = 4.38;
+  const wallBodyHeight = 1.08;
+  const wallSegGeo = isSculpted
+    ? buildCotswoldWallSegmentGeometry(
+        wallSegLength,
+        wallBodyHeight,
+        graphics.quality === 'high' ? 14 : 10,
+        graphics.quality === 'high' ? 7 : 5
+      )
+    : new THREE.BoxGeometry(0.86, 1.24, 4.35);
+  disposables.push(wallSegGeo);
+
+  const wallTransforms: THREE.Matrix4[] = [];
+  const wallTints: THREE.Color[] = [];
+  const copingTransforms: THREE.Matrix4[] = [];
+  const copingTints: THREE.Color[] = [];
+  const mossTransforms: THREE.Matrix4[] = [];
+  const dummy = new THREE.Object3D();
+  const copingDummy = new THREE.Object3D();
+
+  const copingPalette = [
+    new THREE.Color('#dfd2b5'), // Sunlit Cotswold honey limestone
+    new THREE.Color('#cfc3a7'), // Warm weathered buff
+    new THREE.Color('#bab7ac'), // Silvered limestone grey
+    new THREE.Color('#e6d9bc'), // Pale cream oolite
+    new THREE.Color('#a8ae92'), // Moss-dusted weathered slab
+  ];
+  const wallPalette = [
+    new THREE.Color('#ffffff'),
+    new THREE.Color('#f7f1e3'),
+    new THREE.Color('#ede8dc'),
+    new THREE.Color('#f2ebda'),
+  ];
+
+  const placeWallSegment = (
+    wx: number,
+    wz: number,
+    yaw: number,
+    tx: number,
+    tz: number,
+    seedIdx: number,
+    sideSalt: number
+  ) => {
+    const wy = track.groundHeightAt(wx, wz);
+    const heightScale = 0.93 + hash2D(seedIdx, sideSalt) * 0.14;
+    if (isSculpted) {
+      dummy.position.set(wx, wy, wz);
+      dummy.rotation.set(0, yaw, (hash2D(seedIdx, sideSalt + 5) - 0.5) * 0.04);
+      dummy.scale.set(
+        0.96 + hash2D(seedIdx, sideSalt + 7) * 0.1,
+        heightScale,
+        1.05
+      );
+      dummy.updateMatrix();
+      wallTransforms.push(dummy.matrix.clone());
+      wallTints.push(wallPalette[Math.floor(hash2D(seedIdx, sideSalt + 11) * wallPalette.length)]);
+
+      // Row of iconic upright/angled Cotswold "cock-and-hen" coping stones along wall crest
+      const stonesPerSeg = graphics.copingStonesPerSegment;
+      const topBaseY = wy + wallBodyHeight * heightScale + 0.02;
+      for (let c = 0; c < stonesPerSeg; c++) {
+        const frac = (c + 0.5) / stonesPerSeg - 0.5; // -0.5..+0.5 along segment
+        const along = frac * (wallSegLength * 0.98) + (hash2D(seedIdx * 19 + c, sideSalt + 31) - 0.5) * 0.08;
+        const cx = wx + tx * along;
+        const cz = wz + tz * along;
+        const cy = track.groundHeightAt(cx, cz) + wallBodyHeight * heightScale + 0.015;
+
+        // Angled domino-like Cotswold coping pitch + subtle organic irregularity
+        const cant = 0.16 + hash2D(seedIdx * 23 + c, sideSalt + 37) * 0.16;
+        const wobbleZ = (hash2D(seedIdx * 29 + c, sideSalt + 41) - 0.5) * 0.12;
+        const yawJitter = (hash2D(seedIdx * 31 + c, sideSalt + 43) - 0.5) * 0.14;
+        copingDummy.position.set(cx, (cy + topBaseY) * 0.5, cz);
+        copingDummy.rotation.set(cant, yaw + yawJitter, wobbleZ);
+        copingDummy.scale.set(
+          0.92 + hash2D(seedIdx * 37 + c, sideSalt + 47) * 0.2,
+          0.78 + hash2D(seedIdx * 41 + c, sideSalt + 53) * 0.44,
+          0.86 + hash2D(seedIdx * 43 + c, sideSalt + 59) * 0.34
+        );
+        copingDummy.updateMatrix();
+        copingTransforms.push(copingDummy.matrix.clone());
+        copingTints.push(
+          copingPalette[Math.floor(hash2D(seedIdx * 47 + c, sideSalt + 61) * copingPalette.length)]
+        );
+      }
+    } else {
+      // Low preset: simple flat box wall + green moss strip
+      dummy.position.set(wx, wy + 0.56, wz);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(1, heightScale, 1.08);
+      dummy.updateMatrix();
+      wallTransforms.push(dummy.matrix.clone());
+
+      if (hash2D(seedIdx, sideSalt + 17) > 0.36) {
+        dummy.position.set(wx, wy + 1.22, wz);
+        dummy.scale.set(1, 1, 1.04);
+        dummy.updateMatrix();
+        mossTransforms.push(dummy.matrix.clone());
+      }
+    }
+  };
+
+  for (let i = 0; i < track.points.length; i++) {
+    const p = track.points[i];
+    const yaw = Math.atan2(p.tx, p.tz);
+
+    // Leave clean opening for wooden 5-bar farm gates
+    const nearRightGate =
+      p.hasFarmGateRight ||
+      track.points[(i + 1) % track.points.length].hasFarmGateRight ||
+      track.points[(i - 1 + track.points.length) % track.points.length].hasFarmGateRight;
+
+    if (p.hasStoneWallLeft) {
+      const wx = p.x - p.rx * WALL_OFFSET;
+      const wz = p.z - p.rz * WALL_OFFSET;
+      placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 1);
+    }
+
+    if (p.hasStoneWallRight && !nearRightGate) {
+      const wx = p.x + p.rx * WALL_OFFSET;
+      const wz = p.z + p.rz * WALL_OFFSET;
+      placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 2);
+    }
+
+    // Place composite Wooden 5-Bar Farm Gate right on the wall line!
+    if (p.hasFarmGateRight) {
+      const gx = p.x + p.rx * WALL_OFFSET;
+      const gz = p.z + p.rz * WALL_OFFSET;
+      const gy = track.groundHeightAt(gx, gz);
+      const gate = createWoodenFarmGate(
+        pierStoneMat,
+        copingStoneMat,
+        woodMat,
+        ironMat,
+        isSculpted,
+        graphics.shadowsEnabled,
+        disposables
+      );
+      gate.position.set(gx, gy, gz);
+      gate.rotation.y = yaw + Math.PI / 2;
+      roadDetailsGroup.add(gate);
+    }
+  }
+
+  const wallInst = new THREE.InstancedMesh(wallSegGeo, stoneMat, wallTransforms.length);
+  wallInst.castShadow = graphics.shadowsEnabled;
+  wallInst.receiveShadow = graphics.shadowsEnabled;
+  for (let i = 0; i < wallTransforms.length; i++) {
+    wallInst.setMatrixAt(i, wallTransforms[i]);
+    if (isSculpted && wallTints[i]) {
+      wallInst.setColorAt(i, wallTints[i]);
+    }
+  }
+  wallInst.instanceMatrix.needsUpdate = true;
+  if (wallInst.instanceColor) wallInst.instanceColor.needsUpdate = true;
+  wallInst.computeBoundingSphere();
+  roadDetailsGroup.add(wallInst);
+
+  if (isSculpted && copingTransforms.length > 0) {
+    const copingGeo = buildCopingStoneGeometry();
+    disposables.push(copingGeo);
+    const copingInst = new THREE.InstancedMesh(
+      copingGeo,
+      copingStoneMat,
+      copingTransforms.length
+    );
+    // Coping slabs sit directly atop wallInst (which already casts the full wall shadow) — skip 3,000+ redundant shadow casters
+    copingInst.castShadow = false;
+    copingInst.receiveShadow = graphics.shadowsEnabled;
+    for (let i = 0; i < copingTransforms.length; i++) {
+      copingInst.setMatrixAt(i, copingTransforms[i]);
+      copingInst.setColorAt(i, copingTints[i]);
+    }
+    copingInst.instanceMatrix.needsUpdate = true;
+    if (copingInst.instanceColor) copingInst.instanceColor.needsUpdate = true;
+    copingInst.computeBoundingSphere();
+    roadDetailsGroup.add(copingInst);
+  } else if (mossTransforms.length > 0) {
+    const mossStripGeo = new THREE.BoxGeometry(0.92, 0.18, 4.38);
+    disposables.push(mossStripGeo);
+    const mossInst = new THREE.InstancedMesh(mossStripGeo, mossCapMat, mossTransforms.length);
+    mossInst.receiveShadow = graphics.shadowsEnabled;
+    for (let i = 0; i < mossTransforms.length; i++) {
+      mossInst.setMatrixAt(i, mossTransforms[i]);
+    }
+    mossInst.instanceMatrix.needsUpdate = true;
+    mossInst.computeBoundingSphere();
+    roadDetailsGroup.add(mossInst);
+  }
+
+  // 3. Scenic Checkpoint Timber Arches
+  const signPalette = ['#2364aa', '#2b7a4b', '#c1492f', '#3b5998', '#2f6f4e', '#b5651d', '#1d6fa5', '#4b5e2e'];
+  for (let c = 0; c < track.checkpoints.length; c++) {
+    const cp = track.checkpoints[c];
+    const lMat = new THREE.MeshStandardMaterial({
+      color: 0xffe4a0,
+      emissive: new THREE.Color(0xffaa38),
+      emissiveIntensity: 0.25,
+      roughness: 0.3,
+    });
+    lanternMaterials.push(lMat);
+    disposables.push(lMat);
+
+    const arch = createCheckpointArch(
+      cp.signLabel,
+      woodMat,
+      ironMat,
+      lMat,
+      signPalette[c % signPalette.length],
+      disposables
+    );
+    arch.position.set(cp.x, cp.y, cp.z);
+    arch.rotation.y = Math.atan2(cp.tx, cp.tz);
+    roadDetailsGroup.add(arch);
+  }
+
+  // 3b. Procedural Roadside Distance Marker Posts (composite 6-part touring milestones counting down to next checkpoint)
+  const markerPlinthGeo = new THREE.CylinderGeometry(0.18, 0.25, 0.34, 6);
+  const markerPostGeo = new THREE.BoxGeometry(0.15, 1.86, 0.15);
+  const markerCapGeo = new THREE.ConeGeometry(0.15, 0.14, 4);
+  const markerCollarGeo = new THREE.BoxGeometry(0.2, 0.06, 0.2);
+  const markerPlateGeo = new THREE.BoxGeometry(0.78, 0.98, 0.055);
+  const markerReflectorGeo = new THREE.BoxGeometry(0.24, 0.08, 0.036);
+  const markerReflectorMat = new THREE.MeshStandardMaterial({
+    color: 0xffc84a,
+    emissive: new THREE.Color(0xffa724),
+    emissiveIntensity: 0.18,
+    roughness: 0.25,
+    metalness: 0.15,
+  });
+  const markerSignFaceMaterials: THREE.MeshStandardMaterial[] = [];
+  disposables.push(
+    markerPlinthGeo,
+    markerPostGeo,
+    markerCapGeo,
+    markerCollarGeo,
+    markerPlateGeo,
+    markerReflectorGeo,
+    markerReflectorMat
+  );
+
+  for (let i = 0; i < track.distanceMarkers.length; i++) {
+    const m = track.distanceMarkers[i];
+    const accentHex = signPalette[m.checkpointIndex % signPalette.length];
+    const signTex = createDistanceMarkerTexture(
+      m.remainingMeters,
+      m.checkpointLabel,
+      accentHex,
+      textures.maxAnisotropy
+    );
+    const faceMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: signTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: signTex,
+      emissiveIntensity: 0.0,
+      roughness: 0.36,
+      metalness: 0.1,
+    });
+    markerSignFaceMaterials.push(faceMat);
+    disposables.push(signTex, faceMat);
+
+    const postGroup = new THREE.Group();
+
+    // 1. Rough-hewn limestone plinth footing (embedded into grass verge so it never floats on slopes)
+    const plinth = new THREE.Mesh(markerPlinthGeo, pierStoneMat);
+    plinth.position.set(0, 0.11, 0);
+    plinth.castShadow = graphics.shadowsEnabled;
+    plinth.receiveShadow = true;
+    postGroup.add(plinth);
+
+    // 2. Weathered oak timber shaft
+    const shaft = new THREE.Mesh(markerPostGeo, woodMat);
+    shaft.position.set(0, 1.15, 0);
+    shaft.castShadow = graphics.shadowsEnabled;
+    shaft.receiveShadow = true;
+    postGroup.add(shaft);
+
+    // 3. Pitched oak pyramid weather-cap finial
+    const cap = new THREE.Mesh(markerCapGeo, woodMat);
+    cap.position.set(0, 2.15, 0);
+    cap.rotation.y = Math.PI / 4;
+    cap.castShadow = graphics.shadowsEnabled;
+    postGroup.add(cap);
+
+    // 4. Forged iron mounting collars & brackets
+    for (const cy of [1.76, 1.18]) {
+      const collar = new THREE.Mesh(markerCollarGeo, ironMat);
+      collar.position.set(0, cy, 0.01);
+      postGroup.add(collar);
+    }
+
+    // 5. Enamel countdown plate (+Z front face shows distance & checkpoint name; edges/back are forged iron)
+    const plate = new THREE.Mesh(markerPlateGeo, [
+      ironMat,
+      ironMat,
+      ironMat,
+      ironMat,
+      faceMat,
+      ironMat,
+    ]);
+    plate.position.set(0, 1.48, 0.105);
+    plate.castShadow = graphics.shadowsEnabled;
+    plate.receiveShadow = true;
+    postGroup.add(plate);
+
+    // 6. Cat's-eye retro-reflective amber safety strip below sign plate
+    const reflector = new THREE.Mesh(markerReflectorGeo, markerReflectorMat);
+    reflector.position.set(0, 0.86, 0.09);
+    postGroup.add(reflector);
+
+    postGroup.position.set(m.x, m.y, m.z);
+    // Face oncoming cyclists (-tx, -tz), canted ~11.5° inward toward the lane centerline for clear legibility
+    postGroup.rotation.y = Math.atan2(-m.tx, -m.tz) - m.side * 0.2;
+    roadDetailsGroup.add(postGroup);
+  }
+
+  // 4. Composite Multi-Part Broadleaf Oak & Woodland Trees (scaled by GraphicsQuality!)
+  // On Medium/High: smooth indexed SphereGeometry with multi-octave billowing foliage lobes & vertical AO
+  // On Low: lightweight faceted IcosahedronGeometry
+  function makeLeafyCluster(radius: number, ox: number, oy: number, oz: number, seed: number) {
+    const geo: THREE.BufferGeometry =
+      graphics.foliageDetail >= 2
+        ? new THREE.SphereGeometry(
+            radius,
+            graphics.quality === 'high' ? 14 : 10,
+            graphics.quality === 'high' ? 10 : 8
+          )
+        : new THREE.IcosahedronGeometry(radius, 1);
+
+    const pAttr = geo.attributes.position as THREE.BufferAttribute;
+    const cols = new Float32Array(pAttr.count * 3);
+    for (let v = 0; v < pAttr.count; v++) {
+      const vx = pAttr.getX(v);
+      const vy = pAttr.getY(v);
+      const vz = pAttr.getZ(v);
+      const bump =
+        1.0 +
+        0.105 * Math.sin(vx * 2.0 + seed) * Math.cos(vz * 2.0 - seed) +
+        0.07 * Math.sin(vy * 2.5 + vx * 1.55) +
+        0.04 * Math.cos(vz * 3.2 - vy * 2.1 + seed);
+      pAttr.setXYZ(v, vx * bump * 1.1 + ox, vy * bump * 0.9 + oy, vz * bump * 1.1 + oz);
+
+      // Soft vertical AO (deeper emerald underside -> warm sunlit canopy top)
+      const upFrac = THREE.MathUtils.clamp((vy / radius + 1) * 0.5, 0, 1);
+      const shade = 0.64 + upFrac * 0.42;
+      cols[v * 3] = shade * (0.93 + upFrac * 0.12);
+      cols[v * 3 + 1] = shade;
+      cols[v * 3 + 2] = shade * (0.95 - upFrac * 0.08);
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  const trunkSegs = graphics.quality === 'high' ? 12 : graphics.quality === 'medium' ? 10 : 7;
+  const trunkGeo = new THREE.CylinderGeometry(0.24, 0.62, 4.6, trunkSegs);
+  trunkGeo.translate(0, 2.3, 0);
+  const canopyMainGeo = makeLeafyCluster(2.68, 0, 5.5, 0, 1.1);
+  const canopyCrownGeo = makeLeafyCluster(1.98, 0.55, 7.15, -0.35, 2.7);
+  const canopySideGeo = makeLeafyCluster(1.92, -1.45, 5.05, 0.55, 4.3);
+
+  const isHighQuality = graphics.quality === 'high';
+  const useBarkTexture = graphics.quality === 'high' || graphics.quality === 'medium';
+  const barkMat = useBarkTexture
+    ? new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: textures.barkMap,
+        bumpMap: textures.barkBump,
+        bumpScale: (isHighQuality ? 0.42 : 0.30) * bumpMul,
+        roughness: 0.92,
+        metalness: 0.0,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: 0x67462d,
+        bumpMap: textures.woodBump,
+        bumpScale: 0.16 * bumpMul,
+        roughness: 0.94,
+        metalness: 0.0,
+      });
+  if (useBarkTexture) {
+    attachBarkShading(barkMat, isHighQuality ? 2 : 1, windUniforms);
+  } else {
+    attachWindSway(barkMat, windUniforms, 0.022, 0.6);
+  }
+  attachDistanceTextureLod(barkMat, graphics.quality, 'bark');
+
+  const useLeafShading = graphics.foliageShadingLevel >= 1;
+  const leafBumpStrength =
+    (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * bumpMul;
+
+  const leafMainMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: useLeafShading ? textures.leafMap : null,
+    bumpMap: useLeafShading ? textures.leafBump : null,
+    bumpScale: useLeafShading ? leafBumpStrength : 0,
+    vertexColors: true,
+    roughness: useLeafShading ? 0.8 : 0.82,
+    metalness: 0.0,
+  });
+  const leafCrownMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: useLeafShading ? textures.leafMap : null,
+    bumpMap: useLeafShading ? textures.leafBump : null,
+    bumpScale: useLeafShading ? leafBumpStrength * 0.95 : 0,
+    vertexColors: true,
+    roughness: useLeafShading ? 0.74 : 0.78,
+    metalness: 0.0,
+  });
+  if (graphics.foliageShadingLevel !== 0) {
+    attachLeafCanopyShading(leafMainMat, windUniforms, 0.055, 2.2, graphics.foliageShadingLevel);
+    attachLeafCanopyShading(leafCrownMat, windUniforms, 0.072, 2.6, graphics.foliageShadingLevel);
+    attachDistanceTextureLod(leafMainMat, graphics.quality, 'foliage');
+    attachDistanceTextureLod(leafCrownMat, graphics.quality, 'foliage');
+  } else {
+    attachWindSway(leafMainMat, windUniforms, 0.055, 2.2);
+    attachWindSway(leafCrownMat, windUniforms, 0.072, 2.6);
+  }
+  disposables.push(
+    trunkGeo,
+    canopyMainGeo,
+    canopyCrownGeo,
+    canopySideGeo,
+    barkMat,
+    leafMainMat,
+    leafCrownMat
+  );
+
+  interface TreePlacement {
+    x: number;
+    y: number;
+    z: number;
+    scale: number;
+    yaw: number;
+    tint: THREE.Color;
+    crownTint: THREE.Color;
+    isWoodland: boolean;
+  }
+
+  const trees: TreePlacement[] = [];
+  const treePalette = [
+    new THREE.Color('#3b8d34'),
+    new THREE.Color('#4aa23a'),
+    new THREE.Color('#327b2f'),
+    new THREE.Color('#57ab3d'),
+    new THREE.Color('#3a8436'),
+  ];
+  const crownBoost = new THREE.Color('#8cd647');
+
+  // 4a. Iconic roadside oaks framing the starting straight and scenic bends (like reference image 5 & 9!)
+  for (let i = 0; i < track.points.length; i += 7) {
+    const p = track.points[i];
+    const side = hash2D(i, 77) < 0.54 ? -1 : 1;
+    const offset = WALL_OFFSET + 3.4 + hash2D(i, 81) * 9.0;
+    const tx = p.x + p.rx * side * offset;
+    const tz = p.z + p.rz * side * offset;
+    const check = track.queryRoad(tx, tz);
+    if (check.distance < WALL_OFFSET + 2.2) continue;
+
+    const ty = track.groundHeightAt(tx, tz);
+    const patch = track.patchTypeAt(tx, tz);
+    const baseCol = treePalette[Math.floor(hash2D(i, 99) * treePalette.length)].clone();
+    const crownCol = baseCol.clone().lerp(crownBoost, 0.42);
+    trees.push({
+      x: tx,
+      y: ty - 0.15,
+      z: tz,
+      scale: 0.92 + hash2D(i, 105) * 0.58,
+      yaw: hash2D(i, 111) * Math.PI * 2,
+      tint: baseCol,
+      crownTint: crownCol,
+      isWoodland: patch === 'woodland' || p.zoneName === 'Alder Woodland',
+    });
+  }
+
+  // 4b. Valley hedgerow & woodland grove trees across the farmland patchwork
+  for (let k = 0; k < 280; k++) {
+    const rx = -170 + hash2D(k, 211) * 580;
+    const rz = -350 + hash2D(k, 223) * 620;
+    const roadCheck = track.queryRoad(rx, rz);
+    if (roadCheck.distance < WALL_OFFSET + 4.5) continue;
+
+    const patch = track.patchTypeAt(rx, rz);
+    // Higher density in woodland groves (matching the forest-on-left reference!)
+    if (patch !== 'woodland' && hash2D(k, 229) > 0.42) continue;
+
+    const ty = track.groundHeightAt(rx, rz);
+    if (ty > 42) continue;
+
+    const baseCol = treePalette[Math.floor(hash2D(k, 233) * treePalette.length)].clone();
+    if (patch === 'woodland') {
+      baseCol.multiplyScalar(0.84);
+    }
+    const crownCol = baseCol.clone().lerp(crownBoost, 0.36);
+
+    trees.push({
+      x: rx,
+      y: ty - 0.18,
+      z: rz,
+      scale: patch === 'woodland' ? 1.15 + hash2D(k, 241) * 0.65 : 0.8 + hash2D(k, 241) * 0.55,
+      yaw: hash2D(k, 251) * Math.PI * 2,
+      tint: baseCol,
+      crownTint: crownCol,
+      isWoodland: patch === 'woodland',
+    });
+  }
+
+  const treeAnchors: AmbientTreeAnchor[] = trees.map((t) => ({
+    x: t.x,
+    y: t.y + 5.2 * t.scale,
+    z: t.z,
+    scale: t.scale,
+    isWoodland: t.isWoodland,
+  }));
+
+  const trunkInst = new THREE.InstancedMesh(trunkGeo, barkMat, trees.length);
+  const canopyMainInst = new THREE.InstancedMesh(canopyMainGeo, leafMainMat, trees.length);
+  const canopyCrownInst = new THREE.InstancedMesh(canopyCrownGeo, leafCrownMat, trees.length);
+  const canopySideInst = new THREE.InstancedMesh(canopySideGeo, leafMainMat, trees.length);
+
+  trunkInst.castShadow = graphics.treeCastShadow;
+  trunkInst.receiveShadow = useBarkTexture && graphics.shadowsEnabled;
+  canopyMainInst.castShadow = graphics.treeCastShadow;
+  canopyCrownInst.castShadow = graphics.treeCastShadow;
+  canopySideInst.castShadow = graphics.treeCastShadow && graphics.quality === 'high';
+  canopyMainInst.receiveShadow = graphics.shadowsEnabled;
+  canopyCrownInst.receiveShadow = graphics.shadowsEnabled;
+  canopySideInst.receiveShadow = graphics.shadowsEnabled;
+
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i];
+    dummy.position.set(t.x, t.y, t.z);
+    dummy.rotation.set(0, t.yaw, 0);
+    dummy.scale.set(t.scale, t.scale * (0.94 + hash2D(i, 31) * 0.16), t.scale);
+    dummy.updateMatrix();
+    trunkInst.setMatrixAt(i, dummy.matrix);
+    canopyMainInst.setMatrixAt(i, dummy.matrix);
+    canopyCrownInst.setMatrixAt(i, dummy.matrix);
+    canopySideInst.setMatrixAt(i, dummy.matrix);
+
+    canopyMainInst.setColorAt(i, t.tint);
+    canopySideInst.setColorAt(i, t.tint.clone().multiplyScalar(0.9));
+    canopyCrownInst.setColorAt(i, t.crownTint);
+  }
+  [trunkInst, canopyMainInst, canopyCrownInst, canopySideInst].forEach((inst) => {
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    inst.computeBoundingSphere();
+    treesAndBushesGroup.add(inst);
+  });
+
+  // 4c. Distant Hill Basic Dark-Green Trees (Medium & High only, 1 lightweight InstancedMesh draw call)
+  if (graphics.distantHillTreeCount > 0) {
+    const buildDistantHillTreeGeometry = (): THREE.BufferGeometry => {
+      const positions: number[] = [];
+      const colors: number[] = [];
+
+      const pushTri = (
+        ax: number, ay: number, az: number, ac: THREE.Color,
+        bx: number, by: number, bz: number, bc: THREE.Color,
+        cx: number, cy: number, cz: number, cc: THREE.Color
+      ) => {
+        positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+        colors.push(ac.r, ac.g, ac.b, bc.r, bc.g, bc.b, cc.r, cc.g, cc.b);
+      };
+
+      const trunkDark = new THREE.Color('#2c2118');
+      const trunkTop = new THREE.Color('#3b2c1f');
+      const lowerBase = new THREE.Color('#132d18');
+      const lowerTip = new THREE.Color('#1f4523');
+      const upperBase = new THREE.Color('#18381d');
+      const upperTip = new THREE.Color('#28542a');
+
+      // 4-sided tiny bark stub (8 triangles)
+      const trunkSegs = 4;
+      const rBot = 0.34;
+      const rTop = 0.22;
+      const hTrunk = 1.45;
+      for (let s = 0; s < trunkSegs; s++) {
+        const a0 = (s / trunkSegs) * Math.PI * 2;
+        const a1 = ((s + 1) / trunkSegs) * Math.PI * 2;
+        const c0 = Math.cos(a0);
+        const s0 = Math.sin(a0);
+        const c1 = Math.cos(a1);
+        const s1 = Math.sin(a1);
+        pushTri(
+          c0 * rBot, 0, s0 * rBot, trunkDark,
+          c0 * rTop, hTrunk, s0 * rTop, trunkTop,
+          c1 * rTop, hTrunk, s1 * rTop, trunkTop
+        );
+        pushTri(
+          c0 * rBot, 0, s0 * rBot, trunkDark,
+          c1 * rTop, hTrunk, s1 * rTop, trunkTop,
+          c1 * rBot, 0, s1 * rBot, trunkDark
+        );
+      }
+
+      // 5-sided lower dark-green hill-tree tier (5 triangles)
+      const coneSegs = 5;
+      for (let s = 0; s < coneSegs; s++) {
+        const a0 = (s / coneSegs) * Math.PI * 2;
+        const a1 = ((s + 1) / coneSegs) * Math.PI * 2;
+        pushTri(
+          Math.cos(a0) * 2.15, 1.15, Math.sin(a0) * 2.15, lowerBase,
+          0, 5.45, 0, lowerTip,
+          Math.cos(a1) * 2.15, 1.15, Math.sin(a1) * 2.15, lowerBase
+        );
+      }
+
+      // 5-sided upper dark-green crown tier rotated by half-step (5 triangles)
+      const halfStep = Math.PI / coneSegs;
+      for (let s = 0; s < coneSegs; s++) {
+        const a0 = (s / coneSegs) * Math.PI * 2 + halfStep;
+        const a1 = ((s + 1) / coneSegs) * Math.PI * 2 + halfStep;
+        pushTri(
+          Math.cos(a0) * 1.55, 3.35, Math.sin(a0) * 1.55, upperBase,
+          0, 7.5, 0, upperTip,
+          Math.cos(a1) * 1.55, 3.35, Math.sin(a1) * 1.55, upperBase
+        );
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+      return geo;
+    };
+
+    const distantTreeGeo = buildDistantHillTreeGeometry();
+    const distantTreeMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.96,
+      metalness: 0.0,
+      flatShading: true,
+    });
+    disposables.push(distantTreeGeo, distantTreeMat);
+
+    const targetCount = graphics.distantHillTreeCount;
+    const terrainTarget = Math.round(targetCount * 0.58);
+    const placements: Array<{ x: number; y: number; z: number; sx: number; sy: number; yaw: number; tint: number }> = [];
+
+    // 4c-1: Outer valley terrain hillsides (elevated green hills beyond the close farmland)
+    for (let k = 0; k < 2400 && placements.length < terrainTarget; k++) {
+      const hx = -360 + hash2D(k, 701) * 980;
+      const hz = -520 + hash2D(k, 709) * 960;
+      const roadCheck = track.queryRoad(hx, hz);
+      if (roadCheck.distance < 44) continue;
+      const hy = track.groundHeightAt(hx, hz);
+      if (hy < 13.5 || hy > 82) continue;
+
+      // Natural woodland cluster modulation so trees group organically along hill slopes
+      const cluster =
+        Math.sin(hx * 0.017 + 0.6) * Math.cos(hz * 0.015 - 0.4) * 0.5 + 0.5;
+      if (hash2D(k, 719) > 0.28 + cluster * 0.65) continue;
+
+      const baseScale = 1.2 + hash2D(k, 727) * 1.15;
+      placements.push({
+        x: hx,
+        y: hy - 0.45,
+        z: hz,
+        sx: baseScale * (0.9 + hash2D(k, 733) * 0.22),
+        sy: baseScale * (0.95 + hash2D(k, 739) * 0.3),
+        yaw: hash2D(k, 743) * Math.PI * 2,
+        tint: hash2D(k, 751),
+      });
+    }
+
+    // 4c-2: Lower & mid inner flanks of the encircling distant fell mountain ring
+    for (let k = 0; k < 1800 && placements.length < targetCount; k++) {
+      const ang = hash2D(k, 809) * Math.PI * 2;
+      const rt = 0.14 + hash2D(k, 811) * 0.34;
+      const sample = sampleMountainRingPoint(ang, rt);
+      if (sample.peakH < 14 || sample.y < 8) continue;
+
+      const groveWave = Math.sin(ang * 9.0 + rt * 7.5) * 0.5 + 0.5;
+      if (hash2D(k, 821) > 0.32 + groveWave * 0.6) continue;
+
+      const baseScale = 1.75 + hash2D(k, 827) * 1.45;
+      placements.push({
+        x: sample.x,
+        y: sample.y - 0.75,
+        z: sample.z,
+        sx: baseScale * (0.88 + hash2D(k, 829) * 0.25),
+        sy: baseScale * (0.96 + hash2D(k, 839) * 0.32),
+        yaw: hash2D(k, 853) * Math.PI * 2,
+        tint: hash2D(k, 857),
+      });
+    }
+
+    if (placements.length > 0) {
+      const distantHillTreesInst = new THREE.InstancedMesh(
+        distantTreeGeo,
+        distantTreeMat,
+        placements.length
+      );
+      distantHillTreesInst.castShadow = false;
+      distantHillTreesInst.receiveShadow = false;
+      const hillTreeCol = new THREE.Color();
+      for (let i = 0; i < placements.length; i++) {
+        const p = placements[i];
+        dummy.position.set(p.x, p.y, p.z);
+        dummy.rotation.set(0, p.yaw, 0);
+        dummy.scale.set(p.sx, p.sy, p.sx);
+        dummy.updateMatrix();
+        distantHillTreesInst.setMatrixAt(i, dummy.matrix);
+        // Subtle dark evergreen / woodland shade variation around neutral multiplier
+        const shade = 0.78 + p.tint * 0.34;
+        hillTreeCol.setRGB(shade * 0.9, shade, shade * 0.92);
+        distantHillTreesInst.setColorAt(i, hillTreeCol);
+      }
+      distantHillTreesInst.instanceMatrix.needsUpdate = true;
+      if (distantHillTreesInst.instanceColor) {
+        distantHillTreesInst.instanceColor.needsUpdate = true;
+      }
+      distantHillTreesInst.computeBoundingSphere();
+      treesAndBushesGroup.add(distantHillTreesInst);
+    }
+  }
+
+  // 5. Roadside Hedgerow Bushes (placed cleanly outside stone walls, smooth sculpted foliage on Medium/High)
+  const bushGeo: THREE.BufferGeometry =
+    graphics.foliageDetail >= 2
+      ? new THREE.SphereGeometry(
+          0.95,
+          graphics.quality === 'high' ? 11 : 8,
+          graphics.quality === 'high' ? 8 : 6
+        )
+      : new THREE.IcosahedronGeometry(0.95, 1);
+  if (graphics.foliageDetail >= 2) {
+    const bPos = bushGeo.attributes.position as THREE.BufferAttribute;
+    const bCols = new Float32Array(bPos.count * 3);
+    for (let v = 0; v < bPos.count; v++) {
+      const vx = bPos.getX(v);
+      const vy = bPos.getY(v);
+      const vz = bPos.getZ(v);
+      const b = 1.0 + 0.11 * Math.sin(vx * 3.0 + vz * 2.3) * Math.cos(vy * 3.1);
+      bPos.setXYZ(v, vx * b, vy * b, vz * b);
+      const upFrac = THREE.MathUtils.clamp((vy / 0.95 + 1) * 0.5, 0, 1);
+      const shade = 0.62 + upFrac * 0.42;
+      bCols[v * 3] = shade * 0.94;
+      bCols[v * 3 + 1] = shade;
+      bCols[v * 3 + 2] = shade * 0.9;
+    }
+    bushGeo.setAttribute('color', new THREE.BufferAttribute(bCols, 3));
+    bushGeo.computeVertexNormals();
+  }
+  bushGeo.scale(1.25, 0.82, 1.05);
+  bushGeo.translate(0, 0.56, 0);
+  const bushMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: useLeafShading ? textures.leafMap : null,
+    bumpMap: useLeafShading ? textures.leafBump : null,
+    bumpScale: useLeafShading ? leafBumpStrength * 0.85 : 0,
+    vertexColors: graphics.foliageDetail >= 2,
+    roughness: useLeafShading ? 0.82 : 0.86,
+    metalness: 0.0,
+  });
+  if (graphics.foliageShadingLevel !== 0) {
+    attachLeafCanopyShading(bushMat, windUniforms, 0.06, 0.1, graphics.foliageShadingLevel);
+    attachDistanceTextureLod(bushMat, graphics.quality, 'foliage');
+  } else {
+    attachWindSway(bushMat, windUniforms, 0.06, 0.1);
+  }
+  disposables.push(bushGeo, bushMat);
+
+  const bushCount = Math.round(240 * graphics.floraDensity);
+  const bushInst = new THREE.InstancedMesh(bushGeo, bushMat, bushCount);
+  bushInst.castShadow = graphics.bushCastShadow;
+  bushInst.receiveShadow = graphics.shadowsEnabled;
+  const bushCol = new THREE.Color();
+  for (let i = 0; i < bushCount; i++) {
+    const pt = track.points[Math.floor(hash2D(i, 401) * track.points.length)];
+    const side = hash2D(i, 409) < 0.5 ? -1 : 1;
+    // Always keep bushes cleanly behind the Cotswolds dry-stone wall line so they never clip through walls!
+    const dist = WALL_OFFSET + 1.45 + hash2D(i, 419) * 6.5;
+    const bx = pt.x + pt.rx * side * dist;
+    const bz = pt.z + pt.rz * side * dist;
+    const by = track.groundHeightAt(bx, bz);
+    dummy.position.set(bx, by - 0.1, bz);
+    dummy.rotation.set(0, hash2D(i, 421) * Math.PI * 2, 0);
+    const sc = 0.72 + hash2D(i, 431) * 0.9;
+    dummy.scale.set(sc, sc * 0.88, sc);
+    dummy.updateMatrix();
+    bushInst.setMatrixAt(i, dummy.matrix);
+    // Rich English hawthorn & bramble greens matching the oak foliage
+    bushCol.setHSL(0.28 + hash2D(i, 433) * 0.045, 0.52, 0.28 + hash2D(i, 439) * 0.11);
+    bushInst.setColorAt(i, bushCol);
+  }
+  bushInst.instanceMatrix.needsUpdate = true;
+  if (bushInst.instanceColor) bushInst.instanceColor.needsUpdate = true;
+  bushInst.computeBoundingSphere();
+  treesAndBushesGroup.add(bushInst);
+
+  // 6. Roadside Tall Swaying Grass Tufts & Botanical Wildflowers (Daisies, Buttercups, Pink Campion!)
+  // Custom merged 5-blade splayed grass clump geometry (organic blades, zero fat cones!)
+  function buildGrassClumpGeometry(): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const blades = [
+      { ang: 0.0, lean: 0.14, h: 0.44, w: 0.045, ox: 0.0, oz: 0.0 },
+      { ang: 1.26, lean: 0.19, h: 0.36, w: 0.04, ox: 0.05, oz: 0.03 },
+      { ang: 2.51, lean: 0.17, h: 0.41, w: 0.042, ox: -0.04, oz: 0.05 },
+      { ang: 3.77, lean: 0.21, h: 0.34, w: 0.038, ox: -0.05, oz: -0.03 },
+      { ang: 5.02, lean: 0.16, h: 0.39, w: 0.04, ox: 0.04, oz: -0.05 },
+    ];
+    for (const b of blades) {
+      const ca = Math.cos(b.ang);
+      const sa = Math.sin(b.ang);
+      const px = -sa * b.w;
+      const pz = ca * b.w;
+      const tipX = b.ox + ca * b.lean;
+      const tipZ = b.oz + sa * b.lean;
+      // Front face triangle
+      positions.push(
+        b.ox - px, 0, b.oz - pz,
+        b.ox + px, 0, b.oz + pz,
+        tipX, b.h, tipZ
+      );
+      normals.push(ca, 0.45, sa, ca, 0.45, sa, ca, 0.65, sa);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    return geo;
+  }
+
+  // Custom starry 6-petal daisy/buttercup blossom cluster geometry
+  function buildWildflowerGeometry(): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const blooms = [
+      { x: 0, y: 0.34, z: 0, r: 0.11 },
+      { x: 0.13, y: 0.26, z: 0.09, r: 0.085 },
+      { x: -0.11, y: 0.29, z: -0.08, r: 0.09 },
+    ];
+    for (const bl of blooms) {
+      const petals = 6;
+      for (let p = 0; p < petals; p++) {
+        const a0 = (p / petals) * Math.PI * 2;
+        const a1 = ((p + 0.55) / petals) * Math.PI * 2;
+        const aMid = (a0 + a1) * 0.5;
+        positions.push(
+          bl.x, bl.y + 0.015, bl.z,
+          bl.x + Math.cos(a0) * bl.r * 0.55, bl.y, bl.z + Math.sin(a0) * bl.r * 0.55,
+          bl.x + Math.cos(aMid) * bl.r, bl.y + 0.01, bl.z + Math.sin(aMid) * bl.r,
+          bl.x, bl.y + 0.015, bl.z,
+          bl.x + Math.cos(aMid) * bl.r, bl.y + 0.01, bl.z + Math.sin(aMid) * bl.r,
+          bl.x + Math.cos(a1) * bl.r * 0.55, bl.y, bl.z + Math.sin(a1) * bl.r * 0.55
+        );
+        for (let k = 0; k < 6; k++) normals.push(0, 1, 0);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    return geo;
+  }
+
+  const grassClumpGeo = buildGrassClumpGeometry();
+  const grassTuftMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.86,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  attachWindSway(grassTuftMat, windUniforms, 0.24, 0.04);
+  disposables.push(grassClumpGeo, grassTuftMat);
+
+  const grassCount = Math.round(1900 * graphics.floraDensity);
+  const grassInst = new THREE.InstancedMesh(grassClumpGeo, grassTuftMat, grassCount);
+  const gCol = new THREE.Color();
+  for (let i = 0; i < grassCount; i++) {
+    const pt = track.points[Math.floor((i / grassCount) * track.points.length)];
+    const side = i % 2 === 0 ? -1 : 1;
+    const lat = ROAD_HALF_WIDTH + 0.25 + hash2D(i, 501) * 2.25;
+    const jitterAlong = (hash2D(i, 509) - 0.5) * 4.4;
+    const gx = pt.x + pt.rx * side * lat + pt.tx * jitterAlong;
+    const gz = pt.z + pt.rz * side * lat + pt.tz * jitterAlong;
+    const gy = track.groundHeightAt(gx, gz);
+
+    dummy.position.set(gx, gy - 0.01, gz);
+    dummy.rotation.set(0, hash2D(i, 523) * Math.PI * 2, 0);
+    const sc = 0.85 + hash2D(i, 547) * 0.85;
+    dummy.scale.set(sc, sc * (0.85 + hash2D(i, 557) * 0.45), sc);
+    dummy.updateMatrix();
+    grassInst.setMatrixAt(i, dummy.matrix);
+
+    gCol.setHSL(0.26 + hash2D(i, 563) * 0.05, 0.54, 0.36 + hash2D(i, 569) * 0.14);
+    grassInst.setColorAt(i, gCol);
+  }
+  grassInst.instanceMatrix.needsUpdate = true;
+  if (grassInst.instanceColor) grassInst.instanceColor.needsUpdate = true;
+  grassInst.computeBoundingSphere();
+  grassAndFlowersGroup.add(grassInst);
+
+  // Wildflower blossoms (white daisies, golden buttercups, soft pink campion!)
+  const flowerGeo = buildWildflowerGeometry();
+  const flowerMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.7,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+    emissive: new THREE.Color(0x1c1c14),
+    emissiveIntensity: 0.14,
+  });
+  attachWindSway(flowerMat, windUniforms, 0.26, 0.06);
+  disposables.push(flowerGeo, flowerMat);
+
+  const flowerCount = Math.round(960 * graphics.floraDensity);
+  const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+  const flowerPalette = [
+    new THREE.Color('#fffef4'), // White meadow daisy
+    new THREE.Color('#fffef4'),
+    new THREE.Color('#ffd638'), // Golden buttercup
+    new THREE.Color('#f48fb6'), // Pink campion
+    new THREE.Color('#ffe56e'), // Soft primrose
+  ];
+  for (let i = 0; i < flowerCount; i++) {
+    const pt = track.points[Math.floor((i / flowerCount) * track.points.length)];
+    const side = i % 2 === 0 ? -1 : 1;
+    const lat = ROAD_HALF_WIDTH + 0.38 + hash2D(i, 601) * 2.3;
+    const jitterAlong = (hash2D(i, 607) - 0.5) * 4.5;
+    const fx = pt.x + pt.rx * side * lat + pt.tx * jitterAlong;
+    const fz = pt.z + pt.rz * side * lat + pt.tz * jitterAlong;
+    const fy = track.groundHeightAt(fx, fz);
+
+    dummy.position.set(fx, fy - 0.01, fz);
+    dummy.rotation.set(0, hash2D(i, 613) * Math.PI * 2, 0);
+    const sc = 0.85 + hash2D(i, 617) * 0.72;
+    dummy.scale.setScalar(sc);
+    dummy.updateMatrix();
+    flowerInst.setMatrixAt(i, dummy.matrix);
+
+    const col = flowerPalette[Math.floor(hash2D(i, 619) * flowerPalette.length)];
+    flowerInst.setColorAt(i, col);
+  }
+  flowerInst.instanceMatrix.needsUpdate = true;
+  if (flowerInst.instanceColor) flowerInst.instanceColor.needsUpdate = true;
+  flowerInst.computeBoundingSphere();
+  grassAndFlowersGroup.add(flowerInst);
+
+  // 7. Golden Countryside Hay Bales scattered in open wheat fields (with rolled spirals on ends & twine/straw side lines)
+  const baleGeo = new THREE.CylinderGeometry(1.15, 1.15, 1.65, 18);
+  baleGeo.rotateZ(Math.PI / 2);
+  baleGeo.translate(0, 1.12, 0);
+  disposables.push(baleGeo);
+
+  const baleMatrices: THREE.Matrix4[] = [];
+  for (let i = 0; i < 42; i++) {
+    const pt = track.points[Math.floor(hash2D(i, 701) * track.points.length)];
+    const side = hash2D(i, 709) < 0.5 ? -1 : 1;
+    const dist = WALL_OFFSET + 8 + hash2D(i, 719) * 24;
+    const bx = pt.x + pt.rx * side * dist;
+    const bz = pt.z + pt.rz * side * dist;
+    if (track.queryRoad(bx, bz).distance < WALL_OFFSET + 5) continue;
+    const by = track.groundHeightAt(bx, bz);
+
+    dummy.position.set(bx, by - 0.06, bz);
+    dummy.rotation.set(0, hash2D(i, 727) * Math.PI * 2, 0);
+    const sc = 0.9 + hash2D(i, 733) * 0.3;
+    dummy.scale.setScalar(sc);
+    dummy.updateMatrix();
+    baleMatrices.push(dummy.matrix.clone());
+  }
+  const baleInst = new THREE.InstancedMesh(
+    baleGeo,
+    [haySideMat, hayEndMat, hayEndMat],
+    baleMatrices.length
+  );
+  baleInst.castShadow = graphics.shadowsEnabled;
+  baleInst.receiveShadow = graphics.shadowsEnabled;
+  for (let i = 0; i < baleMatrices.length; i++) {
+    baleInst.setMatrixAt(i, baleMatrices[i]);
+  }
+  baleInst.instanceMatrix.needsUpdate = true;
+  baleInst.computeBoundingSphere();
+  grassAndFlowersGroup.add(baleInst);
+
+  // 8. High-graphics occasional fallen leaf & road-shoulder debris patches on tarmac
+  if (isHighQuality) {
+    const debrisGeo = new THREE.PlaneGeometry(1.9, 1.45);
+    debrisGeo.rotateX(-Math.PI / 2);
+    const debrisMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.roadDebrisMap,
+      transparent: true,
+      alphaTest: 0.08,
+      depthWrite: false,
+      roughness: 0.9,
+      metalness: 0.0,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    disposables.push(debrisGeo, debrisMat);
+
+    const debrisMatrices: THREE.Matrix4[] = [];
+    const debrisTints: THREE.Color[] = [];
+    const debrisPalette = [
+      new THREE.Color('#ffffff'),
+      new THREE.Color('#f0dfb8'),
+      new THREE.Color('#e3c898'),
+      new THREE.Color('#d8c8a2'),
+      new THREE.Color('#ceb88e'),
+    ];
+    const roadUp = new THREE.Vector3(0, 1, 0);
+    const patchFwd = new THREE.Vector3();
+    const patchRight = new THREE.Vector3();
+    const patchNormal = new THREE.Vector3();
+    const patchBasis = new THREE.Matrix4();
+    const patchRotY = new THREE.Matrix4();
+    const patchScale = new THREE.Matrix4();
+
+    const totalPts = track.points.length;
+    for (let i = 7; i < totalPts - 4; i += 9) {
+      const p = track.points[i];
+      const patchType = track.patchTypeAt(p.x + p.rx * 12, p.z + p.rz * 12);
+      const chance = patchType === 'woodland' ? 0.72 : 0.42;
+      if (hash2D(i, 881) > chance) continue;
+
+      const clusterSide = hash2D(i, 887) < 0.5 ? -1 : 1;
+      const subPatches = 3 + Math.floor(hash2D(i, 893) * 3); // 3-5 overlapping drifts per patch
+
+      for (let k = 0; k < subPatches; k++) {
+        // Interpolate cleanly along track.points around index i for exact tarmac position & slope
+        const ptDelta = (hash2D(i * 13 + k, 907) - 0.5) * 1.9;
+        const rawIdx = ((i + ptDelta) % totalPts + totalPts) % totalPts;
+        const idxA = Math.floor(rawIdx);
+        const idxB = (idxA + 1) % totalPts;
+        const frac = rawIdx - idxA;
+        const pA = track.points[idxA];
+        const pB = track.points[idxB];
+
+        const cx = THREE.MathUtils.lerp(pA.x, pB.x, frac);
+        const cy = THREE.MathUtils.lerp(pA.y, pB.y, frac);
+        const cz = THREE.MathUtils.lerp(pA.z, pB.z, frac);
+        const rxDir = THREE.MathUtils.lerp(pA.rx, pB.rx, frac);
+        const rzDir = THREE.MathUtils.lerp(pA.rz, pB.rz, frac);
+        const rLen = Math.hypot(rxDir, rzDir) || 1;
+        const rx = rxDir / rLen;
+        const rz = rzDir / rLen;
+
+        // Mostly tucked along road shoulders with occasional light windblown scatter into lane
+        const isEdgeDrift = k < subPatches - 1 || hash2D(i * 17 + k, 911) < 0.72;
+        const latMag = isEdgeDrift
+          ? ROAD_HALF_WIDTH - 1.55 + hash2D(i * 19 + k, 919) * 1.15
+          : 0.45 + hash2D(i * 23 + k, 929) * (ROAD_HALF_WIDTH - 1.75);
+        const lat = clusterSide * latMag;
+
+        const dx = cx + rx * lat;
+        const dz = cz + rz * lat;
+        const dy = cy + 0.098;
+
+        // Align decal plane cleanly with the sloped road surface to avoid any clipping or floating
+        patchFwd.set(pB.x - pA.x, pB.y - pA.y, pB.z - pA.z).normalize();
+        patchRight.set(rx, 0, rz).normalize();
+        patchNormal.crossVectors(patchFwd, patchRight).normalize();
+        if (patchNormal.y < 0) patchNormal.negate();
+        if (patchNormal.lengthSq() < 0.01) patchNormal.copy(roadUp);
+        patchRight.crossVectors(patchNormal, patchFwd).normalize();
+
+        patchBasis.makeBasis(patchRight, patchNormal, patchFwd);
+        patchRotY.makeRotationY(hash2D(i * 29 + k, 937) * Math.PI * 2);
+        const sx = 0.75 + hash2D(i * 31 + k, 941) * 0.75;
+        const sz = 0.72 + hash2D(i * 37 + k, 947) * 0.78;
+        patchScale.makeScale(sx, 1, sz);
+
+        const m = new THREE.Matrix4().multiplyMatrices(patchBasis, patchRotY).multiply(patchScale);
+        m.setPosition(dx, dy, dz);
+        debrisMatrices.push(m);
+        debrisTints.push(
+          debrisPalette[Math.floor(hash2D(i * 41 + k, 953) * debrisPalette.length)]
+        );
+      }
+    }
+
+    if (debrisMatrices.length > 0) {
+      const debrisInst = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisMatrices.length);
+      debrisInst.receiveShadow = true;
+      debrisInst.castShadow = false;
+      for (let i = 0; i < debrisMatrices.length; i++) {
+        debrisInst.setMatrixAt(i, debrisMatrices[i]);
+        debrisInst.setColorAt(i, debrisTints[i]);
+      }
+      debrisInst.instanceMatrix.needsUpdate = true;
+      if (debrisInst.instanceColor) debrisInst.instanceColor.needsUpdate = true;
+      debrisInst.computeBoundingSphere();
+      roadDetailsGroup.add(debrisInst);
+    }
+
+    // 8b. High-graphics procedural non-collidable 3D shoulder scattering (autumn leaves, small stones & twigs)
+    const shoulderDebris = createRoadsideShoulderDebrisSystem(track, graphics.shadowsEnabled);
+    roadDetailsGroup.add(shoulderDebris.group);
+    disposables.push(shoulderDebris);
+  }
+
+  // 9. Pooled Zero-GC Procedural Wind Particles (Leaves, Twigs/Debris, and Warm Sunny Pollen Motes)
+  // Disableable cleanly via Advanced Graphics Settings (`setParticlesEnabled(false)`).
+  const windParticleGroup = new THREE.Group();
+  group.add(windParticleGroup);
+
+  const leafCount = graphics.quality === 'high' ? 96 : graphics.quality === 'medium' ? 68 : 42;
+  const twigCount = graphics.quality === 'high' ? 56 : graphics.quality === 'medium' ? 40 : 24;
+  const moteCount = graphics.quality === 'high' ? 42 : graphics.quality === 'medium' ? 30 : 18;
+
+  // Curved leaf geometry (4 triangles with slight natural cup so sunlight glints as it tumbles)
+  const leafGeo = new THREE.BufferGeometry();
+  leafGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(
+      [
+        0, 0, -0.11,
+        -0.065, 0.016, -0.015,
+        0.065, 0.016, -0.015,
+        0, 0.008, 0.11,
+      ],
+      3
+    )
+  );
+  leafGeo.setIndex([0, 1, 2, 1, 3, 2]);
+  leafGeo.computeVertexNormals();
+
+  const leafPartMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.72,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const leafInst = new THREE.InstancedMesh(leafGeo, leafPartMat, leafCount);
+  leafInst.frustumCulled = false;
+  leafInst.castShadow = false;
+  leafInst.receiveShadow = false;
+  const leafPalette = [
+    new THREE.Color('#5a9834'),
+    new THREE.Color('#74ae3c'),
+    new THREE.Color('#b69238'),
+    new THREE.Color('#c87e30'),
+    new THREE.Color('#477f2f'),
+  ];
+  for (let i = 0; i < leafCount; i++) {
+    leafInst.setColorAt(i, leafPalette[i % leafPalette.length]);
+  }
+  if (leafInst.instanceColor) leafInst.instanceColor.needsUpdate = true;
+
+  // Slender snapped twig / airborne debris geometry
+  const twigGeo = new THREE.CylinderGeometry(0.011, 0.019, 0.24, 5);
+  twigGeo.rotateZ(Math.PI * 0.5);
+  const twigPartMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.92,
+    metalness: 0.0,
+  });
+  const twigInst = new THREE.InstancedMesh(twigGeo, twigPartMat, twigCount);
+  twigInst.frustumCulled = false;
+  twigInst.castShadow = false;
+  twigInst.receiveShadow = false;
+  const twigPalette = [
+    new THREE.Color('#5c422c'),
+    new THREE.Color('#473423'),
+    new THREE.Color('#6f5638'),
+    new THREE.Color('#7a6b4e'),
+  ];
+  for (let i = 0; i < twigCount; i++) {
+    twigInst.setColorAt(i, twigPalette[i % twigPalette.length]);
+  }
+  if (twigInst.instanceColor) twigInst.instanceColor.needsUpdate = true;
+
+  // Tiny warm sunlit summer pollen / sun-motes (visible on hot Sunny days!)
+  const moteGeo = new THREE.OctahedronGeometry(0.028, 0);
+  const motePartMat = new THREE.MeshBasicMaterial({
+    color: 0xfff0b2,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+  });
+  const moteInst = new THREE.InstancedMesh(moteGeo, motePartMat, moteCount);
+  moteInst.frustumCulled = false;
+  moteInst.castShadow = false;
+  moteInst.receiveShadow = false;
+
+  windParticleGroup.add(leafInst, twigInst, moteInst);
+  disposables.push(leafGeo, leafPartMat, twigGeo, twigPartMat, moteGeo, motePartMat);
+
+  interface WindParticlePool {
+    mesh: THREE.InstancedMesh;
+    count: number;
+    offsets: Float32Array; // ox, oy, oz per particle relative to cyclist anchor
+    seeds: Float32Array; // speedMul, spinRate, phase, scale per particle
+  }
+
+  function initWindPool(
+    mesh: THREE.InstancedMesh,
+    count: number,
+    spanXZ: number,
+    heightMin: number,
+    heightSpan: number,
+    scaleMin: number,
+    scaleMax: number,
+    salt: number
+  ): WindParticlePool {
+    const offsets = new Float32Array(count * 3);
+    const seeds = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      offsets[i * 3] = (hash2D(i, salt + 1) - 0.5) * spanXZ * 2;
+      offsets[i * 3 + 1] = heightMin + hash2D(i, salt + 3) * heightSpan;
+      offsets[i * 3 + 2] = (hash2D(i, salt + 5) - 0.5) * spanXZ * 2;
+
+      seeds[i * 4] = 0.72 + hash2D(i, salt + 7) * 0.65;
+      seeds[i * 4 + 1] = (hash2D(i, salt + 11) - 0.5) * 6.4;
+      seeds[i * 4 + 2] = hash2D(i, salt + 13) * Math.PI * 2;
+      seeds[i * 4 + 3] = scaleMin + hash2D(i, salt + 17) * (scaleMax - scaleMin);
+    }
+    return { mesh, count, offsets, seeds };
+  }
+
+  const leafPool = initWindPool(leafInst, leafCount, 26, 0.35, 7.5, 0.85, 1.45, 1401);
+  const twigPool = initWindPool(twigInst, twigCount, 24, 0.25, 6.2, 0.65, 1.35, 1501);
+  const motePool = initWindPool(moteInst, moteCount, 20, 0.45, 5.2, 0.7, 1.35, 1601);
+
+  let particlesEnabled = true;
+  const _pMat = new THREE.Matrix4();
+  const _pPos = new THREE.Vector3();
+  const _pQuat = new THREE.Quaternion();
+  const _pEuler = new THREE.Euler();
+  const _pScale = new THREE.Vector3();
+  const _defaultAnchor = new THREE.Vector3(
+    track.points[0]?.x ?? 0,
+    track.points[0]?.y ?? 0,
+    track.points[0]?.z ?? 0
+  );
+
+  function wrapCoord(v: number, halfSpan: number): number {
+    const span = halfSpan * 2;
+    if (v > halfSpan) return v - span * Math.floor((v + halfSpan) / span);
+    if (v < -halfSpan) return v + span * Math.floor((-v + halfSpan) / span);
+    return v;
+  }
+
+  function stepWindPool(
+    pool: WindParticlePool,
+    activeRatio: number,
+    dt: number,
+    elapsed: number,
+    dirX: number,
+    dirZ: number,
+    speed: number,
+    fallRate: number,
+    spanXZ: number,
+    heightSpan: number,
+    anchor: THREE.Vector3,
+    isMote: boolean
+  ) {
+    const activeCount = Math.round(pool.count * THREE.MathUtils.clamp(activeRatio, 0, 1));
+    if (activeCount <= 0) {
+      pool.mesh.visible = false;
+      pool.mesh.count = 0;
+      return;
+    }
+    pool.mesh.visible = true;
+    pool.mesh.count = activeCount;
+
+    const offsets = pool.offsets;
+    const seeds = pool.seeds;
+
+    for (let i = 0; i < activeCount; i++) {
+      const oIdx = i * 3;
+      const sIdx = i * 4;
+      const spdMul = seeds[sIdx];
+      const spin = seeds[sIdx + 1];
+      const phase = seeds[sIdx + 2];
+      const scale = seeds[sIdx + 3];
+
+      let ox = offsets[oIdx];
+      let oy = offsets[oIdx + 1];
+      let oz = offsets[oIdx + 2];
+
+      if (dt > 0) {
+        const flutterX = Math.sin(elapsed * (isMote ? 0.9 : 2.8) + phase) * (isMote ? 0.45 : 1.15);
+        const flutterZ = Math.cos(elapsed * (isMote ? 0.75 : 2.3) + phase * 1.3) * (isMote ? 0.45 : 1.15);
+        const verticalBob = isMote
+          ? Math.sin(elapsed * 1.1 + phase) * 0.35
+          : -fallRate * (0.65 + 0.55 * Math.sin(elapsed * 2.1 + phase));
+
+        ox = wrapCoord(ox + (dirX * speed * spdMul + flutterX) * dt, spanXZ);
+        oz = wrapCoord(oz + (dirZ * speed * spdMul + flutterZ) * dt, spanXZ);
+        oy += verticalBob * dt;
+
+        if (oy < 0.15) {
+          oy += heightSpan;
+        } else if (oy > heightSpan + 0.8) {
+          oy -= heightSpan;
+        }
+
+        offsets[oIdx] = ox;
+        offsets[oIdx + 1] = oy;
+        offsets[oIdx + 2] = oz;
+      }
+
+      _pPos.set(anchor.x + ox, anchor.y + oy, anchor.z + oz);
+      if (isMote) {
+        const shimmer = 0.65 + 0.55 * Math.sin(elapsed * 3.1 + phase);
+        _pEuler.set(elapsed * 0.4 + phase, elapsed * 0.6 + phase, 0);
+        _pQuat.setFromEuler(_pEuler);
+        _pScale.setScalar(scale * shimmer);
+      } else {
+        _pEuler.set(
+          elapsed * spin + phase,
+          elapsed * spin * 0.75 + phase * 1.4,
+          elapsed * spin * 1.15
+        );
+        _pQuat.setFromEuler(_pEuler);
+        _pScale.setScalar(scale);
+      }
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      pool.mesh.setMatrixAt(i, _pMat);
+    }
+    pool.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  // Freeze static world matrices once so Three.js skips recalculating ~800+ static transforms every frame
+  group.updateMatrixWorld(true);
+  const dynamicRoots = new Set<THREE.Object3D>([
+    group,
+    windParticleGroup,
+    leafInst,
+    twigInst,
+    moteInst,
+    roadPuddlesMesh,
+  ]);
+  group.traverse((obj) => {
+    if (!dynamicRoots.has(obj)) {
+      obj.matrixAutoUpdate = false;
+    }
+  });
+
+  function setParticlesEnabled(enabled: boolean) {
+    particlesEnabled = enabled;
+    windParticleGroup.visible = enabled;
+  }
+
+  function update(
+    elapsed: number,
+    windStrength: number,
+    roadWetness: number,
+    nightGlow: number,
+    weather?: WeatherMode,
+    dt = 0.016,
+    atmo?: AtmosphereState,
+    anchorPos?: THREE.Vector3,
+    lightActive = false,
+    cameraPos?: THREE.Vector3,
+    cameraForward?: THREE.Vector3,
+    timeOfDay?: number,
+    bikeLightPos?: THREE.Vector3,
+    bikeLightDir?: THREE.Vector3
+  ) {
+    // Infer weather from roadWetness if not explicitly provided
+    const effectiveWeather: WeatherMode =
+      weather ?? (roadWetness >= 0.95 ? 'storm' : roadWetness >= 0.6 ? 'rain' : roadWetness >= 0.15 ? 'fog' : 'clear');
+    const daylight = atmo ? atmo.daylightFactor : 1 - nightGlow;
+
+    // Update procedural wind shader uniforms for all trees, trunks, bushes, grass & wildflowers
+    const windState = computeProceduralWindState(effectiveWeather, windStrength, elapsed, daylight);
+    windUniforms.uWindTime.value = elapsed;
+    windUniforms.uWindStrength.value = windState.swayIntensity;
+    windUniforms.uWindDir.value.set(windState.dirX, windState.dirZ);
+    windUniforms.uWindGust.value = windState.gustFactor;
+
+    // Update disableable procedural wind-blown leaves, twigs/debris & hot-day sun-motes
+    if (particlesEnabled) {
+      windParticleGroup.visible = true;
+      const anchor = anchorPos ?? _defaultAnchor;
+      stepWindPool(
+        leafPool,
+        windState.leafDensity,
+        dt,
+        elapsed,
+        windState.dirX,
+        windState.dirZ,
+        windState.particleSpeed,
+        0.72,
+        26,
+        7.5,
+        anchor,
+        false
+      );
+      stepWindPool(
+        twigPool,
+        windState.debrisDensity,
+        dt,
+        elapsed,
+        windState.dirX,
+        windState.dirZ,
+        windState.particleSpeed * 1.18,
+        1.15,
+        24,
+        6.2,
+        anchor,
+        false
+      );
+      motePartMat.opacity = 0.72 * windState.hotSunMotes;
+      stepWindPool(
+        motePool,
+        windState.hotSunMotes,
+        dt,
+        elapsed,
+        windState.dirX,
+        windState.dirZ,
+        0.75,
+        0.0,
+        20,
+        5.2,
+        anchor,
+        true
+      );
+    } else {
+      windParticleGroup.visible = false;
+    }
+
+    const rainIntensity =
+      atmo !== undefined
+        ? atmo.rainIntensity
+        : effectiveWeather === 'storm'
+          ? 1.0
+          : effectiveWeather === 'rain'
+            ? 0.72
+            : 0.0;
+
+    // Step dynamic puddle accumulation & wet-asphalt reflection parameters (plus hot-road heat mirage)
+    puddleState = stepPuddleState(puddleState, effectiveWeather, roadWetness, rainIntensity, dt);
+    syncRoadPuddleUniforms(
+      roadPuddleUniforms,
+      puddleState,
+      elapsed,
+      rainIntensity,
+      nightGlow,
+      atmo,
+      effectiveWeather,
+      lightActive
+    );
+    roadVergeBlend.update(puddleState.wetness);
+    catEyeStuds.update(
+      nightGlow,
+      lightActive,
+      cameraPos,
+      cameraForward,
+      timeOfDay,
+      bikeLightPos,
+      bikeLightDir
+    );
+
+    // Keep rigid flat puddle decal quads hidden: puddles render seamlessly on the continuous
+    // road surface shader itself with zero hill-crest clipping or quad stitching lines.
+    roadPuddlesMesh.visible = false;
+
+    // Wet tarmac gets noticeably darker charcoal-slate (less bright grey) with controlled sheen
+    roadMaterial.roughness = puddleState.asphaltRoughness;
+    roadMaterial.metalness = THREE.MathUtils.lerp(0.05, 0.16, puddleState.wetness);
+    const wetTint = THREE.MathUtils.lerp(1.0, 0.62, puddleState.wetness);
+    roadMaterial.color.setRGB(wetTint, wetTint, wetTint + puddleState.wetness * 0.015);
+
+    // Checkpoint lanterns glow warmly at dusk/night/fog
+    const emissiveInt = 0.2 + nightGlow * 2.2;
+    for (let i = 0; i < lanternMaterials.length; i++) {
+      lanternMaterials[i].emissiveIntensity = emissiveInt;
+    }
+
+    // Distance marker cat's-eye reflector & retro-reflective enamel readability at dusk/night/fog
+    markerReflectorMat.emissiveIntensity = 0.15 + nightGlow * 1.85;
+    const signGlow = nightGlow * 0.28;
+    for (let i = 0; i < markerSignFaceMaterials.length; i++) {
+      markerSignFaceMaterials[i].emissiveIntensity = signGlow;
+    }
+  }
+
+  function setFeatureVisibility(layer: WorldFloraFeatureLayer, visible: boolean) {
+    switch (layer) {
+      case 'terrain':
+        terrainLayerGroup.visible = visible;
+        break;
+      case 'treesAndBushes':
+        treesAndBushesGroup.visible = visible;
+        break;
+      case 'grassAndFlowers':
+        grassAndFlowersGroup.visible = visible;
+        break;
+      case 'roadDetails':
+        roadDetailsGroup.visible = visible;
+        break;
+      case 'particles':
+        setParticlesEnabled(visible);
+        break;
+    }
+  }
+
+  return {
+    group,
+    roadMaterial,
+    roadPuddlesMesh,
+    lanternMaterials,
+    treeAnchors,
+    getPuddleState: () => puddleState,
+    setParticlesEnabled,
+    setFeatureVisibility,
+    update,
+    dispose: () => {
+      disposables.forEach((d) => d.dispose());
+    },
+  };
+}
