@@ -1,4 +1,16 @@
-import type { CheckpointDef, DistanceMarkerDef, RoadQueryResult, TrackPoint } from './types';
+import {
+  DEFAULT_ROUTE_ID,
+  getBiomeDefinition,
+  isRouteId,
+  type BiomeDefinition,
+} from './biomes';
+import type {
+  CheckpointDef,
+  DistanceMarkerDef,
+  RoadQueryResult,
+  RouteId,
+  TrackPoint,
+} from './types';
 
 export const ROAD_HALF_WIDTH = 4.4; // Generous ~8.8m two-lane country tarmac feel so driving is joyful & navigable
 export const ROAD_SURFACE_OFFSET = 0.18; // Raised country lane crown above roadbed to keep tarmac cleanly clear of terrain
@@ -66,40 +78,6 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/**
- * Control points forming a scenic ~1,580m closed-loop valley circuit:
- * Starts at (0, 0) heading North (-Z) down a long sunlit straight framed by
- * stone walls, a wooden farm gate, oak trees, and the valley mountain vista.
- */
-interface RawControlPoint {
-  x: number;
-  z: number;
-  y: number;
-  zone: string;
-  wallL: boolean;
-  wallR: boolean;
-}
-
-const RAW_CONTROL_POINTS: RawControlPoint[] = [
-  // Straight sunlit valley lane at spawn (heading -Z)
-  { x: 0, z: 40, y: 2.0, zone: 'Stonegate Lane', wallL: true, wallR: true },
-  { x: 0, z: -20, y: 1.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
-  { x: 4, z: -95, y: 0.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
-  { x: 24, z: -175, y: 0.2, zone: 'Meadow Valley', wallL: false, wallR: true },
-  { x: 75, z: -240, y: 2.2, zone: 'Meadow Valley', wallL: false, wallR: false },
-  { x: 155, z: -270, y: 5.5, zone: 'Fellside Overlook', wallL: true, wallR: false },
-  { x: 235, z: -245, y: 8.2, zone: 'Fellside Overlook', wallL: true, wallR: true },
-  { x: 285, z: -175, y: 7.4, zone: 'Bracken Ridge', wallL: true, wallR: true },
-  { x: 295, z: -85, y: 4.5, zone: 'Bracken Ridge', wallL: false, wallR: true },
-  { x: 255, z: 5, y: 2.0, zone: 'Alder Woodland', wallL: false, wallR: false },
-  { x: 195, z: 75, y: 1.0, zone: 'Alder Woodland', wallL: false, wallR: false },
-  { x: 165, z: 145, y: 2.5, zone: 'Clover Hollow', wallL: true, wallR: false },
-  { x: 115, z: 195, y: 4.2, zone: 'Clover Hollow', wallL: true, wallR: true },
-  { x: 40, z: 190, y: 3.8, zone: 'Drywall Bend', wallL: true, wallR: true },
-  { x: -12, z: 140, y: 2.8, zone: 'Drywall Bend', wallL: true, wallR: true },
-  { x: -6, z: 90, y: 2.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
-];
-
 function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
   const t2 = t * t;
   const t3 = t2 * t;
@@ -112,32 +90,65 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): 
   );
 }
 
+export interface BridgeSite {
+  sampleIndex: number;
+  s: number;
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  heading: number;
+}
+
+export interface TrackSampleAtS {
+  sampleIndex: number;
+  s: number;
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  curvature: number;
+  slope: number;
+  nearRightGate: boolean;
+}
+
 export interface TrackData {
+  routeId: RouteId;
+  biome: BiomeDefinition;
   points: TrackPoint[];
   totalLength: number;
   checkpoints: CheckpointDef[];
   distanceMarkers: DistanceMarkerDef[];
+  bridgeSite: BridgeSite;
   spawnPoint: { x: number; y: number; z: number; heading: number };
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   queryRoad: (x: number, z: number, hintIndex?: number) => RoadQueryResult;
+  sampleTrackAtS: (rawS: number) => TrackSampleAtS;
   groundHeightAt: (x: number, z: number) => number;
   baseValleyHeightAt: (x: number, z: number) => number;
   patchTypeAt: (x: number, z: number) => 'meadow' | 'clover' | 'wheat' | 'woodland';
 }
 
-const CHECKPOINT_LABELS = [
-  'DALES',
-  'VALLEY',
-  'RIDGE',
-  'FELL',
-  'WOODS',
-  'CLOVER',
-  'COAST',
-  'STONEGATE',
-];
+export function createTrackData(
+  routeIdOrSamples?: RouteId | number,
+  samplesPerSegmentArg = 24
+): TrackData {
+  const routeId: RouteId = isRouteId(routeIdOrSamples)
+    ? routeIdOrSamples
+    : DEFAULT_ROUTE_ID;
+  const samplesPerSegment =
+    typeof routeIdOrSamples === 'number' ? routeIdOrSamples : samplesPerSegmentArg;
 
-export function createTrackData(samplesPerSegment = 24): TrackData {
-  const n = RAW_CONTROL_POINTS.length;
+  const biome = getBiomeDefinition(routeId);
+  const controlPoints = biome.controlPoints;
+  const checkpointLabels = biome.checkpointLabels;
+  const n = controlPoints.length;
   const totalSamples = n * samplesPerSegment;
   const rawPts: Array<{
     x: number;
@@ -149,10 +160,10 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
   }> = [];
 
   for (let seg = 0; seg < n; seg++) {
-    const p0 = RAW_CONTROL_POINTS[(seg - 1 + n) % n];
-    const p1 = RAW_CONTROL_POINTS[seg];
-    const p2 = RAW_CONTROL_POINTS[(seg + 1) % n];
-    const p3 = RAW_CONTROL_POINTS[(seg + 2) % n];
+    const p0 = controlPoints[(seg - 1 + n) % n];
+    const p1 = controlPoints[seg];
+    const p2 = controlPoints[(seg + 1) % n];
+    const p3 = controlPoints[(seg + 2) % n];
 
     for (let j = 0; j < samplesPerSegment; j++) {
       const t = j / samplesPerSegment;
@@ -170,6 +181,9 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
       });
     }
   }
+
+  // Reserve a clean opening in dry-stone walls around the scenic brook bridge site
+  const bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
 
   const points: TrackPoint[] = [];
   let accumS = 0;
@@ -211,9 +225,19 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
     const segLen = Math.hypot(d2x, d2z) || 1;
     const curvature = cross / (segLen * segLen * segLen + 1e-4);
 
+    // Clear dry-stone walls within ±3 samples of the brook bridge so stone bridge parapets sit cleanly
+    const distToBridge = Math.min(
+      Math.abs(i - bridgeSampleIndex),
+      totalSamples - Math.abs(i - bridgeSampleIndex)
+    );
+    const onBridgeSpan = distToBridge <= 3;
+
+    const wallL = onBridgeSpan ? false : curr.wallL;
+    const wallR = onBridgeSpan ? false : curr.wallR;
+
     // Place scenic wooden farm gates periodically on stone-walled right sections (including near spawn!)
     const hasFarmGateRight =
-      curr.wallR && (i === 14 || i === 120 || i === 230 || i === 330);
+      wallR && (i === 14 || i === 120 || i === 230 || i === 330);
 
     minX = Math.min(minX, curr.x);
     maxX = Math.max(maxX, curr.x);
@@ -231,8 +255,8 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
       rz,
       s: accumS,
       curvature,
-      hasStoneWallLeft: curr.wallL,
-      hasStoneWallRight: curr.wallR,
+      hasStoneWallLeft: wallL,
+      hasStoneWallRight: wallR,
       hasFarmGateRight,
       zoneName: curr.zone,
     });
@@ -241,6 +265,20 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
   const last = rawPts[totalSamples - 1];
   const first = rawPts[0];
   const totalLength = accumS + Math.hypot(first.x - last.x, first.y - last.y, first.z - last.z);
+
+  const bp = points[bridgeSampleIndex];
+  const bridgeSite: BridgeSite = {
+    sampleIndex: bridgeSampleIndex,
+    s: bp.s,
+    x: bp.x,
+    y: bp.y,
+    z: bp.z,
+    tx: bp.tx,
+    tz: bp.tz,
+    rx: bp.rx,
+    rz: bp.rz,
+    heading: Math.atan2(bp.tx, bp.tz),
+  };
 
   // Build 8 evenly spaced checkpoints around the loop
   const checkpoints: CheckpointDef[] = [];
@@ -259,7 +297,7 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
       tx: pt.tx,
       tz: pt.tz,
       name: pt.zoneName,
-      signLabel: CHECKPOINT_LABELS[c % CHECKPOINT_LABELS.length],
+      signLabel: checkpointLabels[c % checkpointLabels.length],
     });
   }
 
@@ -407,9 +445,8 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
   }
 
   /**
-   * Natural countryside valley topography:
-   * Gentle meadow floor around the circuit, rising into dramatic Lake District
-   * green hills and rugged fells toward the west, north, and east perimeter.
+   * Natural countryside valley topography tailored per route/biome.
+   * 'dales' preserves the exact original Lake District / Yorkshire Dales elevation formula.
    */
   function baseValleyHeightAt(x: number, z: number): number {
     // Center of the valley bowl is near (130, -40)
@@ -420,16 +457,58 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
     const rolling = (fbm2D(x * 0.0085 + 11.3, z * 0.0085 - 5.7) - 0.42) * 14.0;
     const detail = (valueNoise2D(x * 0.032, z * 0.032) - 0.5) * 2.2;
 
-    // Gentle valley rim rising outside radius ~215m into dramatic green hills
+    if (routeId === 'coastal') {
+      // Dramatic sea-cliff drop into western turquoise ocean (x < -28), sunlit chalk downs inland east
+      const seaDrop = smoothstep(-24, -155, x);
+      const seaFloor = -6.8 + (fbm2D(x * 0.015, z * 0.015) - 0.5) * 2.2;
+      const inlandDowns =
+        smoothstep(180, 395, x) * (24 + 34 * fbm2D(x * 0.008 + 2.2, z * 0.008 - 3.1));
+      const northHeadland =
+        smoothstep(-215, -390, z) * (18 + 22 * fbm2D(x * 0.009, z * 0.009));
+      const landY = 4.6 + rolling * 0.9 + detail + inlandDowns + northHeadland;
+      return landY * (1 - seaDrop) + seaFloor * seaDrop;
+    }
+
+    if (routeId === 'highland') {
+      // Towering Scottish mountain peaks on outer rim + sunken central loch basin at (130, -25)
+      const rimFactor = smoothstep(185, 410, radial);
+      const peaks =
+        rimFactor * (54 + 62 * fbm2D(x * 0.007 - 4.3, z * 0.007 + 6.1));
+      const eastMunro =
+        smoothstep(245, 420, x) * (32 + 34 * fbm2D(x * 0.009 + 1.4, z * 0.009));
+      const westTor =
+        smoothstep(-55, -240, x) * (28 + 32 * fbm2D(x * 0.01 + 5.2, z * 0.01));
+
+      // Carve valley loch depression centered near (130, -25)
+      const lx = (x - 130) / 86;
+      const lz = (z + 25) / 96;
+      const lochDist = Math.hypot(lx, lz);
+      const lochBasin = 1 - smoothstep(0.42, 1.05, lochDist);
+
+      const rawY = 4.2 + rolling * 1.15 + detail * 1.2 + peaks + eastMunro + westTor;
+      return rawY * (1 - lochBasin) + (-2.4) * lochBasin;
+    }
+
+    if (routeId === 'autumn') {
+      // Gentle rolling golden woodland hills with rich valley slopes
+      const rimFactor = smoothstep(200, 420, radial);
+      const forestHills =
+        rimFactor * (28 + 38 * fbm2D(x * 0.007 + 7.2, z * 0.007 - 2.9));
+      const eastRidge =
+        smoothstep(235, 395, x) * (18 + 22 * fbm2D(x * 0.01 + 2.1, z * 0.01));
+      const westSlope =
+        smoothstep(-70, -245, x) * (18 + 20 * fbm2D(x * 0.011 + 6.0, z * 0.011));
+      return 2.4 + rolling * 0.95 + detail + forestHills + eastRidge + westSlope;
+    }
+
+    // Default 'dales': exact original Yorkshire Dales / Lake District terrain
     const rimFactor = smoothstep(205, 420, radial);
     const fellRidges =
       rimFactor *
       (34 + 46 * fbm2D(x * 0.0065 - 3.1, z * 0.0065 + 8.4));
 
-    // Dramatic right-side fell crag visible down the starting valley straight
     const eastFell =
       smoothstep(230, 390, x) * (22 + 24 * fbm2D(x * 0.01, z * 0.01));
-    // Left-side rolling hill slope
     const westHill =
       smoothstep(-65, -240, x) * (20 + 26 * fbm2D(x * 0.011 + 4, z * 0.011));
 
@@ -438,39 +517,80 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
 
   /**
    * Smoothly blends terrain elevation into the exact road height along the lane
-   * so tarmac, dry-stone walls, gates, and flora never clip or float.
+   * so tarmac, dry-stone walls, gates, and flora never clip or float, while
+   * gently carving the brook gully outside the roadbed beneath the stone bridge.
    */
   function groundHeightAt(x: number, z: number): number {
     const road = queryRoad(x, z);
     const natural = baseValleyHeightAt(x, z);
 
     // Flatten roadbed cleanly across tarmac, verge, and dry-stone wall corridor, then blend gently up to 38m
-    // so steep hillsides (e.g. East Fell between Fell & Woods) never ramp abruptly into the lane.
+    // so steep hillsides never ramp abruptly into the lane.
     const flatRadius = ROAD_HALF_WIDTH + 5.8;
     const blendOuter = 38.0;
+    let height: number;
     if (road.distance <= flatRadius) {
-      return road.centerY;
+      height = road.centerY;
+    } else if (road.distance >= blendOuter) {
+      height = natural;
+    } else {
+      const t = smoothstep(flatRadius, blendOuter, road.distance);
+      height = road.centerY * (1 - t) + natural * t;
     }
-    if (road.distance >= blendOuter) {
-      return natural;
+
+    // Carve a gentle brook channel flowing perpendicular beneath the stone bridge outside the roadbed
+    const bdx = x - bridgeSite.x;
+    const bdz = z - bridgeSite.z;
+    const alongRoad = Math.abs(bdx * bridgeSite.tx + bdz * bridgeSite.tz);
+    const acrossRoad = Math.abs(bdx * bridgeSite.rx + bdz * bridgeSite.rz);
+    if (alongRoad < 9.5 && acrossRoad > ROAD_HALF_WIDTH + 2.2 && acrossRoad < 42) {
+      const channelMask =
+        (1 - smoothstep(3.2, 9.5, alongRoad)) *
+        smoothstep(ROAD_HALF_WIDTH + 2.2, ROAD_HALF_WIDTH + 6.0, acrossRoad) *
+        (1 - smoothstep(28, 42, acrossRoad));
+      height -= channelMask * 1.85;
     }
-    const t = smoothstep(flatRadius, blendOuter, road.distance);
-    return road.centerY * (1 - t) + natural * t;
+
+    return height;
   }
 
   /**
-   * Patchwork farmland field classification inspired by the attached reference art:
-   * emerald pastures, bright clover meadows, warm golden wheat fields, and woodland grove.
+   * Patchwork farmland field classification tailored per route/biome.
    */
   function patchTypeAt(x: number, z: number): 'meadow' | 'clover' | 'wheat' | 'woodland' {
-    // Woodland stand on the left flank near Alder Woodland & western valley edge
+    if (routeId === 'autumn') {
+      // Rich dense autumn woodland flanking most of the circuit with warm golden glades
+      const wNoise = valueNoise2D(x * 0.011 + 3.4, z * 0.011 - 2.1);
+      if (wNoise > 0.42) return 'woodland';
+      if (wNoise < 0.24) return 'wheat';
+      return 'meadow';
+    }
+
+    if (routeId === 'highland') {
+      // Purple heather ('clover') & russet bracken ('wheat') moors with pine stands
+      const hNoise = valueNoise2D(x * 0.013 - 1.7, z * 0.013 + 4.2);
+      if (hNoise > 0.68) return 'woodland';
+      if (hNoise > 0.36) return 'clover';
+      if (hNoise > 0.16) return 'wheat';
+      return 'meadow';
+    }
+
+    if (routeId === 'coastal') {
+      // Sunlit sea-cliff meadows, golden chalk downs, and sheltered inland copses
+      if (x > 195 && z > -60 && z < 120) return 'woodland';
+      const cNoise = valueNoise2D(x * 0.012 + 5.1, z * 0.012 - 1.3);
+      if (cNoise < 0.28) return 'wheat';
+      if (cNoise < 0.62) return 'meadow';
+      return 'clover';
+    }
+
+    // Original Yorkshire Dales patchwork agricultural fields
     if (x < -38 && z > -210 && z < 80) {
       return 'woodland';
     }
     if (x > 190 && z > -30 && z < 110) {
       return 'woodland';
     }
-    // Rotated grid for authentic patchwork agricultural fields
     const rx = x * 0.88 + z * 0.47;
     const rz = -x * 0.47 + z * 0.88;
     const cellX = Math.floor(rx / 72);
@@ -483,20 +603,9 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
 
   /**
    * Samples an interpolated centerline point at any arc-length s (mod totalLength)
-   * along the closed circuit, plus checks whether a right-side farm gate sits nearby.
+   * along the closed circuit, plus slope, curvature, and nearby gate check.
    */
-  function sampleTrackAtS(rawS: number): {
-    sampleIndex: number;
-    s: number;
-    x: number;
-    y: number;
-    z: number;
-    tx: number;
-    tz: number;
-    rx: number;
-    rz: number;
-    nearRightGate: boolean;
-  } {
+  function sampleTrackAtS(rawS: number): TrackSampleAtS {
     const sWrapped = ((rawS % totalLength) + totalLength) % totalLength;
     const total = points.length;
     let idxA = total - 1;
@@ -519,6 +628,8 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
     const tz = rawTz / tLen;
     const rx = -tz;
     const rz = tx;
+    const slope = segLen > 1e-3 ? (b.y - a.y) / segLen : 0;
+    const curvature = a.curvature + (b.curvature - a.curvature) * t;
 
     let nearRightGate = false;
     for (let off = -2; off <= 2; off++) {
@@ -538,6 +649,8 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
       tz,
       rx,
       rz,
+      curvature,
+      slope,
       nearRightGate,
     };
   }
@@ -589,10 +702,13 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
   const spawnHeading = Math.atan2(sp.tx, sp.tz);
 
   return {
+    routeId,
+    biome,
     points,
     totalLength,
     checkpoints,
     distanceMarkers,
+    bridgeSite,
     spawnPoint: {
       x: sp.x,
       y: sp.y,
@@ -601,8 +717,10 @@ export function createTrackData(samplesPerSegment = 24): TrackData {
     },
     bounds: { minX, maxX, minZ, maxZ },
     queryRoad,
+    sampleTrackAtS,
     groundHeightAt,
     baseValleyHeightAt,
     patchTypeAt,
   };
 }
+

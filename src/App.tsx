@@ -5,6 +5,12 @@ import { PauseModal } from './components/PauseModal';
 import { PerformanceAnalyzer } from './components/PerformanceAnalyzer';
 import type { TelemetrySample } from './components/TelemetryGraph';
 import { TitleOverlay } from './components/TitleOverlay';
+import {
+  DEFAULT_ROUTE_ID,
+  getBiomeDefinition,
+  isRouteId,
+} from './game/biomes';
+import { CAMERA_SEQUENCE } from './game/cameraModel';
 import { createDrivingGameEngine, type DrivingGameEngine } from './game/engine';
 import type { PerfFeatureKey, PerfSnapshot } from './game/perfProfiler';
 import {
@@ -23,6 +29,7 @@ import type {
   GamePhase,
   GraphicsQuality,
   HudSnapshot,
+  RouteId,
 } from './game/types';
 
 function shouldAutostart(): boolean {
@@ -36,6 +43,20 @@ function shouldAutostart(): boolean {
 
 const GRAPHICS_STORAGE_KEY = 'dales-drive-graphics-quality';
 const ADVANCED_GRAPHICS_STORAGE_KEY = 'dales-drive-advanced-graphics';
+const ROUTE_STORAGE_KEY = 'dales-drive-route-id';
+
+function loadInitialRouteId(): RouteId {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlRoute = params.get('route');
+    if (isRouteId(urlRoute)) return urlRoute;
+    const stored = window.localStorage.getItem(ROUTE_STORAGE_KEY);
+    if (isRouteId(stored)) return stored;
+  } catch {
+    // Ignore storage/URL errors
+  }
+  return DEFAULT_ROUTE_ID;
+}
 
 function loadInitialGraphicsQuality(): GraphicsQuality {
   try {
@@ -98,16 +119,25 @@ const INITIAL_HUD: HudSnapshot = {
   playerHeading: Math.PI,
   nextCheckpointIndex: 0,
   timeOfDay: INITIAL_ENV.timeOfDay,
+  draftStrength: 0,
+  draftTargetName: null,
+  pelotonDots: [],
 };
 
-const CAMERA_SEQUENCE: CameraMode[] = ['cockpit', 'hood', 'chase'];
-
 export default function App() {
-  const track = useMemo(() => createTrackData(), []);
+  const [routeId, setRouteId] = useState<RouteId>(() => loadInitialRouteId());
+  const track = useMemo(() => createTrackData(routeId), [routeId]);
   const [phase, setPhase] = useState<GamePhase>(() =>
     shouldAutostart() ? 'playing' : 'title'
   );
-  const [env, setEnv] = useState<EnvironmentSettings>(INITIAL_ENV);
+  const [env, setEnv] = useState<EnvironmentSettings>(() => {
+    const biome = getBiomeDefinition(loadInitialRouteId());
+    return {
+      ...INITIAL_ENV,
+      timeOfDay: biome.id === 'dales' ? INITIAL_ENV.timeOfDay : biome.defaultTimeOfDay,
+      weather: biome.id === 'dales' ? INITIAL_ENV.weather : biome.defaultWeather,
+    };
+  });
   const [initialGraphicsPrefs] = useState(() => {
     const quality = loadInitialGraphicsQuality();
     return {
@@ -137,35 +167,46 @@ export default function App() {
 
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<DrivingGameEngine | null>(null);
+  const initialTrackRef = useRef(track);
+  const trackRef = useRef(track);
   const phaseRef = useRef<GamePhase>(phase);
   const envRef = useRef<EnvironmentSettings>(env);
   const graphicsRef = useRef<GraphicsQuality>(graphicsQuality);
   const advancedGraphicsRef = useRef<AdvancedGraphicsSettings>(advancedGraphics);
   const hudRef = useRef<HudSnapshot>(hud);
 
+  trackRef.current = track;
   phaseRef.current = phase;
   envRef.current = env;
   graphicsRef.current = graphicsQuality;
   advancedGraphicsRef.current = advancedGraphics;
   hudRef.current = hud;
 
-  // Mirror state machine & graphics preset to document.body.dataset
+  // Mirror state machine, route & graphics preset to document.body.dataset
   useEffect(() => {
     document.body.dataset.state = phase;
   }, [phase]);
 
   useEffect(() => {
+    document.body.dataset.route = routeId;
+  }, [routeId]);
+
+  useEffect(() => {
     document.body.dataset.graphics = graphicsQuality;
   }, [graphicsQuality]);
 
-  // Mount Three.js WebGL engine strictly once (stable isolated canvas container)
+  useEffect(() => {
+    document.body.dataset.camera = cameraMode;
+  }, [cameraMode]);
+
+  // Mount Three.js WebGL engine strictly once (stable isolated canvas container; route swaps use engine.setTrack)
   useEffect(() => {
     const container = canvasMountRef.current;
     if (!container) return;
 
     const engine = createDrivingGameEngine(
       container,
-      track,
+      initialTrackRef.current,
       phaseRef.current,
       envRef.current,
       graphicsRef.current,
@@ -201,14 +242,39 @@ export default function App() {
       engine.dispose();
       engineRef.current = null;
     };
-  }, [track]);
+  }, []);
+
+  const handleChangeRoute = useCallback((nextRouteId: RouteId) => {
+    if (nextRouteId === trackRef.current.routeId) return;
+    const nextTrack = createTrackData(nextRouteId);
+    const biome = nextTrack.biome;
+    const nextEnv: EnvironmentSettings = {
+      ...envRef.current,
+      timeOfDay: biome.defaultTimeOfDay,
+      weather: biome.defaultWeather,
+      lightOverride: null,
+    };
+    setRouteId(nextRouteId);
+    setEnv(nextEnv);
+    engineRef.current?.setEnvironment(nextEnv);
+    engineRef.current?.setTrack(nextTrack);
+    const initialHistory = [{ speedKmh: 0, gear: 1 }];
+    telemetryHistoryRef.current = initialHistory;
+    setTelemetryHistory(initialHistory);
+    try {
+      window.localStorage.setItem(ROUTE_STORAGE_KEY, nextRouteId);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const handleStart = useCallback(() => {
     engineRef.current?.unlockAudio();
+    const biome = trackRef.current.biome;
     const startEnv: EnvironmentSettings = {
       ...envRef.current,
-      timeOfDay: 6.5, // 06:30 golden dawn on Sunny preset
-      weather: 'sunny',
+      timeOfDay: biome.defaultTimeOfDay,
+      weather: biome.defaultWeather,
       lightOverride: null,
     };
     setEnv(startEnv);
@@ -260,6 +326,11 @@ export default function App() {
       engineRef.current?.setEnvironment(next);
       return next;
     });
+  }, []);
+
+  const handleSelectCamera = useCallback((mode: CameraMode) => {
+    setCameraMode(mode);
+    engineRef.current?.setCameraMode(mode);
   }, []);
 
   const handleCycleCamera = useCallback(() => {
@@ -427,7 +498,9 @@ export default function App() {
 
       {phase === 'title' && (
         <TitleOverlay
+          routeId={routeId}
           graphicsQuality={graphicsQuality}
+          onChangeRoute={handleChangeRoute}
           onChangeGraphics={handleChangeGraphics}
           onStart={handleStart}
         />
@@ -446,7 +519,7 @@ export default function App() {
           onUpdateEnv={handleUpdateEnv}
           onToggleDock={() => setDockExpanded((prev) => !prev)}
           onToggleGraph={() => setGraphOpen((prev) => !prev)}
-          onCycleCamera={handleCycleCamera}
+          onSelectCamera={handleSelectCamera}
           onToggleMute={handleToggleMute}
           onResetToRoad={handleResetToRoad}
           onPause={handlePause}
@@ -460,7 +533,7 @@ export default function App() {
           className={`fixed pointer-events-none select-none rounded-lg bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] px-2.5 py-1 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1.5 ${
             phase === 'title'
               ? 'top-8 right-8 sm:top-10 sm:right-10 z-30'
-              : 'top-[64px] right-4 sm:top-[68px] sm:right-5 z-20 hud-enter-top-right'
+              : 'top-4 right-4 sm:top-5 sm:right-5 z-20 hud-enter-top-right'
           }`}
         >
           <span
@@ -483,8 +556,10 @@ export default function App() {
       {phase === 'paused' && (
         <PauseModal
           hud={hud}
+          routeId={routeId}
           graphicsQuality={graphicsQuality}
           advancedGraphics={advancedGraphics}
+          onChangeRoute={handleChangeRoute}
           onChangeGraphics={handleChangeGraphics}
           onChangeAdvancedGraphics={handleChangeAdvancedGraphics}
           onOpenPerfAnalyzer={handleOpenPerfFromPause}

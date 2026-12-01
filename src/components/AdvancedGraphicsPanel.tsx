@@ -383,6 +383,49 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Frame Rate Limit Toggle (Uncapped vs Browser VSync) */}
+      <div className={`${gapClass} border-t border-[rgba(246,243,232,0.12)] flex items-center justify-between gap-3`}>
+        <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
+          Frame Rate
+        </span>
+        <div
+          role="group"
+          aria-label="Frame Rate Mode"
+          className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]"
+        >
+          <button
+            type="button"
+            aria-pressed={advancedGraphics.uncappedFps}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ uncappedFps: true });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              advancedGraphics.uncappedFps
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            Uncapped
+          </button>
+          <button
+            type="button"
+            aria-pressed={!advancedGraphics.uncappedFps}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ uncappedFps: false });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              !advancedGraphics.uncappedFps
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            VSync
+          </button>
+        </div>
+      </div>
     </div>
   );
 };

@@ -1,10 +1,13 @@
 import React from 'react';
+import { BIOME_CATALOG, ROUTE_IDS } from '../game/biomes';
 import { GRAPHICS_PRESETS } from '../game/graphics';
-import type { GraphicsQuality } from '../game/types';
+import type { GraphicsQuality, RouteId } from '../game/types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TitleOverlayProps {
+  routeId: RouteId;
   graphicsQuality: GraphicsQuality;
+  onChangeRoute: (routeId: RouteId) => void;
   onChangeGraphics: (quality: GraphicsQuality) => void;
   onStart: () => void;
 }
@@ -16,7 +19,9 @@ const QUALITY_LABELS: Record<GraphicsQuality, string> = {
 };
 
 export const TitleOverlay: React.FC<TitleOverlayProps> = ({
+  routeId,
   graphicsQuality,
+  onChangeRoute,
   onChangeGraphics,
   onStart,
 }) => {
@@ -144,6 +149,44 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                     }`}
                   >
                     {QUALITY_LABELS[preset]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Compact Route / Biome Selector (updates live 3D valley preview immediately) */}
+          <div
+            data-testid="title-route-selector"
+            className="flex items-center gap-2 rounded-xl bg-[rgba(24,36,29,0.92)] border border-[rgba(246,243,232,0.2)] px-2.5 py-1.5 shadow-[0_6px_18px_rgba(10,18,14,0.35)]"
+            role="group"
+            aria-label="Route and Biome"
+          >
+            <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba] px-1 whitespace-nowrap">
+              ROUTE
+            </span>
+            <div className="flex items-center gap-1">
+              {ROUTE_IDS.map((id) => {
+                const active = routeId === id;
+                const biome = BIOME_CATALOG[id];
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`route-option-${id}`}
+                    aria-pressed={active}
+                    title={biome.subtitle}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onChangeRoute(id);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[#e9b44c] text-[#16221b]'
+                        : 'text-[#d9e2db] hover:bg-[rgba(246,243,232,0.12)]'
+                    }`}
+                  >
+                    {biome.shortName}
                   </button>
                 );
               })}

@@ -120,13 +120,15 @@ export function stepVehicle(
   input: DrivingInput,
   track: TrackData,
   weather: WeatherMode,
-  rawDt: number
+  rawDt: number,
+  draftStrength = 0
 ): StepVehicleResult {
   const dt = Math.max(0, Math.min(rawDt, 0.05));
   if (dt === 0) {
     return { state: prev, passedCheckpoint: false, completedLap: false, hitWall: false };
   }
 
+  const clampedDraft = Math.max(0, Math.min(1, draftStrength));
   const next: VehicleState = { ...prev };
   next.lapTime += dt;
   next.trauma = Math.max(0, next.trauma - dt * 2.5);
@@ -149,12 +151,16 @@ export function stepVehicle(
   // Visual handlebar turn angle (mirrors fork steer directly)
   next.wheelTurn = next.steerAngle;
 
-  // Longitudinal forces: pedaling power, subtle gravity assist on hills, rolling + aero drag, front/rear braking
+  // Longitudinal forces: pedaling power, slipstream drafting aero savings, rolling + aero drag, front/rear braking
+  const roadTopCap = MAX_SPEED_ROAD + clampedDraft * 2.6;
   let accel = 0;
   if (input.throttle > 0) {
-    const topCap = prev.onRoad ? MAX_SPEED_ROAD : MAX_SPEED_GRASS;
+    const topCap = prev.onRoad ? roadTopCap : MAX_SPEED_GRASS;
     const headroom = Math.max(0, 1 - Math.max(0, next.speed) / topCap);
     accel += input.throttle * PEDAL_ACCEL * (0.32 + 0.68 * headroom);
+    if (prev.onRoad && clampedDraft > 0) {
+      accel += clampedDraft * 2.2;
+    }
   }
   if (input.brake > 0 || input.handbrake) {
     const brakeForce = input.handbrake ? BRAKE_DECEL * 1.15 : input.brake * BRAKE_DECEL;
@@ -163,9 +169,10 @@ export function stepVehicle(
     }
   }
 
-  // Rolling resistance + aerodynamic drag (quadratic in speed) + off-road grass drag
+  // Rolling resistance + aerodynamic drag (quadratic in speed, reduced up to 42% in a peloton slipstream)
   const baseDrag = prev.onRoad ? COAST_DRAG : GRASS_DRAG;
-  const dragForce = next.speed * (0.014 * Math.abs(next.speed) + baseDrag * 0.18);
+  const aeroDragFactor = prev.onRoad ? 1 - clampedDraft * 0.42 : 1;
+  const dragForce = next.speed * (0.014 * aeroDragFactor * Math.abs(next.speed) + baseDrag * 0.18);
   accel -= dragForce;
 
   next.speed += accel * dt;
@@ -178,7 +185,7 @@ export function stepVehicle(
     next.speed = 0;
   }
 
-  const maxAllowedSpeed = prev.onRoad ? MAX_SPEED_ROAD : MAX_SPEED_GRASS;
+  const maxAllowedSpeed = prev.onRoad ? roadTopCap : MAX_SPEED_GRASS;
   if (next.speed > maxAllowedSpeed) {
     next.speed += (maxAllowedSpeed - next.speed) * (1 - Math.exp(-3.5 * dt));
   }

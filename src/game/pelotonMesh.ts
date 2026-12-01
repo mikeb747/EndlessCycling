@@ -1,0 +1,445 @@
+import * as THREE from 'three';
+import type { DraftingState, PelotonRiderState } from './peloton';
+
+export interface PelotonMeshSystem {
+  group: THREE.Group;
+  update: (
+    riders: readonly PelotonRiderState[],
+    draft: DraftingState,
+    playerPos: THREE.Vector3,
+    playerHeading: number,
+    elapsed: number,
+    shadowsEnabled: boolean
+  ) => void;
+  dispose: () => void;
+}
+
+interface RiderRigInstance {
+  root: THREE.Group;
+  frontWheel: THREE.Group;
+  rearWheel: THREE.Group;
+  crankGroup: THREE.Group;
+  leftThigh: THREE.Group;
+  leftCalf: THREE.Group;
+  rightThigh: THREE.Group;
+  rightCalf: THREE.Group;
+  torsoGroup: THREE.Group;
+}
+
+/**
+ * Builds composite multi-part procedural 3D road cyclists for the AI peloton
+ * plus translucent 3D slipstream airflow ribbons when the player drafts behind a rider.
+ */
+export function createPelotonMeshSystem(
+  initialRiders: readonly PelotonRiderState[],
+  shadowsEnabled: boolean
+): PelotonMeshSystem {
+  const group = new THREE.Group();
+  const disposables: Array<{ dispose: () => void }> = [];
+
+  // Shared bike & rider geometries (zero redundant allocations across all 6 cyclists)
+  const tireGeo = new THREE.TorusGeometry(0.325, 0.022, 8, 22);
+  tireGeo.rotateY(Math.PI / 2);
+  const rimGeo = new THREE.TorusGeometry(0.295, 0.016, 6, 20);
+  rimGeo.rotateY(Math.PI / 2);
+  const hubGeo = new THREE.CylinderGeometry(0.026, 0.026, 0.09, 8);
+  hubGeo.rotateZ(Math.PI / 2);
+  const spokeGeo = new THREE.BoxGeometry(0.006, 0.57, 0.006);
+
+  const tubeDownGeo = new THREE.CylinderGeometry(0.022, 0.024, 0.64, 8);
+  const tubeTopGeo = new THREE.CylinderGeometry(0.018, 0.018, 0.56, 8);
+  const tubeSeatGeo = new THREE.CylinderGeometry(0.018, 0.02, 0.54, 8);
+  const stayGeo = new THREE.CylinderGeometry(0.011, 0.012, 0.44, 6);
+  const forkGeo = new THREE.CylinderGeometry(0.016, 0.013, 0.42, 6);
+  const barGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.42, 8);
+  barGeo.rotateZ(Math.PI / 2);
+  const dropGeo = new THREE.TorusGeometry(0.065, 0.013, 6, 10, Math.PI);
+  dropGeo.rotateY(Math.PI / 2);
+  const saddleGeo = new THREE.BoxGeometry(0.13, 0.04, 0.25);
+  const chainringGeo = new THREE.CylinderGeometry(0.095, 0.095, 0.016, 12);
+  chainringGeo.rotateZ(Math.PI / 2);
+
+  // Rider body geometries (scaled to authentic road cyclist proportions)
+  const pelvisGeo = new THREE.CapsuleGeometry(0.12, 0.14, 6, 10);
+  pelvisGeo.rotateZ(Math.PI / 2);
+  const torsoGeo = new THREE.CapsuleGeometry(0.145, 0.34, 6, 12);
+  const stripeGeo = new THREE.CylinderGeometry(0.15, 0.15, 0.1, 12);
+  const headGeo = new THREE.SphereGeometry(0.105, 10, 8);
+  const helmetGeo = new THREE.SphereGeometry(0.118, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
+  helmetGeo.scale(0.95, 0.92, 1.24);
+  const visorGeo = new THREE.BoxGeometry(0.15, 0.042, 0.05);
+  const armGeo = new THREE.CapsuleGeometry(0.042, 0.48, 5, 8);
+  const thighGeo = new THREE.CapsuleGeometry(0.062, 0.31, 5, 8);
+  thighGeo.translate(0, -0.185, 0);
+  const calfGeo = new THREE.CapsuleGeometry(0.046, 0.32, 5, 8);
+  calfGeo.translate(0, -0.185, 0);
+  const shoeGeo = new THREE.BoxGeometry(0.085, 0.06, 0.21);
+  shoeGeo.translate(0, -0.37, 0.045);
+
+  // Contact shadow disc under each bicycle
+  const shadowGeo = new THREE.CircleGeometry(0.68, 14);
+  shadowGeo.rotateX(-Math.PI / 2);
+  shadowGeo.scale(0.56, 1, 1.48);
+
+  disposables.push(
+    tireGeo,
+    rimGeo,
+    hubGeo,
+    spokeGeo,
+    tubeDownGeo,
+    tubeTopGeo,
+    tubeSeatGeo,
+    stayGeo,
+    forkGeo,
+    barGeo,
+    dropGeo,
+    saddleGeo,
+    chainringGeo,
+    pelvisGeo,
+    torsoGeo,
+    stripeGeo,
+    headGeo,
+    helmetGeo,
+    visorGeo,
+    armGeo,
+    thighGeo,
+    calfGeo,
+    shoeGeo,
+    shadowGeo
+  );
+
+  // Shared neutral bike materials
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x1e2024, roughness: 0.85, metalness: 0.05 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.42, metalness: 0.45 });
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0xb8c0c8, roughness: 0.3, metalness: 0.78 });
+  const bibShortsMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.82, metalness: 0.05 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xdca987, roughness: 0.72, metalness: 0.02 });
+  const visorMat = new THREE.MeshStandardMaterial({ color: 0x161c26, roughness: 0.15, metalness: 0.85 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf4f5f7, roughness: 0.48, metalness: 0.08 });
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x0b120e,
+    transparent: true,
+    opacity: 0.3,
+    depthWrite: false,
+  });
+
+  disposables.push(
+    tireMat,
+    rimMat,
+    metalMat,
+    bibShortsMat,
+    skinMat,
+    visorMat,
+    shoeMat,
+    shadowMat
+  );
+
+  function buildWheel(): THREE.Group {
+    const w = new THREE.Group();
+    const tire = new THREE.Mesh(tireGeo, tireMat);
+    const rim = new THREE.Mesh(rimGeo, rimMat);
+    const hub = new THREE.Mesh(hubGeo, metalMat);
+    const s1 = new THREE.Mesh(spokeGeo, metalMat);
+    const s2 = new THREE.Mesh(spokeGeo, metalMat);
+    s2.rotation.x = Math.PI / 3;
+    const s3 = new THREE.Mesh(spokeGeo, metalMat);
+    s3.rotation.x = (Math.PI * 2) / 3;
+    tire.castShadow = shadowsEnabled;
+    w.add(tire, rim, hub, s1, s2, s3);
+    return w;
+  }
+
+  const instances: RiderRigInstance[] = [];
+
+  for (const spec of initialRiders) {
+    const root = new THREE.Group();
+
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(spec.frameColor),
+      roughness: 0.34,
+      metalness: 0.45,
+    });
+    const jerseyMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(spec.jerseyColor),
+      roughness: 0.72,
+      metalness: 0.04,
+    });
+    const accentMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(spec.accentColor),
+      roughness: 0.65,
+      metalness: 0.06,
+    });
+    const helmetMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(spec.helmetColor),
+      roughness: 0.28,
+      metalness: 0.18,
+    });
+    disposables.push(frameMat, jerseyMat, accentMat, helmetMat);
+
+    // Contact shadow
+    const shadow = new THREE.Mesh(shadowGeo, shadowMat);
+    shadow.position.y = 0.015;
+    root.add(shadow);
+
+    // Wheels (+Z is forward in rider local space)
+    const frontWheel = buildWheel();
+    frontWheel.position.set(0, 0.345, 0.56);
+    const rearWheel = buildWheel();
+    rearWheel.position.set(0, 0.345, -0.52);
+    root.add(frontWheel, rearWheel);
+
+    // Aero road bike frame
+    const downTube = new THREE.Mesh(tubeDownGeo, frameMat);
+    downTube.position.set(0, 0.56, 0.2);
+    downTube.rotation.x = -0.82;
+    downTube.castShadow = shadowsEnabled;
+
+    const topTube = new THREE.Mesh(tubeTopGeo, frameMat);
+    topTube.position.set(0, 0.8, 0.12);
+    topTube.rotation.x = Math.PI / 2 - 0.08;
+    topTube.castShadow = shadowsEnabled;
+
+    const seatTube = new THREE.Mesh(tubeSeatGeo, frameMat);
+    seatTube.position.set(0, 0.6, -0.09);
+    seatTube.rotation.x = 0.22;
+
+    const leftStay = new THREE.Mesh(stayGeo, frameMat);
+    leftStay.position.set(0.045, 0.56, -0.34);
+    leftStay.rotation.x = 0.82;
+    const rightStay = new THREE.Mesh(stayGeo, frameMat);
+    rightStay.position.set(-0.045, 0.56, -0.34);
+    rightStay.rotation.x = 0.82;
+
+    const leftFork = new THREE.Mesh(forkGeo, frameMat);
+    leftFork.position.set(0.05, 0.55, 0.49);
+    leftFork.rotation.x = -0.32;
+    const rightFork = new THREE.Mesh(forkGeo, frameMat);
+    rightFork.position.set(-0.05, 0.55, 0.49);
+    rightFork.rotation.x = -0.32;
+
+    const handlebar = new THREE.Mesh(barGeo, tireMat);
+    handlebar.position.set(0, 0.91, 0.48);
+    const leftDrop = new THREE.Mesh(dropGeo, tireMat);
+    leftDrop.position.set(0.2, 0.85, 0.5);
+    const rightDrop = new THREE.Mesh(dropGeo, tireMat);
+    rightDrop.position.set(-0.2, 0.85, 0.5);
+
+    const saddle = new THREE.Mesh(saddleGeo, tireMat);
+    saddle.position.set(0, 0.97, -0.17);
+
+    const crankGroup = new THREE.Group();
+    crankGroup.position.set(0, 0.34, -0.02);
+    const chainring = new THREE.Mesh(chainringGeo, metalMat);
+    chainring.position.set(-0.045, 0, 0);
+    crankGroup.add(chainring);
+
+    root.add(
+      downTube,
+      topTube,
+      seatTube,
+      leftStay,
+      rightStay,
+      leftFork,
+      rightFork,
+      handlebar,
+      leftDrop,
+      rightDrop,
+      saddle,
+      crankGroup
+    );
+
+    // Cyclist body in forward-leaning aero road stance
+    const pelvis = new THREE.Mesh(pelvisGeo, bibShortsMat);
+    pelvis.position.set(0, 1.03, -0.18);
+    pelvis.castShadow = shadowsEnabled;
+    root.add(pelvis);
+
+    const torsoGroup = new THREE.Group();
+    torsoGroup.position.set(0, 1.06, -0.14);
+    torsoGroup.rotation.x = 0.72; // Aero forward lean toward handlebars
+
+    const torso = new THREE.Mesh(torsoGeo, jerseyMat);
+    torso.position.set(0, 0.24, 0);
+    torso.castShadow = shadowsEnabled;
+
+    const chestStripe = new THREE.Mesh(stripeGeo, accentMat);
+    chestStripe.position.set(0, 0.27, 0);
+
+    const head = new THREE.Mesh(headGeo, skinMat);
+    head.position.set(0, 0.56, 0.04);
+    head.castShadow = shadowsEnabled;
+
+    const helmet = new THREE.Mesh(helmetGeo, helmetMat);
+    helmet.position.set(0, 0.59, 0.03);
+    helmet.rotation.x = -0.35;
+    helmet.castShadow = shadowsEnabled;
+
+    const visor = new THREE.Mesh(visorGeo, visorMat);
+    visor.position.set(0, 0.56, 0.13);
+
+    // Arms reaching smoothly from shoulders to drop hoods
+    const leftArm = new THREE.Mesh(armGeo, jerseyMat);
+    leftArm.position.set(0.18, 0.24, 0.25);
+    leftArm.rotation.x = 0.88;
+    leftArm.rotation.z = -0.08;
+
+    const rightArm = new THREE.Mesh(armGeo, jerseyMat);
+    rightArm.position.set(-0.18, 0.24, 0.25);
+    rightArm.rotation.x = 0.88;
+    rightArm.rotation.z = 0.08;
+
+    torsoGroup.add(torso, chestStripe, head, helmet, visor, leftArm, rightArm);
+    root.add(torsoGroup);
+
+    // Articulated pedaling legs (hips at y=1.01, z=-0.16)
+    const buildLeg = (sideX: number) => {
+      const thighGroup = new THREE.Group();
+      thighGroup.position.set(sideX, 1.01, -0.16);
+      const thighMesh = new THREE.Mesh(thighGeo, bibShortsMat);
+      thighMesh.castShadow = shadowsEnabled;
+      thighGroup.add(thighMesh);
+
+      const calfGroup = new THREE.Group();
+      calfGroup.position.set(0, -0.37, 0);
+      const calfMesh = new THREE.Mesh(calfGeo, skinMat);
+      const shoeMesh = new THREE.Mesh(shoeGeo, shoeMat);
+      calfGroup.add(calfMesh, shoeMesh);
+      thighGroup.add(calfGroup);
+
+      root.add(thighGroup);
+      return { thighGroup, calfGroup };
+    };
+
+    const leftLeg = buildLeg(0.125);
+    const rightLeg = buildLeg(-0.125);
+
+    group.add(root);
+    instances.push({
+      root,
+      frontWheel,
+      rearWheel,
+      crankGroup,
+      leftThigh: leftLeg.thighGroup,
+      leftCalf: leftLeg.calfGroup,
+      rightThigh: rightLeg.thighGroup,
+      rightCalf: rightLeg.calfGroup,
+      torsoGroup,
+    });
+  }
+
+  // 3D Slipstream Airflow Streaks (4 sleek translucent ribbons streaming behind drafted rider)
+  const slipstreamGroup = new THREE.Group();
+  slipstreamGroup.visible = false;
+  const streakGeo = new THREE.PlaneGeometry(0.12, 1.85);
+  streakGeo.rotateX(-Math.PI / 2);
+  const streakMat = new THREE.MeshBasicMaterial({
+    color: 0xd6f4ff,
+    transparent: true,
+    opacity: 0.0,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  disposables.push(streakGeo, streakMat);
+
+  const streaks: THREE.Mesh[] = [];
+  const streakOffsets = [
+    { x: -0.42, y: 0.72, phase: 0.0 },
+    { x: 0.42, y: 0.72, phase: 0.25 },
+    { x: -0.24, y: 1.18, phase: 0.52 },
+    { x: 0.24, y: 1.18, phase: 0.77 },
+  ];
+  for (let i = 0; i < streakOffsets.length; i++) {
+    const m = new THREE.Mesh(streakGeo, streakMat);
+    slipstreamGroup.add(m);
+    streaks.push(m);
+  }
+  group.add(slipstreamGroup);
+
+  // Pre-allocated scratch helpers (zero GC inside update!)
+  const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  function applyLegPose(thigh: THREE.Group, calf: THREE.Group, crankAng: number) {
+    // Smooth analytical crank-cycle knee/hip angles approximating 2-bone IK from hip to pedal
+    const s = Math.sin(crankAng);
+    const c = Math.cos(crankAng);
+    const thighPitch = -0.78 - 0.34 * s + 0.14 * c;
+    const kneeBend = 1.05 + 0.48 * s - 0.18 * c;
+    thigh.rotation.x = thighPitch;
+    calf.rotation.x = Math.max(0.28, kneeBend);
+  }
+
+  return {
+    group,
+    update: (riders, draft, playerPos, playerHeading, elapsed, nextShadows) => {
+      const count = Math.min(riders.length, instances.length);
+      for (let i = 0; i < count; i++) {
+        const r = riders[i];
+        const inst = instances[i];
+
+        inst.root.position.set(r.x, r.y, r.z);
+        _euler.set(-r.pitch, r.heading, r.roll, 'YXZ');
+        inst.root.quaternion.setFromEuler(_euler);
+
+        inst.frontWheel.rotation.x = r.wheelAngle;
+        inst.rearWheel.rotation.x = r.wheelAngle;
+        inst.crankGroup.rotation.x = r.crankAngle;
+
+        applyLegPose(inst.leftThigh, inst.leftCalf, r.crankAngle);
+        applyLegPose(inst.rightThigh, inst.rightCalf, r.crankAngle + Math.PI);
+
+        // Subtle torso cadence rhythm
+        inst.torsoGroup.rotation.z = Math.sin(r.crankAngle) * 0.035;
+        inst.torsoGroup.rotation.x = 0.72 + Math.cos(r.crankAngle * 2) * 0.015;
+      }
+
+      // Sync 3D slipstream airflow ribbons between drafted rider and player
+      if (draft.draftStrength > 0.12 && draft.targetIndex >= 0 && draft.targetIndex < riders.length) {
+        const target = riders[draft.targetIndex];
+        slipstreamGroup.visible = true;
+        streakMat.opacity = Math.min(0.42, draft.draftStrength * 0.45);
+
+        const fwdX = Math.sin(playerHeading);
+        const fwdZ = Math.cos(playerHeading);
+        const rightX = -fwdZ;
+        const rightZ = fwdX;
+        const gap = Math.max(2.2, Math.min(11.5, draft.distanceMeters));
+
+        for (let i = 0; i < streaks.length; i++) {
+          const cfg = streakOffsets[i];
+          const progress = (elapsed * 2.4 + cfg.phase) % 1;
+          const distFromTarget = 0.6 + progress * (gap - 0.9);
+          const sx = target.x - fwdX * distFromTarget + rightX * cfg.x;
+          const sz = target.z - fwdZ * distFromTarget + rightZ * cfg.x;
+          const sy =
+            target.y * (1 - progress) + playerPos.y * progress + cfg.y + Math.sin(elapsed * 8 + i) * 0.04;
+          const mesh = streaks[i];
+          mesh.position.set(sx, sy, sz);
+          mesh.rotation.set(0, playerHeading, 0);
+          const scalePulse = Math.sin(progress * Math.PI);
+          mesh.scale.set(0.85 + scalePulse * 0.4, 1, 0.6 + scalePulse * 0.85);
+        }
+      } else {
+        slipstreamGroup.visible = false;
+      }
+
+      // Sync shadow flag lazily if toggled
+      if (nextShadows !== shadowsEnabled) {
+        shadowsEnabled = nextShadows;
+        for (const inst of instances) {
+          inst.root.traverse((obj) => {
+            const mesh = obj as THREE.Mesh;
+            if (mesh.isMesh && mesh.geometry !== shadowGeo) {
+              mesh.castShadow = nextShadows;
+            }
+          });
+        }
+      }
+    },
+    dispose: () => {
+      for (const d of disposables) {
+        d.dispose();
+      }
+    },
+  };
+}

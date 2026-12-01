@@ -6,6 +6,7 @@ import {
   type SharedCloudShaderUniforms,
   type VolumetricCloudTaaPipeline,
 } from './cloudTaaLod';
+import type { BiomeDefinition } from './biomes';
 import type { AtmosphereState, GraphicsQuality, WeatherMode } from './types';
 
 export interface SkyCloudLayerParams {
@@ -473,6 +474,7 @@ export interface SkyAndWeatherSystem {
   group: THREE.Group;
   setCloudsEnabled: (enabled: boolean) => void;
   setQuality: (quality: GraphicsQuality) => void;
+  setBiome: (biome: BiomeDefinition) => void;
   setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => void;
   invalidateCloudHistory: () => void;
   getCloudLodTelemetry: () => CloudLodTelemetry;
@@ -658,7 +660,11 @@ export function sampleMountainRingPoint(ang: number, rt: number): MountainRingSa
   return { x, y, z, peakH };
 }
 
-function createMountainRing(): { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial } {
+function createMountainRing(): {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  applyBiome: (biome: BiomeDefinition) => void;
+} {
   // Distant Lake District fell mountain silhouette encircling the outer valley (radius 440–720m)
   const radialSegs = 96;
   const heightSegs = 12;
@@ -667,26 +673,13 @@ function createMountainRing(): { mesh: THREE.Mesh; mat: THREE.MeshStandardMateri
   const colors: number[] = [];
   const indices: number[] = [];
 
-  const colorLow = new THREE.Color('#3b6e32'); // Deep sunlit pasture foothills
-  const colorMid = new THREE.Color('#29522d'); // Rich dark woodland-green hillside flanks
-  const colorPeak = new THREE.Color('#315736'); // Slightly dark green distant fell ridges (never washed-out grey)
-  const tempCol = new THREE.Color();
-
   for (let r = 0; r <= heightSegs; r++) {
     const rt = r / heightSegs;
-
     for (let a = 0; a <= radialSegs; a++) {
       const ang = (a / radialSegs) * Math.PI * 2;
       const sample = sampleMountainRingPoint(ang, rt);
       positions.push(sample.x, sample.y, sample.z);
-
-      const hFrac = Math.min(1, Math.max(0, sample.peakH / 138));
-      if (hFrac < 0.44) {
-        tempCol.copy(colorLow).lerp(colorMid, hFrac / 0.44);
-      } else {
-        tempCol.copy(colorMid).lerp(colorPeak, (hFrac - 0.44) / 0.56);
-      }
-      colors.push(tempCol.r, tempCol.g, tempCol.b);
+      colors.push(0.2, 0.35, 0.2);
     }
   }
 
@@ -704,7 +697,69 @@ function createMountainRing(): { mesh: THREE.Mesh; mat: THREE.MeshStandardMateri
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
   geo.setIndex(indices);
-  geo.computeVertexNormals();
+
+  const colorLow = new THREE.Color('#3b6e32');
+  const colorMid = new THREE.Color('#29522d');
+  const colorPeak = new THREE.Color('#315736');
+  const tempCol = new THREE.Color();
+
+  function applyBiome(biome?: BiomeDefinition) {
+    const posAttr = geo.attributes.position as THREE.BufferAttribute;
+    const colAttr = geo.attributes.color as THREE.BufferAttribute;
+    const routeId = biome?.id ?? 'dales';
+
+    if (routeId === 'coastal') {
+      colorLow.set('#557c58');
+      colorMid.set('#4c6b54');
+      colorPeak.set('#687d72');
+    } else if (routeId === 'highland') {
+      colorLow.set('#474c54');
+      colorMid.set('#4c4558');
+      colorPeak.set('#646a74');
+    } else if (routeId === 'autumn') {
+      colorLow.set('#80542c');
+      colorMid.set('#6b3f24');
+      colorPeak.set('#7a5330');
+    } else {
+      colorLow.set('#3b6e32');
+      colorMid.set('#29522d');
+      colorPeak.set('#315736');
+    }
+
+    const heightScale = routeId === 'highland' ? 1.28 : routeId === 'coastal' ? 0.72 : 1.0;
+    let idx = 0;
+    for (let r = 0; r <= heightSegs; r++) {
+      const rt = r / heightSegs;
+      for (let a = 0; a <= radialSegs; a++) {
+        const ang = (a / radialSegs) * Math.PI * 2;
+        const sample = sampleMountainRingPoint(ang, rt);
+        let y = -8 + sample.peakH * heightScale;
+
+        // Open up the western ocean horizon on Coastal Cliff Lane so sea meets sky cleanly
+        if (routeId === 'coastal') {
+          const oceanMask = Math.max(0, Math.min(1, (85 - sample.x) / 210));
+          const smoothMask = oceanMask * oceanMask * (3 - 2 * oceanMask);
+          y = y * (1 - smoothMask) + -26 * smoothMask;
+        }
+
+        posAttr.setXYZ(idx, sample.x, y, sample.z);
+
+        const hFrac = Math.min(1, Math.max(0, sample.peakH / 138));
+        if (hFrac < 0.44) {
+          tempCol.copy(colorLow).lerp(colorMid, hFrac / 0.44);
+        } else {
+          tempCol.copy(colorMid).lerp(colorPeak, (hFrac - 0.44) / 0.56);
+        }
+        colAttr.setXYZ(idx, tempCol.r, tempCol.g, tempCol.b);
+        idx++;
+      }
+    }
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    geo.computeVertexNormals();
+  }
+
+  applyBiome();
 
   const mat = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -716,7 +771,7 @@ function createMountainRing(): { mesh: THREE.Mesh; mat: THREE.MeshStandardMateri
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = false;
   mesh.castShadow = false;
-  return { mesh, mat };
+  return { mesh, mat, applyBiome };
 }
 
 export function createSkyAndWeatherSystem(
@@ -827,7 +882,7 @@ export function createSkyAndWeatherSystem(
   disposables.push(skyGeo, skyMat);
 
   // 2. Distant Fell Mountain Ring (static geometry: freeze world matrix for zero per-frame CPU overhead)
-  const { mesh: mountainMesh, mat: mountainMat } = createMountainRing();
+  const { mesh: mountainMesh, mat: mountainMat, applyBiome: applyMountainBiome } = createMountainRing();
   mountainMesh.matrixAutoUpdate = false;
   mountainMesh.updateMatrix();
   group.add(mountainMesh);
@@ -1217,6 +1272,9 @@ export function createSkyAndWeatherSystem(
         currentQuality = quality;
         taaPipeline?.invalidateHistory();
       }
+    },
+    setBiome: (biome: BiomeDefinition) => {
+      applyMountainBiome(biome);
     },
     setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => {
       const w = Math.max(2, Math.floor(drawingBufferWidth));

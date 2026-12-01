@@ -1,8 +1,19 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type { SpatialListenerPose } from './ambientAudioModel';
+import { createAmbientLifeSystem } from './ambientLife';
 import { computeAtmosphere } from './atmosphere';
 import { createGameAudioEngine } from './audio';
+import {
+  applyOrbitPinchZoom,
+  applyOrbitPointerDrag,
+  applyOrbitWheelZoom,
+  computeOrbitCameraPose,
+  computeShowcaseCameraPose,
+  createDefaultOrbitCameraState,
+  stepOrbitCameraState,
+  type OrbitCameraState,
+} from './cameraModel';
 import { createVehicleCockpitRig } from './cockpit';
 import {
   applyDistanceFogToObject,
@@ -13,6 +24,16 @@ import {
 import { createWorldFloraSystem } from './flora';
 import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
 import { createMotionBlurPostProcessor } from './motionBlur';
+import {
+  buildPelotonMiniDots,
+  computeDraftingState,
+  createInitialPeloton,
+  resolvePelotonPlayerSeparation,
+  stepPeloton,
+  type DraftingState,
+  type PelotonRiderState,
+} from './peloton';
+import { createPelotonMeshSystem } from './pelotonMesh';
 import {
   computeFeatureCostRanking,
   createDefaultPerfToggles,
@@ -53,6 +74,7 @@ export interface EngineCallbacks {
 export interface DrivingGameEngine {
   setPhase: (phase: GamePhase) => void;
   setEnvironment: (env: EnvironmentSettings) => void;
+  setTrack: (nextTrack: TrackData) => void;
   setGraphicsQuality: (quality: GraphicsQuality) => void;
   setAdvancedGraphics: (settings: AdvancedGraphicsSettings) => void;
   setCameraMode: (mode: CameraMode) => void;
@@ -167,7 +189,8 @@ export function createDrivingGameEngine(
   moonLight.position.set(-40, 80, 50);
   scene.add(moonLight);
 
-  // 5. Build Procedural World, Flora, Sky/Weather & Composite First-Person Roadster
+  // 5. Build Procedural World, Flora, Ambient Life, AI Peloton, Sky/Weather & Composite Cyclist
+  let activeTrack: TrackData = track;
   const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
   const distanceFogUniforms = createDistanceFogUniforms();
   const _drawBufSize = new THREE.Vector2();
@@ -179,20 +202,28 @@ export function createDrivingGameEngine(
     _drawBufSize.y,
     isSoftwareGl
   );
-  let worldFlora = createWorldFloraSystem(track, textures, currentGraphics);
+  skyWeather.setBiome(activeTrack.biome);
+  let worldFlora = createWorldFloraSystem(activeTrack, textures, currentGraphics);
+  let ambientLife = createAmbientLifeSystem(activeTrack, textures, currentGraphics);
+  let pelotonRiders: PelotonRiderState[] = createInitialPeloton(activeTrack);
+  let pelotonMesh = createPelotonMeshSystem(pelotonRiders, initialShadowsOn);
   const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
   vehicleRig.setRiderModel(advancedGraphics.riderModel);
   vehicleRig.setBikeModel(advancedGraphics.bikeModel);
   const tireSpray = createTireSpraySystem();
   const sunFlare = createSunFlareSystem();
 
-  // Attach custom distance-based atmospheric fog shader to terrain, hills, flora & bike
+  // Attach custom distance-based atmospheric fog shader to terrain, hills, flora, ambient life, peloton & bike
   applyDistanceFogToObject(skyWeather.group, distanceFogUniforms);
   applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+  applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+  applyDistanceFogToObject(pelotonMesh.group, distanceFogUniforms);
   applyDistanceFogToObject(vehicleRig.root, distanceFogUniforms);
 
   scene.add(skyWeather.group);
   scene.add(worldFlora.group);
+  scene.add(ambientLife.group);
+  scene.add(pelotonMesh.group);
   scene.add(vehicleRig.root);
   scene.add(tireSpray.group);
   scene.add(sunFlare.mesh);
@@ -458,7 +489,15 @@ export function createDrivingGameEngine(
   let phase: GamePhase = initialPhase;
   let env: EnvironmentSettings = { ...initialEnv };
   let cameraMode: CameraMode = 'cockpit';
-  let vehicleState: VehicleState = createInitialVehicleState(track);
+  let orbitState: OrbitCameraState = createDefaultOrbitCameraState();
+  let vehicleState: VehicleState = createInitialVehicleState(activeTrack);
+  let currentDraft: DraftingState = {
+    draftStrength: 0,
+    targetRiderId: null,
+    targetRiderName: null,
+    targetIndex: -1,
+    distanceMeters: Infinity,
+  };
 
   // Keyboard input hub (listens on window, clears on blur/visibilitychange)
   const keysPressed = new Set<string>();
@@ -497,6 +536,114 @@ export function createDrivingGameEngine(
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', clearInputs);
   document.addEventListener('visibilitychange', onVisibilityChange);
+
+  // Free Orbit mouse/touch drag & scroll/pinch zoom handlers on WebGL canvas
+  const activeOrbitPointers = new Map<number, { x: number; y: number }>();
+  let lastPinchDist = 0;
+
+  function isOrbitInteractive(): boolean {
+    return phase === 'playing' && cameraMode === 'orbit';
+  }
+
+  function syncOrbitCursor() {
+    if (!isOrbitInteractive()) {
+      renderer.domElement.style.cursor = '';
+      return;
+    }
+    renderer.domElement.style.cursor = activeOrbitPointers.size > 0 ? 'grabbing' : 'grab';
+  }
+
+  function computeTwoPointerDist(): number {
+    if (activeOrbitPointers.size < 2) return 0;
+    const pts = Array.from(activeOrbitPointers.values());
+    const dx = pts[0].x - pts[1].x;
+    const dy = pts[0].y - pts[1].y;
+    return Math.hypot(dx, dy);
+  }
+
+  function onOrbitPointerDown(e: PointerEvent) {
+    if (!isOrbitInteractive()) return;
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 2) return;
+    e.preventDefault();
+    activeOrbitPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activeOrbitPointers.size === 2) {
+      lastPinchDist = computeTwoPointerDist();
+    }
+    try {
+      renderer.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without capture support
+    }
+    syncOrbitCursor();
+  }
+
+  function onOrbitPointerMove(e: PointerEvent) {
+    if (!activeOrbitPointers.has(e.pointerId)) return;
+    if (!isOrbitInteractive()) {
+      activeOrbitPointers.clear();
+      syncOrbitCursor();
+      return;
+    }
+    const prev = activeOrbitPointers.get(e.pointerId)!;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    activeOrbitPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activeOrbitPointers.size === 1) {
+      orbitState = applyOrbitPointerDrag(orbitState, dx, dy);
+    } else if (activeOrbitPointers.size >= 2) {
+      const nextDist = computeTwoPointerDist();
+      if (lastPinchDist > 4 && nextDist > 4) {
+        orbitState = applyOrbitPinchZoom(orbitState, nextDist / lastPinchDist);
+      }
+      lastPinchDist = nextDist;
+    }
+  }
+
+  function onOrbitPointerUp(e: PointerEvent) {
+    if (!activeOrbitPointers.has(e.pointerId)) return;
+    activeOrbitPointers.delete(e.pointerId);
+    if (activeOrbitPointers.size < 2) {
+      lastPinchDist = 0;
+    }
+    try {
+      renderer.domElement.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if already released
+    }
+    syncOrbitCursor();
+  }
+
+  function onOrbitWheel(e: WheelEvent) {
+    if (!isOrbitInteractive()) return;
+    e.preventDefault();
+    orbitState = applyOrbitWheelZoom(orbitState, e.deltaY);
+  }
+
+  function onOrbitDoubleClick() {
+    if (!isOrbitInteractive()) return;
+    const defaults = createDefaultOrbitCameraState();
+    orbitState = {
+      ...orbitState,
+      targetYaw: defaults.targetYaw,
+      targetPitch: defaults.targetPitch,
+      targetDistance: defaults.targetDistance,
+    };
+  }
+
+  function onOrbitContextMenu(e: MouseEvent) {
+    if (isOrbitInteractive()) {
+      e.preventDefault();
+    }
+  }
+
+  renderer.domElement.addEventListener('pointerdown', onOrbitPointerDown);
+  renderer.domElement.addEventListener('pointermove', onOrbitPointerMove);
+  renderer.domElement.addEventListener('pointerup', onOrbitPointerUp);
+  renderer.domElement.addEventListener('pointercancel', onOrbitPointerUp);
+  renderer.domElement.addEventListener('wheel', onOrbitWheel, { passive: false });
+  renderer.domElement.addEventListener('dblclick', onOrbitDoubleClick);
+  renderer.domElement.addEventListener('contextmenu', onOrbitContextMenu);
 
   // WebGL context loss safety
   function onContextLost(e: Event) {
@@ -588,7 +735,7 @@ export function createDrivingGameEngine(
   let smoothedFrameSway = 0;
 
   function syncVehicleTransform(v: VehicleState, frameSwayRoll = 0) {
-    const roadQuery = track.queryRoad(v.x, v.z);
+    const roadQuery = activeTrack.queryRoad(v.x, v.z);
     vehicleRoadDistance = roadQuery.distance;
     vehicleVisualY = v.y + computeRoadSurfaceLift(roadQuery.distance);
     vehicleRig.root.position.set(v.x, vehicleVisualY, v.z);
@@ -620,6 +767,9 @@ export function createDrivingGameEngine(
       playerHeading: vehicleState.heading,
       nextCheckpointIndex: vehicleState.nextCheckpointIndex,
       timeOfDay: env.timeOfDay,
+      draftStrength: currentDraft.draftStrength,
+      draftTargetName: currentDraft.targetRiderName,
+      pelotonDots: buildPelotonMiniDots(pelotonRiders),
     };
   }
 
@@ -655,7 +805,7 @@ export function createDrivingGameEngine(
     if (disposed) return;
 
     const nowMs = performance.now();
-    const frameDeltaMs = Math.max(1, nowMs - lastTimeMs);
+    const frameDeltaMs = Math.max(0.1, nowMs - lastTimeMs);
     const rawDt = frameDeltaMs / 1000;
     lastTimeMs = nowMs;
     const dt = Math.min(rawDt, 0.05);
@@ -699,12 +849,26 @@ export function createDrivingGameEngine(
     const lightActive =
       env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
 
-    // Update cyclist physics: live player control during playing, smooth course autopilot on Title screen
+    // Advance AI peloton riders along the closed circuit (paused when menu is open)
+    if (phase !== 'paused') {
+      pelotonRiders = stepPeloton(pelotonRiders, activeTrack, dt, vehicleState);
+    }
+
+    // Update cyclist physics: live player control during playing (with drafting slipstream), smooth autopilot on Title screen
     let input: DrivingInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
     if (phase === 'playing') {
       input = readDrivingInput();
-      const stepRes = stepVehicle(vehicleState, input, track, env.weather, dt);
-      vehicleState = stepRes.state;
+      currentDraft = computeDraftingState(vehicleState, pelotonRiders);
+      const stepRes = stepVehicle(
+        vehicleState,
+        input,
+        activeTrack,
+        env.weather,
+        dt,
+        currentDraft.draftStrength
+      );
+      vehicleState = resolvePelotonPlayerSeparation(stepRes.state, pelotonRiders);
+      vehicleState.y = activeTrack.groundHeightAt(vehicleState.x, vehicleState.z);
       if (stepRes.passedCheckpoint) {
         audio.playCheckpointChime(stepRes.completedLap);
       }
@@ -713,8 +877,15 @@ export function createDrivingGameEngine(
         audio.playWallThud();
       }
     } else if (phase === 'title') {
-      input = computeTitleAutopilotInput(vehicleState, track);
-      const stepRes = stepVehicle(vehicleState, input, track, env.weather, dt);
+      currentDraft = {
+        draftStrength: 0,
+        targetRiderId: null,
+        targetRiderName: null,
+        targetIndex: -1,
+        distanceMeters: Infinity,
+      };
+      input = computeTitleAutopilotInput(vehicleState, activeTrack);
+      const stepRes = stepVehicle(vehicleState, input, activeTrack, env.weather, dt);
       vehicleState = stepRes.state;
     }
 
@@ -768,6 +939,14 @@ export function createDrivingGameEngine(
 
     syncVehicleTransform(vehicleState, smoothedFrameSway);
     _carPos.set(vehicleState.x, vehicleVisualY, vehicleState.z);
+    pelotonMesh.update(
+      pelotonRiders,
+      currentDraft,
+      _carPos,
+      vehicleState.heading,
+      elapsedSeconds,
+      renderer.shadowMap.enabled
+    );
 
     // Update atmosphere lights, distance-based atmospheric fog shader & tone mapping
     renderer.toneMappingExposure = atmo.exposure;
@@ -840,41 +1019,25 @@ export function createDrivingGameEngine(
     // Sky & clouds update is synced right after camera orientation so shooting stars align cleanly ahead
 
     // --- Camera Choreography ---
-    if (phase === 'title') {
-      // Live World Scenic Valley Flyover: smoothly orbits/spins around the auto-riding cyclist
-      // inside the lane corridor while remaining strictly upright at every heading around the 360° loop!
-      _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
-      _rightVec.set(-_forwardVec.z, 0, _forwardVec.x);
-
-      const orbitAngle = 0.44 + elapsedSeconds * 0.24;
-      const alongRoad = -Math.cos(orbitAngle) * 5.2;
-      const acrossRoad = Math.sin(orbitAngle) * 3.15;
-      const bobY = Math.sin(elapsedSeconds * 0.42) * 0.26;
-
-      _camTargetPos.set(
-        vehicleState.x + _forwardVec.x * alongRoad + _rightVec.x * acrossRoad,
-        vehicleVisualY + 2.25 + bobY,
-        vehicleState.z + _forwardVec.z * alongRoad + _rightVec.z * acrossRoad
+    if (phase === 'title' || cameraMode === 'showcase') {
+      // Live World Scenic Valley Flyover (Title Screen & in-game Showcase camera):
+      // smoothly orbits around the cyclist while staying strictly upright at every heading!
+      const showcasePose = computeShowcaseCameraPose(
+        vehicleState.x,
+        vehicleVisualY,
+        vehicleState.z,
+        vehicleState.heading,
+        elapsedSeconds
       );
+      _camTargetPos.set(showcasePose.posX, showcasePose.posY, showcasePose.posZ);
+      _camLookAt.set(showcasePose.lookX, showcasePose.lookY, showcasePose.lookZ);
 
-      // When behind the cyclist, look further ahead down the sunlit valley lane;
-      // when sweeping around the sides and front, frame the cyclist heroically.
-      const behindBlend = Math.max(0, Math.cos(orbitAngle));
-      const lookAhead = 1.6 + behindBlend * behindBlend * 17.5;
-      const lookSide = Math.sin(orbitAngle) * 0.22;
-      const lookHeight = 1.26 + behindBlend * 0.28;
-      _camLookAt.set(
-        vehicleState.x + _forwardVec.x * lookAhead + _rightVec.x * lookSide,
-        vehicleVisualY + lookHeight,
-        vehicleState.z + _forwardVec.z * lookAhead + _rightVec.z * lookSide
-      );
-
-      const titleTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
+      const showcaseTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
       if (!cameraInitialized) {
-        camera.fov = titleTargetFov;
+        camera.fov = showcaseTargetFov;
         camera.updateProjectionMatrix();
-      } else if (Math.abs(titleTargetFov - camera.fov) > 0.002) {
-        camera.fov += (titleTargetFov - camera.fov) * (1 - Math.exp(-9 * dt));
+      } else if (Math.abs(showcaseTargetFov - camera.fov) > 0.002) {
+        camera.fov += (showcaseTargetFov - camera.fov) * (1 - Math.exp(-9 * dt));
         camera.updateProjectionMatrix();
       }
 
@@ -889,6 +1052,28 @@ export function createDrivingGameEngine(
         _camCurrentLook.lerp(_camLookAt, kLook);
       }
       // Keep camera.up strictly world +Y and never overwrite Euler rotation.z (which flips upside-down facing +Z!)
+      camera.up.set(0, 1, 0);
+      camera.position.copy(_camCurrentPos);
+      camera.lookAt(_camCurrentLook);
+    } else if (cameraMode === 'orbit') {
+      // Free Orbit Camera: mouse/touch drag rotates 360° around cyclist, wheel/pinch zooms in & out
+      orbitState = stepOrbitCameraState(orbitState, dt);
+      const orbitPose = computeOrbitCameraPose(
+        vehicleState.x,
+        vehicleVisualY,
+        vehicleState.z,
+        vehicleState.heading,
+        orbitState,
+        activeTrack.groundHeightAt
+      );
+      const orbitTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
+      if (Math.abs(orbitTargetFov - camera.fov) > 0.002) {
+        camera.fov += (orbitTargetFov - camera.fov) * (1 - Math.exp(-8 * dt));
+        camera.updateProjectionMatrix();
+      }
+
+      _camCurrentPos.set(orbitPose.posX, orbitPose.posY, orbitPose.posZ);
+      _camCurrentLook.set(orbitPose.lookX, orbitPose.lookY, orbitPose.lookZ);
       camera.up.set(0, 1, 0);
       camera.position.copy(_camCurrentPos);
       camera.lookAt(_camCurrentLook);
@@ -931,6 +1116,7 @@ export function createDrivingGameEngine(
           _camTargetPos.z + _forwardVec.z * lookAheadDist + _rightVec.z * turnLookShift
         );
 
+        camera.up.set(0, 1, 0);
         camera.position.copy(_camTargetPos);
         camera.lookAt(_camLookAt);
         // Subtle natural banking roll into turns + speed/cadence micro-roll
@@ -956,6 +1142,7 @@ export function createDrivingGameEngine(
         const dampLook = 1 - Math.exp(-10 * dt);
         _camCurrentPos.lerp(_camTargetPos, dampPos);
         _camCurrentLook.lerp(_camLookAt, dampLook);
+        camera.up.set(0, 1, 0);
         camera.position.copy(_camCurrentPos);
         camera.lookAt(_camCurrentLook);
         camera.rotateZ(-shakeRoll);
@@ -1036,6 +1223,7 @@ export function createDrivingGameEngine(
       _bikeLightPos,
       _bikeLightDir
     );
+    ambientLife.update(elapsedSeconds, phase === 'paused' ? 0 : dt, atmo);
     if (measurePerf) {
       const now = performance.now();
       cpuFloraMs = now - tMark;
@@ -1127,6 +1315,8 @@ export function createDrivingGameEngine(
 
     if (isSoftwareGl) {
       afterDraw(tick);
+    } else if (advancedGraphics.uncappedFps && !document.hidden && phase !== 'paused') {
+      frameId = window.setTimeout(tick, 0);
     } else {
       frameId = requestAnimationFrame(tick);
     }
@@ -1148,6 +1338,10 @@ export function createDrivingGameEngine(
       if (nextPhase === 'title' && prevPhase !== 'title') {
         cameraInitialized = false;
       }
+      if (nextPhase !== 'playing') {
+        activeOrbitPointers.clear();
+      }
+      syncOrbitCursor();
       if (nextPhase === 'playing') {
         clearInputs();
         if (prevPhase === 'title') {
@@ -1173,18 +1367,80 @@ export function createDrivingGameEngine(
       const lightOn = env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
       callbacks.onHudUpdate(computeHudSnapshot(lightOn));
     },
+    setTrack: (nextTrack: TrackData) => {
+      activeTrack = nextTrack;
+      skyWeather.setBiome(activeTrack.biome);
+      skyWeather.invalidateCloudHistory();
+
+      // Dispose & rebuild world flora, ambient life, and AI peloton cleanly without tearing down WebGL
+      scene.remove(worldFlora.group);
+      worldFlora.dispose();
+      worldFlora = createWorldFloraSystem(activeTrack, textures, currentGraphics);
+      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+      scene.add(worldFlora.group);
+
+      scene.remove(ambientLife.group);
+      ambientLife.dispose();
+      ambientLife = createAmbientLifeSystem(activeTrack, textures, currentGraphics);
+      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+      scene.add(ambientLife.group);
+
+      scene.remove(pelotonMesh.group);
+      pelotonMesh.dispose();
+      pelotonRiders = createInitialPeloton(activeTrack);
+      pelotonMesh = createPelotonMeshSystem(pelotonRiders, renderer.shadowMap.enabled);
+      applyDistanceFogToObject(pelotonMesh.group, distanceFogUniforms);
+      scene.add(pelotonMesh.group);
+
+      audio.setTreeAnchors(worldFlora.treeAnchors);
+      applyPerfTogglesToScene();
+
+      vehicleState = createInitialVehicleState(activeTrack);
+      currentDraft = {
+        draftStrength: 0,
+        targetRiderId: null,
+        targetRiderName: null,
+        targetIndex: -1,
+        distanceMeters: Infinity,
+      };
+      syncVehicleTransform(vehicleState);
+      _carPos.set(vehicleState.x, vehicleVisualY, vehicleState.z);
+      pelotonMesh.update(
+        pelotonRiders,
+        currentDraft,
+        _carPos,
+        vehicleState.heading,
+        elapsedSeconds,
+        renderer.shadowMap.enabled
+      );
+      tireSpray.reset();
+      cameraInitialized = false;
+      forceShadowRefresh = true;
+      clearInputs();
+
+      const atmo = computeAtmosphere(env.timeOfDay, env.weather, lightningFlash);
+      const lightOn = env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
+      callbacks.onHudUpdate(computeHudSnapshot(lightOn));
+    },
     setGraphicsQuality: (nextQuality: GraphicsQuality) => {
       if (nextQuality === currentGraphics.quality) return;
       const nextCfg = getGraphicsConfig(nextQuality);
       currentGraphics = nextCfg;
       applyRendererGraphics(nextCfg);
 
-      // Rebuild flora & Cotswolds walls cleanly without resetting cyclist or WebGL canvas
+      // Rebuild flora, ambient life & Cotswolds walls cleanly without resetting cyclist or WebGL canvas
       scene.remove(worldFlora.group);
       worldFlora.dispose();
-      worldFlora = createWorldFloraSystem(track, textures, nextCfg);
+      worldFlora = createWorldFloraSystem(activeTrack, textures, nextCfg);
       applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
       scene.add(worldFlora.group);
+
+      scene.remove(ambientLife.group);
+      ambientLife.dispose();
+      ambientLife = createAmbientLifeSystem(activeTrack, textures, nextCfg);
+      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+      scene.add(ambientLife.group);
+
       audio.setTreeAnchors(worldFlora.treeAnchors);
       applyPerfTogglesToScene();
     },
@@ -1205,18 +1461,42 @@ export function createDrivingGameEngine(
         skyWeather.invalidateCloudHistory();
       }
       cameraMode = mode;
+      activeOrbitPointers.clear();
+      syncOrbitCursor();
       if (mode === 'chase') {
         _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
         _camCurrentPos.set(
           vehicleState.x - _forwardVec.x * 3.85,
-          vehicleState.y + 1.95,
+          vehicleVisualY + 1.95,
           vehicleState.z - _forwardVec.z * 3.85
         );
         _camCurrentLook.set(
           vehicleState.x + _forwardVec.x * 12,
-          vehicleState.y + 1.15,
+          vehicleVisualY + 1.15,
           vehicleState.z + _forwardVec.z * 12
         );
+      } else if (mode === 'showcase') {
+        const pose = computeShowcaseCameraPose(
+          vehicleState.x,
+          vehicleVisualY,
+          vehicleState.z,
+          vehicleState.heading,
+          elapsedSeconds
+        );
+        _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
+        _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
+        cameraInitialized = true;
+      } else if (mode === 'orbit') {
+        const pose = computeOrbitCameraPose(
+          vehicleState.x,
+          vehicleVisualY,
+          vehicleState.z,
+          vehicleState.heading,
+          orbitState,
+          activeTrack.groundHeightAt
+        );
+        _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
+        _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
       }
     },
     setMuted: (muted: boolean) => {
@@ -1224,10 +1504,18 @@ export function createDrivingGameEngine(
     },
     resetVehicle: (fullLapReset = false) => {
       if (fullLapReset) {
-        vehicleState = createInitialVehicleState(track);
+        vehicleState = createInitialVehicleState(activeTrack);
+        pelotonRiders = createInitialPeloton(activeTrack);
+        currentDraft = {
+          draftStrength: 0,
+          targetRiderId: null,
+          targetRiderName: null,
+          targetIndex: -1,
+          distanceMeters: Infinity,
+        };
       } else {
         // Recover neatly onto the nearest road centerline facing forward
-        const road = track.queryRoad(vehicleState.x, vehicleState.z);
+        const road = activeTrack.queryRoad(vehicleState.x, vehicleState.z);
         vehicleState = {
           ...vehicleState,
           x: road.centerX,
@@ -1301,6 +1589,13 @@ export function createDrivingGameEngine(
       window.removeEventListener('blur', clearInputs);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('resize', handleResize);
+      renderer.domElement.removeEventListener('pointerdown', onOrbitPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onOrbitPointerMove);
+      renderer.domElement.removeEventListener('pointerup', onOrbitPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onOrbitPointerUp);
+      renderer.domElement.removeEventListener('wheel', onOrbitWheel);
+      renderer.domElement.removeEventListener('dblclick', onOrbitDoubleClick);
+      renderer.domElement.removeEventListener('contextmenu', onOrbitContextMenu);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       resizeObserver.disconnect();
       audio.dispose();
@@ -1308,6 +1603,8 @@ export function createDrivingGameEngine(
       tireSpray.dispose();
       sunFlare.dispose();
       worldFlora.dispose();
+      ambientLife.dispose();
+      pelotonMesh.dispose();
       vehicleRig.dispose();
       textures.dispose();
       envTex.dispose();

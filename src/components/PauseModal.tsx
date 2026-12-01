@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import { Settings } from 'lucide-react';
+import { BIOME_CATALOG, ROUTE_IDS } from '../game/biomes';
 import { GRAPHICS_PRESETS } from '../game/graphics';
-import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot } from '../game/types';
+import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot, RouteId } from '../game/types';
 import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface PauseModalProps {
   hud: HudSnapshot;
+  routeId: RouteId;
   graphicsQuality: GraphicsQuality;
   advancedGraphics: AdvancedGraphicsSettings;
+  onChangeRoute: (routeId: RouteId) => void;
   onChangeGraphics: (quality: GraphicsQuality) => void;
   onChangeAdvancedGraphics: (patch: Partial<AdvancedGraphicsSettings>) => void;
   onOpenPerfAnalyzer: () => void;
@@ -38,8 +41,10 @@ function formatClock(sec: number): string {
 
 export const PauseModal: React.FC<PauseModalProps> = ({
   hud,
+  routeId,
   graphicsQuality,
   advancedGraphics,
+  onChangeRoute,
   onChangeGraphics,
   onChangeAdvancedGraphics,
   onOpenPerfAnalyzer,
@@ -48,6 +53,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onBackToTitle,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const activeBiome = BIOME_CATALOG[routeId];
 
   return (
     <div
@@ -98,6 +104,51 @@ export const PauseModal: React.FC<PauseModalProps> = ({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+          {/* Selectable Circuit / Biome */}
+          <div className="mt-3 pb-2.5 border-b border-[rgba(246,243,232,0.12)]">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                ROUTE &amp; BIOME
+              </span>
+              <span className="text-[11px] font-semibold text-[#e9b44c]">
+                {activeBiome.name}
+              </span>
+            </div>
+            <div
+              data-testid="pause-route-selector"
+              className="grid grid-cols-4 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
+              role="group"
+              aria-label="Route and Biome"
+            >
+              {ROUTE_IDS.map((id) => {
+                const active = routeId === id;
+                const biome = BIOME_CATALOG[id];
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`pause-route-${id}`}
+                    aria-pressed={active}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onChangeRoute(id);
+                    }}
+                    className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#e9b44c] text-[#16221b]'
+                        : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
+                    }`}
+                  >
+                    {biome.shortName}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-1.5 text-center text-[11px] text-[#9db0a2]">
+              {activeBiome.subtitle}
+            </p>
+          </div>
+
           {/* Graphics Quality Preset + Square Cog for Advanced Graphics Settings */}
           <div className={`mt-3 ${showAdvanced ? 'pb-3 border-b border-[rgba(246,243,232,0.12)]' : 'pb-1'}`}>
             <div className="flex items-center justify-between mb-1.5">

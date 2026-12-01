@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { formatTimeOfDay, getTimeLabel } from '../game/atmosphere';
+import { CAMERA_MODE_OPTIONS, getCameraModeLabel } from '../game/cameraModel';
 import type { TrackData } from '../game/track';
 import type {
   CameraMode,
@@ -21,7 +22,7 @@ interface DrivingHudProps {
   onUpdateEnv: (patch: Partial<EnvironmentSettings>) => void;
   onToggleDock: () => void;
   onToggleGraph: () => void;
-  onCycleCamera: () => void;
+  onSelectCamera: (mode: CameraMode) => void;
   onToggleMute: () => void;
   onResetToRoad: () => void;
   onPause: () => void;
@@ -62,11 +63,36 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
   onUpdateEnv,
   onToggleDock,
   onToggleGraph,
-  onCycleCamera,
+  onSelectCamera,
   onToggleMute,
   onResetToRoad,
   onPause,
 }) => {
+  const [cameraMenuOpen, setCameraMenuOpen] = useState(false);
+  const cameraSelectorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!cameraMenuOpen) return;
+    function onPointerDown(e: PointerEvent) {
+      if (
+        cameraSelectorRef.current &&
+        !cameraSelectorRef.current.contains(e.target as Node)
+      ) {
+        setCameraMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.code === 'Escape') {
+        setCameraMenuOpen(false);
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cameraMenuOpen]);
   // Precompute SVG minimap path from actual closed-loop track geometry
   const minimapData = useMemo(() => {
     const pad = 16;
@@ -100,96 +126,91 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
   const playerArrowDeg = 180 - (hud.playerHeading * 180) / Math.PI;
   const nextCpMapPos = minimapData.checkpoints[hud.nextCheckpointIndex];
 
-  const cameraLabel =
-    cameraMode === 'cockpit' ? 'Rider' : cameraMode === 'hood' ? 'Shoulder' : 'Chase';
+  const cameraLabel = getCameraModeLabel(cameraMode);
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none">
-      {/* Top-Left Compact Touring Telemetry Cluster */}
-      <div
-        data-testid="telemetry-cluster"
-        className="fixed top-4 left-4 sm:top-5 sm:left-5 pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-3 text-[#f6f3e8] hud-enter-top-left"
-      >
-        <div className="flex items-baseline gap-4">
-          <div className="flex items-baseline gap-1.5">
-            <span
-              data-testid="speed-value"
-              className="font-mono-num text-3xl sm:text-4xl font-bold leading-none text-[#f6f3e8]"
-            >
-              {hud.speedKmh}
-            </span>
-            <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
-              KM/H
-            </span>
-          </div>
-
-          <div className="h-7 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
-
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
-              GEAR
-            </span>
-            <span
-              data-testid="gear-value"
-              className="font-mono-num text-xl font-bold leading-none text-[#e9b44c]"
-            >
-              {hud.gear}
-            </span>
-            <span className="font-mono-num text-[11px] font-medium text-[#8ba090]">
-              /22
-            </span>
-          </div>
-        </div>
-
-        {/* Unboxed metadata line with typographic separators (no static pills) */}
-        <div className="mt-2 flex items-center gap-2 text-xs text-[#ced8cf] whitespace-nowrap">
-          <span className="font-mono-num">Lap {hud.lap}</span>
-          <span aria-hidden="true" className="text-[#7e9183]">·</span>
-          <span className="font-mono-num">{formatLapClock(hud.lapTime)}</span>
-          <span aria-hidden="true" className="text-[#7e9183]">·</span>
-          <span data-testid="distance-value" className="font-mono-num">
-            {hud.distanceKm.toFixed(1)} km
-          </span>
-          <span aria-hidden="true" className="text-[#7e9183]">·</span>
-          <span className="text-[#e9b44c] font-medium">{hud.zoneName}</span>
-        </div>
-      </div>
-
-      {/* Transient Checkpoint / Lap Banner */}
-      {hud.recentCheckpointName && (
-        <div className="fixed top-6 left-1/2 -translate-x-1/2 px-5 py-2 rounded-lg bg-[rgba(20,31,25,0.9)] border border-[#e9b44c] text-[#f6f3e8] shadow-[0_6px_18px_rgba(8,14,10,0.45)] text-sm font-semibold tracking-wide whitespace-nowrap">
-          {hud.recentCheckpointName}
-        </div>
-      )}
-
-      {/* Top-Right Compact Mute Button */}
-      <div className="fixed top-4 right-4 sm:top-5 sm:right-5 pointer-events-auto flex items-center gap-2 hud-enter-top-right">
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-          title={muted ? 'Unmute [M]' : 'Mute [M]'}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onToggleMute();
-          }}
-          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+      {/* Top-Center Compact Touring Telemetry Cluster + Transient Checkpoint Banner */}
+      <div className="fixed top-4 sm:top-5 inset-x-0 mx-auto w-fit max-w-[calc(100vw-2rem)] pointer-events-none flex flex-col items-center gap-2">
+        <div
+          data-testid="telemetry-cluster"
+          className="pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-3 text-[#f6f3e8] hud-enter-top-center"
         >
-          {muted ? (
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
-              <path d="M22 9l-6 6M16 9l6 6" strokeLinecap="round" />
-            </svg>
-          ) : (
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
-              <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" strokeLinecap="round" />
-            </svg>
-          )}
-        </button>
+          <div className="flex items-baseline justify-center gap-4">
+            <div className="flex items-baseline gap-1.5">
+              <span
+                data-testid="speed-value"
+                className="font-mono-num text-3xl sm:text-4xl font-bold leading-none text-[#f6f3e8]"
+              >
+                {hud.speedKmh}
+              </span>
+              <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
+                KM/H
+              </span>
+            </div>
+
+            <div className="h-7 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
+
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
+                GEAR
+              </span>
+              <span
+                data-testid="gear-value"
+                className="font-mono-num text-xl font-bold leading-none text-[#e9b44c]"
+              >
+                {hud.gear}
+              </span>
+              <span className="font-mono-num text-[11px] font-medium text-[#8ba090]">
+                /22
+              </span>
+            </div>
+          </div>
+
+          {/* Unboxed metadata line with typographic separators (no static pills) */}
+          <div className="mt-2 flex items-center justify-center gap-2 text-xs text-[#ced8cf] whitespace-nowrap">
+            <span className="font-mono-num">Lap {hud.lap}</span>
+            <span aria-hidden="true" className="text-[#7e9183]">·</span>
+            <span className="font-mono-num">{formatLapClock(hud.lapTime)}</span>
+            <span aria-hidden="true" className="text-[#7e9183]">·</span>
+            <span data-testid="distance-value" className="font-mono-num">
+              {hud.distanceKm.toFixed(1)} km
+            </span>
+            <span aria-hidden="true" className="text-[#7e9183]">·</span>
+            <span className="text-[#e9b44c] font-medium">{hud.zoneName}</span>
+          </div>
+        </div>
+
+        {/* Active Slipstream Drafting Indicator (positioned cleanly beneath centered speed box) */}
+        {hud.draftStrength > 0.1 && hud.draftTargetName && (
+          <div
+            data-testid="slipstream-meter"
+            className="px-3.5 py-1.5 rounded-lg bg-[rgba(16,28,26,0.92)] border border-[#38d3ff] text-[#f6f3e8] shadow-[0_6px_18px_rgba(8,14,10,0.45)] flex items-center gap-2.5 whitespace-nowrap"
+          >
+            <span className="text-[11px] font-bold tracking-wider uppercase text-[#7fe6ff]">
+              SLIPSTREAM
+            </span>
+            <div className="w-20 h-1.5 rounded-full bg-[rgba(246,243,232,0.16)] overflow-hidden">
+              <div
+                className="h-full bg-[#38d3ff] transition-[width] duration-100"
+                style={{ width: `${Math.round(Math.min(1, hud.draftStrength) * 100)}%` }}
+              />
+            </div>
+            <span className="text-[11px] font-medium text-[#d5e4de]">
+              {hud.draftTargetName}
+            </span>
+          </div>
+        )}
+
+        {/* Transient Checkpoint / Lap Banner (positioned directly beneath centered speed box) */}
+        {hud.recentCheckpointName && (
+          <div className="px-5 py-2 rounded-lg bg-[rgba(20,31,25,0.9)] border border-[#e9b44c] text-[#f6f3e8] shadow-[0_6px_18px_rgba(8,14,10,0.45)] text-sm font-semibold tracking-wide whitespace-nowrap">
+            {hud.recentCheckpointName}
+          </div>
+        )}
       </div>
 
-      {/* Bottom-Left Reset & Pause Controls */}
+      {/* Bottom-Left Reset, Pause & Mute Controls */}
       <div
         data-testid="bottom-left-controls"
         className="fixed bottom-4 left-4 sm:bottom-5 sm:left-5 pointer-events-auto flex items-center gap-2 hud-enter-bottom-left"
@@ -227,14 +248,140 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
             <rect x="14" y="5" width="4" height="14" rx="1" />
           </svg>
         </button>
+
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="mute-button"
+          aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+          title={muted ? 'Unmute [M]' : 'Mute [M]'}
+          onClick={(e) => {
+            e.currentTarget.blur();
+            onToggleMute();
+          }}
+          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+        >
+          {muted ? (
+            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
+              <path d="M22 9l-6 6M16 9l6 6" strokeLinecap="round" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
+              <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" strokeLinecap="round" />
+            </svg>
+          )}
+        </button>
       </div>
 
-      {/* Bottom-Right Valley Loop Minimap + Camera Position Switcher */}
+      {/* Bottom-Right Camera Select (Above) + Valley Loop Minimap (Below) */}
       <div
         data-testid="bottom-right-controls"
         className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 flex flex-col items-end gap-2 hud-enter-bottom-right"
       >
         <div
+          ref={cameraSelectorRef}
+          data-testid="camera-selector"
+          className="relative pointer-events-auto flex flex-col items-end gap-1.5"
+        >
+          {cameraMode === 'orbit' && !cameraMenuOpen && (
+            <div
+              data-testid="orbit-hint"
+              className="pointer-events-none px-2.5 py-1 rounded-md bg-[rgba(20,31,25,0.84)] border border-[rgba(233,180,76,0.35)] text-[11px] font-medium text-[#e9dfc5] shadow-[0_4px_12px_rgba(8,14,10,0.34)] whitespace-nowrap"
+            >
+              Drag to orbit · Scroll to zoom
+            </div>
+          )}
+
+          {cameraMenuOpen && (
+            <div
+              data-testid="camera-menu"
+              role="menu"
+              aria-label="Camera views"
+              className="absolute bottom-full right-0 mb-2 w-52 rounded-xl bg-[rgba(20,31,25,0.96)] border border-[rgba(246,243,232,0.22)] shadow-[0_12px_28px_rgba(8,14,10,0.55)] p-1.5 flex flex-col gap-0.5"
+            >
+              {CAMERA_MODE_OPTIONS.map((option) => {
+                const active = cameraMode === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    aria-label={`${option.label} camera`}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSelectCamera(option.id);
+                      setCameraMenuOpen(false);
+                    }}
+                    className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                      active
+                        ? 'bg-[#e9b44c] text-[#16221b]'
+                        : 'text-[#e8efe9] hover:bg-[rgba(246,243,232,0.1)]'
+                    }`}
+                  >
+                    <div className="flex flex-col leading-tight">
+                      <span className="text-xs font-semibold">{option.label}</span>
+                      <span
+                        className={`text-[10px] ${
+                          active ? 'text-[#24362c]' : 'text-[#a5b5a8]'
+                        }`}
+                      >
+                        {option.description}
+                      </span>
+                    </div>
+                    {active && (
+                      <span className="text-xs font-bold" aria-hidden="true">
+                        ✓
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="camera-button"
+            aria-haspopup="menu"
+            aria-expanded={cameraMenuOpen}
+            aria-label={`Select camera view (currently ${cameraLabel})`}
+            title={`Camera: ${cameraLabel} (click to choose, [C] to cycle)`}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setCameraMenuOpen((prev) => !prev);
+            }}
+            className={`h-10 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
+              cameraMenuOpen
+                ? 'bg-[rgba(32,49,39,0.96)] border-[#e9b44c] text-[#e9b44c]'
+                : 'bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border-[rgba(246,243,232,0.18)] text-[#f6f3e8]'
+            }`}
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M4 8h3l2-2h6l2 2h3v10H4V8z" strokeLinejoin="round" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            <span>{cameraLabel}</span>
+            <svg
+              viewBox="0 0 20 20"
+              className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                cameraMenuOpen ? 'rotate-180' : ''
+              }`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden="true"
+            >
+              <path d="M6 12l4-4 4 4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div
+          data-testid="minimap"
           className="hidden md:block rounded-xl bg-[rgba(20,31,25,0.84)] border border-[rgba(246,243,232,0.16)] p-2 shadow-[0_6px_18px_rgba(8,14,10,0.38)]"
           aria-hidden="true"
         >
@@ -263,30 +410,25 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
                 strokeWidth="1.5"
               />
             )}
+            {hud.pelotonDots.map((dot, idx) => {
+              const p = minimapData.toMap(dot.x, dot.z);
+              return (
+                <circle
+                  key={idx}
+                  cx={p.mx}
+                  cy={p.my}
+                  r="2.9"
+                  fill={dot.color}
+                  stroke="#101a14"
+                  strokeWidth="1.1"
+                />
+              );
+            })}
             <g transform={`translate(${playerMapPos.mx.toFixed(1)}, ${playerMapPos.my.toFixed(1)}) rotate(${playerArrowDeg.toFixed(1)})`}>
               <polygon points="0,-6.5 4.8,5.5 0,2.8 -4.8,5.5" fill="#4fc3ff" stroke="#101a14" strokeWidth="1.3" />
             </g>
           </svg>
         </div>
-
-        <button
-          type="button"
-          tabIndex={-1}
-          data-testid="camera-button"
-          aria-label={`Switch camera view (currently ${cameraLabel})`}
-          title={`Camera: ${cameraLabel} [C]`}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onCycleCamera();
-          }}
-          className="pointer-events-auto h-10 px-3 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
-        >
-          <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M4 8h3l2-2h6l2 2h3v10H4V8z" strokeLinejoin="round" />
-            <circle cx="12" cy="13" r="3" />
-          </svg>
-          <span>{cameraLabel}</span>
-        </button>
       </div>
 
       {/* Bottom-Center Flush Collapsible Dock: Time & Weather + Graph Tabs (Zero bottom padding when hidden) */}

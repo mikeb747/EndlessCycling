@@ -92,8 +92,14 @@ export function computeBikeSwayAndCameraShake(
   const frameSwayRoll = clamp(pedalFrameSway + coastMicroSway, -0.075, 0.075);
 
   // 2. Speed-Scaled Camera Shake (road chatter + aero buffeting + cadence pulse + trauma + off-road)
-  const modeScale =
-    input.cameraMode === 'cockpit' ? 1.0 : input.cameraMode === 'hood' ? 0.68 : 0.36;
+  const isCinematicOrOrbit = input.cameraMode === 'showcase' || input.cameraMode === 'orbit';
+  const modeScale = isCinematicOrOrbit
+    ? 0
+    : input.cameraMode === 'cockpit'
+      ? 1.0
+      : input.cameraMode === 'hood'
+        ? 0.68
+        : 0.36;
 
   // Multi-frequency tarmac micro-vibration that ramps cleanly with speed^1.55
   const t = input.elapsed;
@@ -113,8 +119,8 @@ export function computeBikeSwayAndCameraShake(
   const traumaSq = traumaAmt * traumaAmt;
   const offRoadAmp = !input.onRoad && absSpeed > 1.4 ? (0.011 + 0.016 * speedIntensity) * modeScale : 0;
 
-  const traumaX = Math.sin(t * 43.0) * traumaSq * 0.072;
-  const traumaY = Math.cos(t * 51.0) * traumaSq * 0.054;
+  const traumaX = isCinematicOrOrbit ? 0 : Math.sin(t * 43.0) * traumaSq * 0.072;
+  const traumaY = isCinematicOrOrbit ? 0 : Math.cos(t * 51.0) * traumaSq * 0.054;
   const rumbleX = Math.sin(t * 31.0) * offRoadAmp;
   const rumbleY = Math.cos(t * 37.0) * offRoadAmp * 1.1;
 
@@ -123,9 +129,13 @@ export function computeBikeSwayAndCameraShake(
 
   // Subtle camera roll coupling: slight fraction of bike sway + high-speed vibration roll
   const rollBuzz = Math.sin(t * 19.4 + 0.8) * speedIntensity * 0.0065 * modeScale;
-  const swayRollCoupling =
-    frameSwayRoll * (input.cameraMode === 'cockpit' ? 0.38 : input.cameraMode === 'hood' ? 0.16 : 0.05);
-  const camShakeRoll = clamp(swayRollCoupling + rollBuzz + Math.sin(t * 39) * traumaSq * 0.025, -0.055, 0.055);
+  const swayRollCoupling = isCinematicOrOrbit
+    ? 0
+    : frameSwayRoll *
+      (input.cameraMode === 'cockpit' ? 0.38 : input.cameraMode === 'hood' ? 0.16 : 0.05);
+  const camShakeRoll = isCinematicOrOrbit
+    ? 0
+    : clamp(swayRollCoupling + rollBuzz + Math.sin(t * 39) * traumaSq * 0.025, -0.055, 0.055);
 
   return {
     frameSwayRoll,

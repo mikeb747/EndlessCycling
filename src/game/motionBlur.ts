@@ -91,7 +91,12 @@ export function computeMotionBlurParams(
     cameraMode === 'cockpit' ? 0.56 : cameraMode === 'hood' ? 0.53 : 0.50;
   const intensityScale = clampMotionBlurIntensity(intensityPercent) / 100;
 
-  if (phase === 'title' || intensityScale <= 0) {
+  if (
+    phase === 'title' ||
+    cameraMode === 'showcase' ||
+    cameraMode === 'orbit' ||
+    intensityScale <= 0
+  ) {
     return {
       strength: 0,
       centerX: 0.5,

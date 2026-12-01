@@ -197,3 +197,19 @@ test('bikeModel defaults to classic and normalizes valid and invalid payloads sa
   const invalid = normalizeAdvancedGraphics({ bikeModel: 'unknown' });
   assert.equal(invalid.bikeModel, 'classic');
 });
+
+test('uncappedFps defaults to true and Showcase/Free Orbit cameras use stable inspection FoV', () => {
+  const defaults = normalizeAdvancedGraphics(null);
+  assert.equal(defaults.uncappedFps, true);
+
+  const vsync = normalizeAdvancedGraphics({ uncappedFps: false });
+  assert.equal(vsync.uncappedFps, false);
+
+  const showcasePlaying = computeCameraTargetFov(DEFAULT_FOV, 'showcase', 'playing', 1);
+  const titleDefault = computeCameraTargetFov(DEFAULT_FOV, 'cockpit', 'title', 0);
+  assert.equal(showcasePlaying, titleDefault);
+
+  const orbitIdle = computeCameraTargetFov(DEFAULT_FOV, 'orbit', 'playing', 0);
+  const orbitFast = computeCameraTargetFov(DEFAULT_FOV, 'orbit', 'playing', 1);
+  assert.equal(orbitIdle, orbitFast);
+});

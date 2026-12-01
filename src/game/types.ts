@@ -2,9 +2,11 @@ export type GamePhase = 'title' | 'playing' | 'paused';
 
 export type WeatherMode = 'sunny' | 'clear' | 'cloudy' | 'rain' | 'fog' | 'storm';
 
-export type CameraMode = 'cockpit' | 'hood' | 'chase';
+export type CameraMode = 'cockpit' | 'hood' | 'chase' | 'showcase' | 'orbit';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export type RouteId = 'dales' | 'coastal' | 'highland' | 'autumn';
 
 export type RiderModelType = 'classic' | 'detailed';
 
@@ -46,6 +48,8 @@ export interface AdvancedGraphicsSettings {
   particles: boolean;
   /** Whether the real-time FPS counter overlay is displayed (default true) */
   fpsOverlay: boolean;
+  /** Whether to bypass browser VSync (requestAnimationFrame) during active riding to unlock >144 FPS */
+  uncappedFps: boolean;
 }
 
 export interface EnvironmentSettings {
@@ -185,6 +189,12 @@ export interface VehicleState {
   trauma: number;
 }
 
+export interface PelotonMiniDot {
+  x: number;
+  z: number;
+  color: string;
+}
+
 export interface HudSnapshot {
   speedKmh: number;
   gear: string;
@@ -203,6 +213,12 @@ export interface HudSnapshot {
   playerHeading: number;
   nextCheckpointIndex: number;
   timeOfDay: number;
+  /** Active slipstream drafting intensity in [0, 1] when tucking behind an AI cyclist */
+  draftStrength: number;
+  /** Name of the AI cyclist currently providing a slipstream (null when not drafting) */
+  draftTargetName: string | null;
+  /** Compact world positions of AI peloton riders for the minimap */
+  pelotonDots: PelotonMiniDot[];
 }
 
 export interface RgbColor {

@@ -45,6 +45,7 @@ export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   bloomIntensity: DEFAULT_BLOOM_INTENSITY,
   particles: true,
   fpsOverlay: true,
+  uncappedFps: true,
 };
 
 export function isGraphicsQuality(value: unknown): value is GraphicsQuality {
@@ -98,6 +99,7 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
         : DEFAULT_BLOOM_INTENSITY,
     particles: typeof obj.particles === 'boolean' ? obj.particles : true,
     fpsOverlay: typeof obj.fpsOverlay === 'boolean' ? obj.fpsOverlay : true,
+    uncappedFps: typeof obj.uncappedFps === 'boolean' ? obj.uncappedFps : true,
   };
 }
 
@@ -114,8 +116,11 @@ export function computeCameraTargetFov(
 ): number {
   const clampedBase = clampFov(baseFov);
   const s = Math.max(0, Math.min(1, speedFrac));
-  if (phase === 'title') {
+  if (phase === 'title' || cameraMode === 'showcase') {
     return Math.max(42, Math.min(82, 54 + (clampedBase - DEFAULT_FOV) * 0.55));
+  }
+  if (cameraMode === 'orbit') {
+    return Math.max(44, Math.min(92, 56 + (clampedBase - DEFAULT_FOV) * 0.55));
   }
   if (cameraMode === 'cockpit') {
     return clampedBase + s * 7;

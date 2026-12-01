@@ -667,12 +667,13 @@ function buildTerrainMesh(
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
 
-  const colMeadow = new THREE.Color('#78c84b'); // Bright sunlit English meadow green
-  const colClover = new THREE.Color('#5fb23d'); // Rich emerald clover pasture
-  const colWheat = new THREE.Color('#d2c567'); // Warm golden hay/wheat patchwork
-  const colWoodland = new THREE.Color('#3f7d36'); // Deep forest floor moss green
-  const colFell = new THREE.Color('#477837'); // Rich dark hillside green
-  const colRock = new THREE.Color('#2f522b'); // Deep dark green upper hill crests
+  const palette = track.biome.palette;
+  const colMeadow = new THREE.Color(palette.meadow);
+  const colClover = new THREE.Color(palette.clover);
+  const colWheat = new THREE.Color(palette.wheat);
+  const colWoodland = new THREE.Color(palette.woodland);
+  const colFell = new THREE.Color(palette.fell);
+  const colRock = new THREE.Color(palette.rock);
   const temp = new THREE.Color();
 
   for (let i = 0; i < pos.count; i++) {
@@ -1336,9 +1337,13 @@ export function createWorldFloraSystem(
   roadDetailsGroup.add(roadPuddlesMesh);
   disposables.push(roadPuddleGeo, roadPuddleMat);
 
-  // Shared materials
+  // Shared materials (tinted cleanly to match active biome geology)
+  const biomePalette = track.biome.palette;
+  const biomeWaterLevel = track.biome.waterBody ? track.biome.waterBody.waterLevelY + 0.9 : -999;
+  const stoneTintColor = new THREE.Color(biomePalette.stoneWallTint);
+
   const stoneMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: stoneTintColor,
     map: textures.stoneMap,
     bumpMap: textures.stoneBump,
     bumpScale: 0.24 * bumpMul,
@@ -1347,7 +1352,7 @@ export function createWorldFloraSystem(
     metalness: 0.02,
   });
   const pierStoneMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: stoneTintColor,
     map: textures.stoneMap,
     bumpMap: textures.stoneBump,
     bumpScale: 0.22 * bumpMul,
@@ -1355,7 +1360,7 @@ export function createWorldFloraSystem(
     metalness: 0.02,
   });
   const copingStoneMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: stoneTintColor,
     map: textures.copingStoneMap,
     bumpMap: textures.copingStoneBump,
     bumpScale: 0.19 * bumpMul,
@@ -1923,26 +1928,23 @@ export function createWorldFloraSystem(
   }
 
   const trees: TreePlacement[] = [];
-  const treePalette = [
-    new THREE.Color('#3b8d34'),
-    new THREE.Color('#4aa23a'),
-    new THREE.Color('#327b2f'),
-    new THREE.Color('#57ab3d'),
-    new THREE.Color('#3a8436'),
-  ];
-  const crownBoost = new THREE.Color('#8cd647');
+  const treePalette = biomePalette.treeCanopies.map((hex) => new THREE.Color(hex));
+  const crownBoost = new THREE.Color(biomePalette.treeCrownBoost);
 
-  // 4a. Iconic roadside oaks framing the starting straight and scenic bends (like reference image 5 & 9!)
+  // 4a. Iconic roadside oaks framing the starting straight and scenic bends
+  const isCoastalRoute = track.routeId === 'coastal';
   for (let i = 0; i < track.points.length; i += 7) {
     const p = track.points[i];
     const side = hash2D(i, 77) < 0.54 ? -1 : 1;
     const offset = WALL_OFFSET + 3.4 + hash2D(i, 81) * 9.0;
     const tx = p.x + p.rx * side * offset;
     const tz = p.z + p.rz * side * offset;
+    if (isCoastalRoute && tx < 18) continue;
     const check = track.queryRoad(tx, tz);
     if (check.distance < WALL_OFFSET + 2.2) continue;
 
     const ty = track.groundHeightAt(tx, tz);
+    if (ty < biomeWaterLevel) continue;
     const patch = track.patchTypeAt(tx, tz);
     const baseCol = treePalette[Math.floor(hash2D(i, 99) * treePalette.length)].clone();
     const crownCol = baseCol.clone().lerp(crownBoost, 0.42);
@@ -1970,7 +1972,7 @@ export function createWorldFloraSystem(
     if (patch !== 'woodland' && hash2D(k, 229) > 0.42) continue;
 
     const ty = track.groundHeightAt(rx, rz);
-    if (ty > 42) continue;
+    if (ty > 42 || ty < biomeWaterLevel) continue;
 
     const baseCol = treePalette[Math.floor(hash2D(k, 233) * treePalette.length)].clone();
     if (patch === 'woodland') {
@@ -2009,8 +2011,8 @@ export function createWorldFloraSystem(
   const tallLowerTints: THREE.Color[] = [];
   const tallMidTints: THREE.Color[] = [];
   const tallTopTints: THREE.Color[] = [];
-  const tallCrownSunTint = new THREE.Color('#a4df58');
-  const tallSageTint = new THREE.Color('#5fb248');
+  const tallCrownSunTint = new THREE.Color(biomePalette.tallCrownSunTint);
+  const tallSageTint = new THREE.Color(biomePalette.tallSageTint);
 
   for (let i = 0; i < trees.length; i++) {
     const t = trees[i];
@@ -2327,10 +2329,12 @@ export function createWorldFloraSystem(
     }
 
     // 4c-2: Lower & mid inner flanks of the encircling distant fell mountain ring
+    const isOceanWest = track.biome.waterBody?.kind === 'ocean';
     for (let k = 0; k < 1800 && placements.length < targetCount; k++) {
       const ang = hash2D(k, 809) * Math.PI * 2;
       const rt = 0.14 + hash2D(k, 811) * 0.34;
       const sample = sampleMountainRingPoint(ang, rt);
+      if (isOceanWest && sample.x < 40) continue;
       if (sample.peakH < 14 || sample.y < 8) continue;
 
       const groveWave = Math.sin(ang * 9.0 + rt * 7.5) * 0.5 + 0.5;
@@ -2357,6 +2361,7 @@ export function createWorldFloraSystem(
       distantHillTreesInst.castShadow = false;
       distantHillTreesInst.receiveShadow = false;
       const hillTreeCol = new THREE.Color();
+      const [pinR, pinG, pinB] = biomePalette.distantPineTint;
       for (let i = 0; i < placements.length; i++) {
         const p = placements[i];
         dummy.position.set(p.x, p.y, p.z);
@@ -2364,9 +2369,9 @@ export function createWorldFloraSystem(
         dummy.scale.set(p.sx, p.sy, p.sx);
         dummy.updateMatrix();
         distantHillTreesInst.setMatrixAt(i, dummy.matrix);
-        // Subtle dark evergreen / woodland shade variation around neutral multiplier
+        // Biome-matched woodland shade variation around neutral multiplier
         const shade = 0.78 + p.tint * 0.34;
-        hillTreeCol.setRGB(shade * 0.9, shade, shade * 0.92);
+        hillTreeCol.setRGB(shade * pinR, shade * pinG, shade * pinB);
         distantHillTreesInst.setColorAt(i, hillTreeCol);
       }
       distantHillTreesInst.instanceMatrix.needsUpdate = true;
@@ -2425,28 +2430,41 @@ export function createWorldFloraSystem(
   disposables.push(bushGeo, bushMat);
 
   const bushCount = Math.round(240 * graphics.floraDensity);
-  const bushInst = new THREE.InstancedMesh(bushGeo, bushMat, bushCount);
-  bushInst.castShadow = graphics.bushCastShadow;
-  bushInst.receiveShadow = graphics.shadowsEnabled;
-  const bushCol = new THREE.Color();
+  const bushMatrices: THREE.Matrix4[] = [];
+  const bushColors: THREE.Color[] = [];
+  const [bushHMin, bushHMax] = biomePalette.bushHueRange;
+  const [bushLMin, bushLMax] = biomePalette.bushLightnessRange;
   for (let i = 0; i < bushCount; i++) {
     const pt = track.points[Math.floor(hash2D(i, 401) * track.points.length)];
     const side = hash2D(i, 409) < 0.5 ? -1 : 1;
-    // Always keep bushes cleanly behind the Cotswolds dry-stone wall line so they never clip through walls!
+    // Always keep bushes cleanly behind the dry-stone wall line and above water bodies
     const dist = WALL_OFFSET + 1.45 + hash2D(i, 419) * 6.5;
     const bx = pt.x + pt.rx * side * dist;
     const bz = pt.z + pt.rz * side * dist;
     const by = track.groundHeightAt(bx, bz);
+    if (by < biomeWaterLevel) continue;
     dummy.position.set(bx, by - 0.1, bz);
     dummy.rotation.set(0, hash2D(i, 421) * Math.PI * 2, 0);
     const sc = 0.72 + hash2D(i, 431) * 0.9;
     dummy.scale.set(sc, sc * 0.88, sc);
     dummy.updateMatrix();
-    bushInst.setMatrixAt(i, dummy.matrix);
-    // Rich English hawthorn & bramble greens matching the oak foliage
-    bushCol.setHSL(0.28 + hash2D(i, 433) * 0.045, 0.52, 0.28 + hash2D(i, 439) * 0.11);
-    bushInst.setColorAt(i, bushCol);
+    bushMatrices.push(dummy.matrix.clone());
+    const col = new THREE.Color();
+    col.setHSL(
+      bushHMin + hash2D(i, 433) * (bushHMax - bushHMin),
+      biomePalette.bushSaturation,
+      bushLMin + hash2D(i, 439) * (bushLMax - bushLMin)
+    );
+    bushColors.push(col);
   }
+  const bushInst = new THREE.InstancedMesh(bushGeo, bushMat, Math.max(1, bushMatrices.length));
+  bushInst.castShadow = graphics.bushCastShadow;
+  bushInst.receiveShadow = graphics.shadowsEnabled;
+  for (let i = 0; i < bushMatrices.length; i++) {
+    bushInst.setMatrixAt(i, bushMatrices[i]);
+    bushInst.setColorAt(i, bushColors[i]);
+  }
+  bushInst.count = bushMatrices.length;
   bushInst.instanceMatrix.needsUpdate = true;
   if (bushInst.instanceColor) bushInst.instanceColor.needsUpdate = true;
   bushInst.computeBoundingSphere();
@@ -2569,13 +2587,7 @@ export function createWorldFloraSystem(
 
   const flowerCount = Math.round(960 * graphics.floraDensity);
   const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
-  const flowerPalette = [
-    new THREE.Color('#fffef4'), // White meadow daisy
-    new THREE.Color('#fffef4'),
-    new THREE.Color('#ffd638'), // Golden buttercup
-    new THREE.Color('#f48fb6'), // Pink campion
-    new THREE.Color('#ffe56e'), // Soft primrose
-  ];
+  const flowerPalette = biomePalette.flowerPalette.map((hex) => new THREE.Color(hex));
   for (let i = 0; i < flowerCount; i++) {
     const pt = track.points[Math.floor((i / flowerCount) * track.points.length)];
     const side = i % 2 === 0 ? -1 : 1;
@@ -2600,42 +2612,47 @@ export function createWorldFloraSystem(
   flowerInst.computeBoundingSphere();
   grassAndFlowersGroup.add(flowerInst);
 
-  // 7. Golden Countryside Hay Bales scattered in open wheat fields (with rolled spirals on ends & twine/straw side lines)
-  const baleGeo = new THREE.CylinderGeometry(1.15, 1.15, 1.65, 18);
-  baleGeo.rotateZ(Math.PI / 2);
-  baleGeo.translate(0, 1.12, 0);
-  disposables.push(baleGeo);
+  // 7. Golden Countryside Hay Bales scattered in open wheat fields (biome-gated)
+  if (track.biome.hasHayBales) {
+    const baleGeo = new THREE.CylinderGeometry(1.15, 1.15, 1.65, 18);
+    baleGeo.rotateZ(Math.PI / 2);
+    baleGeo.translate(0, 1.12, 0);
+    disposables.push(baleGeo);
 
-  const baleMatrices: THREE.Matrix4[] = [];
-  for (let i = 0; i < 42; i++) {
-    const pt = track.points[Math.floor(hash2D(i, 701) * track.points.length)];
-    const side = hash2D(i, 709) < 0.5 ? -1 : 1;
-    const dist = WALL_OFFSET + 8 + hash2D(i, 719) * 24;
-    const bx = pt.x + pt.rx * side * dist;
-    const bz = pt.z + pt.rz * side * dist;
-    if (track.queryRoad(bx, bz).distance < WALL_OFFSET + 5) continue;
-    const by = track.groundHeightAt(bx, bz);
+    const baleMatrices: THREE.Matrix4[] = [];
+    for (let i = 0; i < 42; i++) {
+      const pt = track.points[Math.floor(hash2D(i, 701) * track.points.length)];
+      const side = hash2D(i, 709) < 0.5 ? -1 : 1;
+      const dist = WALL_OFFSET + 8 + hash2D(i, 719) * 24;
+      const bx = pt.x + pt.rx * side * dist;
+      const bz = pt.z + pt.rz * side * dist;
+      if (track.queryRoad(bx, bz).distance < WALL_OFFSET + 5) continue;
+      const by = track.groundHeightAt(bx, bz);
+      if (by < biomeWaterLevel) continue;
 
-    dummy.position.set(bx, by - 0.06, bz);
-    dummy.rotation.set(0, hash2D(i, 727) * Math.PI * 2, 0);
-    const sc = 0.9 + hash2D(i, 733) * 0.3;
-    dummy.scale.setScalar(sc);
-    dummy.updateMatrix();
-    baleMatrices.push(dummy.matrix.clone());
+      dummy.position.set(bx, by - 0.06, bz);
+      dummy.rotation.set(0, hash2D(i, 727) * Math.PI * 2, 0);
+      const sc = 0.9 + hash2D(i, 733) * 0.3;
+      dummy.scale.setScalar(sc);
+      dummy.updateMatrix();
+      baleMatrices.push(dummy.matrix.clone());
+    }
+    if (baleMatrices.length > 0) {
+      const baleInst = new THREE.InstancedMesh(
+        baleGeo,
+        [haySideMat, hayEndMat, hayEndMat],
+        baleMatrices.length
+      );
+      baleInst.castShadow = graphics.shadowsEnabled;
+      baleInst.receiveShadow = graphics.shadowsEnabled;
+      for (let i = 0; i < baleMatrices.length; i++) {
+        baleInst.setMatrixAt(i, baleMatrices[i]);
+      }
+      baleInst.instanceMatrix.needsUpdate = true;
+      baleInst.computeBoundingSphere();
+      grassAndFlowersGroup.add(baleInst);
+    }
   }
-  const baleInst = new THREE.InstancedMesh(
-    baleGeo,
-    [haySideMat, hayEndMat, hayEndMat],
-    baleMatrices.length
-  );
-  baleInst.castShadow = graphics.shadowsEnabled;
-  baleInst.receiveShadow = graphics.shadowsEnabled;
-  for (let i = 0; i < baleMatrices.length; i++) {
-    baleInst.setMatrixAt(i, baleMatrices[i]);
-  }
-  baleInst.instanceMatrix.needsUpdate = true;
-  baleInst.computeBoundingSphere();
-  grassAndFlowersGroup.add(baleInst);
 
   // 8. High-graphics occasional fallen leaf & road-shoulder debris patches on tarmac
   if (isHighQuality) {

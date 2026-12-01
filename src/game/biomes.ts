@@ -1,0 +1,352 @@
+import type { RouteId, WeatherMode } from './types';
+
+export interface RawControlPoint {
+  x: number;
+  z: number;
+  y: number;
+  zone: string;
+  wallL: boolean;
+  wallR: boolean;
+}
+
+export interface BiomePalette {
+  meadow: string;
+  clover: string;
+  wheat: string;
+  woodland: string;
+  fell: string;
+  rock: string;
+  treeCanopies: readonly string[];
+  treeCrownBoost: string;
+  tallSageTint: string;
+  tallCrownSunTint: string;
+  distantPineTint: readonly [number, number, number];
+  bushHueRange: readonly [number, number];
+  bushSaturation: number;
+  bushLightnessRange: readonly [number, number];
+  flowerPalette: readonly string[];
+  stoneWallTint: string;
+  waterShallow: string;
+  waterDeep: string;
+  birdColor: string;
+  birdWingTipColor: string;
+}
+
+export interface BiomeWaterBody {
+  kind: 'ocean' | 'loch';
+  centerX: number;
+  centerZ: number;
+  width: number;
+  depth: number;
+  waterLevelY: number;
+}
+
+export interface BiomeDefinition {
+  id: RouteId;
+  name: string;
+  shortName: string;
+  subtitle: string;
+  defaultWeather: WeatherMode;
+  defaultTimeOfDay: number;
+  controlPoints: readonly RawControlPoint[];
+  checkpointLabels: readonly string[];
+  /** Sample fraction [0..1) along circuit where the scenic stone brook bridge crosses the road */
+  bridgeFraction: number;
+  /** Whether the biome features hay bales in valley pastures */
+  hasHayBales: boolean;
+  /** Number of grazing sheep flocks placed in meadows outside the walls */
+  sheepFlockCount: number;
+  /** Number of birds wheeling in flocks overhead */
+  birdCount: number;
+  /** Optional large biome water feature (Coastal sea or Highland loch) */
+  waterBody: BiomeWaterBody | null;
+  palette: BiomePalette;
+}
+
+export const ROUTE_IDS: readonly RouteId[] = ['dales', 'coastal', 'highland', 'autumn'] as const;
+
+export const DEFAULT_ROUTE_ID: RouteId = 'dales';
+
+export function isRouteId(value: unknown): value is RouteId {
+  return (
+    value === 'dales' ||
+    value === 'coastal' ||
+    value === 'highland' ||
+    value === 'autumn'
+  );
+}
+
+export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
+  dales: {
+    id: 'dales',
+    name: 'Yorkshire Dales',
+    shortName: 'Dales',
+    subtitle: 'Rolling limestone valley & stone walls',
+    defaultWeather: 'sunny',
+    defaultTimeOfDay: 6.5,
+    bridgeFraction: 0.24,
+    hasHayBales: true,
+    sheepFlockCount: 5,
+    birdCount: 22,
+    waterBody: null,
+    checkpointLabels: [
+      'DALES',
+      'VALLEY',
+      'RIDGE',
+      'FELL',
+      'WOODS',
+      'CLOVER',
+      'MEADOW',
+      'STONEGATE',
+    ],
+    controlPoints: [
+      // Original sunlit Yorkshire Dales circuit preserved identically
+      { x: 0, z: 40, y: 2.0, zone: 'Stonegate Lane', wallL: true, wallR: true },
+      { x: 0, z: -20, y: 1.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
+      { x: 4, z: -95, y: 0.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
+      { x: 24, z: -175, y: 0.2, zone: 'Meadow Valley', wallL: false, wallR: true },
+      { x: 75, z: -240, y: 2.2, zone: 'Meadow Valley', wallL: false, wallR: false },
+      { x: 155, z: -270, y: 5.5, zone: 'Fellside Overlook', wallL: true, wallR: false },
+      { x: 235, z: -245, y: 8.2, zone: 'Fellside Overlook', wallL: true, wallR: true },
+      { x: 285, z: -175, y: 7.4, zone: 'Bracken Ridge', wallL: true, wallR: true },
+      { x: 295, z: -85, y: 4.5, zone: 'Bracken Ridge', wallL: false, wallR: true },
+      { x: 255, z: 5, y: 2.0, zone: 'Alder Woodland', wallL: false, wallR: false },
+      { x: 195, z: 75, y: 1.0, zone: 'Alder Woodland', wallL: false, wallR: false },
+      { x: 165, z: 145, y: 2.5, zone: 'Clover Hollow', wallL: true, wallR: false },
+      { x: 115, z: 195, y: 4.2, zone: 'Clover Hollow', wallL: true, wallR: true },
+      { x: 40, z: 190, y: 3.8, zone: 'Drywall Bend', wallL: true, wallR: true },
+      { x: -12, z: 140, y: 2.8, zone: 'Drywall Bend', wallL: true, wallR: true },
+      { x: -6, z: 90, y: 2.4, zone: 'Stonegate Lane', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#78c84b',
+      clover: '#5fb23d',
+      wheat: '#d2c567',
+      woodland: '#3f7d36',
+      fell: '#477837',
+      rock: '#2f522b',
+      treeCanopies: ['#3b8d34', '#4aa23a', '#327b2f', '#57ab3d', '#3a8436'],
+      treeCrownBoost: '#8cd647',
+      tallSageTint: '#5fb248',
+      tallCrownSunTint: '#a4df58',
+      distantPineTint: [0.9, 1.0, 0.92],
+      bushHueRange: [0.28, 0.325],
+      bushSaturation: 0.52,
+      bushLightnessRange: [0.28, 0.39],
+      flowerPalette: ['#ffffff', '#ffe047', '#f795be', '#fff4a8', '#e3ecff'],
+      stoneWallTint: '#ffffff',
+      waterShallow: '#48a4c2',
+      waterDeep: '#1d5d7e',
+      birdColor: '#2c353d',
+      birdWingTipColor: '#1b2228',
+    },
+  },
+
+  coastal: {
+    id: 'coastal',
+    name: 'Coastal Cliff Lane',
+    shortName: 'Coastal',
+    subtitle: 'Sunlit sea-cliffs & turquoise bay',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 10.6,
+    bridgeFraction: 0.54,
+    hasHayBales: false,
+    sheepFlockCount: 3,
+    birdCount: 28,
+    waterBody: {
+      kind: 'ocean',
+      centerX: -390,
+      centerZ: -60,
+      width: 780,
+      depth: 1350,
+      waterLevelY: -2.2,
+    },
+    checkpointLabels: [
+      'COVE',
+      'CLIFF',
+      'HEADLAND',
+      'BEACON',
+      'DOWNS',
+      'CREEK',
+      'BAY',
+      'PROMENADE',
+    ],
+    controlPoints: [
+      // Sweeping sea-cliff road hugging the western ocean drop-off then climbing inland downs
+      { x: 0, z: 50, y: 7.5, zone: 'Cliff Promenade', wallL: false, wallR: true },
+      { x: -10, z: -25, y: 11.0, zone: 'Cliff Promenade', wallL: false, wallR: true },
+      { x: -16, z: -110, y: 15.8, zone: 'Seagull Headland', wallL: false, wallR: true },
+      { x: 8, z: -195, y: 18.6, zone: 'Seagull Headland', wallL: false, wallR: false },
+      { x: 85, z: -260, y: 16.2, zone: 'Beacon Crest', wallL: true, wallR: false },
+      { x: 175, z: -265, y: 12.0, zone: 'Beacon Crest', wallL: true, wallR: true },
+      { x: 255, z: -210, y: 8.5, zone: 'Chalk Downs', wallL: true, wallR: true },
+      { x: 295, z: -120, y: 6.2, zone: 'Chalk Downs', wallL: false, wallR: true },
+      { x: 270, z: -20, y: 4.6, zone: 'Saltmarsh Creek', wallL: false, wallR: false },
+      { x: 215, z: 65, y: 3.4, zone: 'Saltmarsh Creek', wallL: false, wallR: false },
+      { x: 165, z: 145, y: 4.8, zone: 'Gorse Terrace', wallL: true, wallR: false },
+      { x: 95, z: 205, y: 7.2, zone: 'Gorse Terrace', wallL: true, wallR: true },
+      { x: 20, z: 185, y: 8.6, zone: 'Smuggler Cove', wallL: false, wallR: true },
+      { x: -12, z: 120, y: 7.8, zone: 'Smuggler Cove', wallL: false, wallR: true },
+    ],
+    palette: {
+      meadow: '#84be59',
+      clover: '#6cb04d',
+      wheat: '#dfd07c',
+      woodland: '#4b7e48',
+      fell: '#8e997e',
+      rock: '#98a39b',
+      treeCanopies: ['#3f7c4a', '#4e8f53', '#366b43', '#5c9a55', '#427748'],
+      treeCrownBoost: '#96cf68',
+      tallSageTint: '#6ca45c',
+      tallCrownSunTint: '#b4dd78',
+      distantPineTint: [0.85, 0.96, 0.9],
+      bushHueRange: [0.13, 0.25], // Coastal golden gorse + sea scrub
+      bushSaturation: 0.62,
+      bushLightnessRange: [0.34, 0.46],
+      flowerPalette: ['#ffd43b', '#ffffff', '#f8b5d4', '#ffe97d', '#c7e9ff'],
+      stoneWallTint: '#efeae0',
+      waterShallow: '#2cb9c9',
+      waterDeep: '#0d5687',
+      birdColor: '#f5f7f8',
+      birdWingTipColor: '#36414b',
+    },
+  },
+
+  highland: {
+    id: 'highland',
+    name: 'Misty Highland Climb',
+    shortName: 'Highland',
+    subtitle: 'Alpine pass, heather & loch',
+    defaultWeather: 'cloudy',
+    defaultTimeOfDay: 8.4,
+    bridgeFraction: 0.62,
+    hasHayBales: false,
+    sheepFlockCount: 4,
+    birdCount: 18,
+    waterBody: {
+      kind: 'loch',
+      centerX: 130,
+      centerZ: -25,
+      width: 170,
+      depth: 190,
+      waterLevelY: 0.9,
+    },
+    checkpointLabels: [
+      'LOCH',
+      'GLEN',
+      'CAIRN',
+      'SUMMIT',
+      'BEN',
+      'HEATHER',
+      'BURN',
+      'PASS',
+    ],
+    controlPoints: [
+      // Dramatic mountain climb up to a 26.5m alpine pass and sweeping descent back to the loch
+      { x: 0, z: 45, y: 2.8, zone: 'Lochside Brae', wallL: true, wallR: true },
+      { x: -6, z: -30, y: 4.5, zone: 'Lochside Brae', wallL: true, wallR: false },
+      { x: 10, z: -115, y: 9.2, zone: 'Glen Mist Rise', wallL: true, wallR: false },
+      { x: 50, z: -195, y: 15.8, zone: 'Glen Mist Rise', wallL: false, wallR: false },
+      { x: 120, z: -255, y: 22.4, zone: 'Cairn Switchback', wallL: true, wallR: false },
+      { x: 210, z: -275, y: 26.5, zone: 'Highland Summit', wallL: true, wallR: true },
+      { x: 290, z: -225, y: 24.0, zone: 'Highland Summit', wallL: true, wallR: true },
+      { x: 325, z: -135, y: 17.5, zone: 'Heather Descent', wallL: false, wallR: true },
+      { x: 300, z: -40, y: 10.6, zone: 'Heather Descent', wallL: false, wallR: true },
+      { x: 255, z: 50, y: 5.2, zone: 'Peat Burn Crossing', wallL: false, wallR: false },
+      { x: 200, z: 135, y: 3.4, zone: 'Peat Burn Crossing', wallL: false, wallR: false },
+      { x: 135, z: 195, y: 5.8, zone: 'Granite Tor', wallL: true, wallR: true },
+      { x: 55, z: 190, y: 6.4, zone: 'Granite Tor', wallL: true, wallR: true },
+      { x: -8, z: 135, y: 4.2, zone: 'Lochside Brae', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#628546',
+      clover: '#7c5d82', // Scottish purple heather moorland
+      wheat: '#a67f48', // Russet bracken & highland sedge
+      woodland: '#2e5234',
+      fell: '#5c5864',
+      rock: '#434b52',
+      treeCanopies: ['#264d2f', '#2f5e36', '#1f4028', '#3c683d', '#295432'],
+      treeCrownBoost: '#5e8f52',
+      tallSageTint: '#416944',
+      tallCrownSunTint: '#78a664',
+      distantPineTint: [0.76, 0.88, 0.84],
+      bushHueRange: [0.78, 0.85], // Rich purple heather bushes
+      bushSaturation: 0.36,
+      bushLightnessRange: [0.3, 0.42],
+      flowerPalette: ['#b784db', '#d6a8f0', '#f4f0e8', '#e8b959', '#9d6cc4'],
+      stoneWallTint: '#c8cdd0',
+      waterShallow: '#386f8c',
+      waterDeep: '#16354d',
+      birdColor: '#3a342e',
+      birdWingTipColor: '#1e1b18',
+    },
+  },
+
+  autumn: {
+    id: 'autumn',
+    name: 'Autumn Woodland Loop',
+    shortName: 'Autumn',
+    subtitle: 'Golden forest bends & maple canopy',
+    defaultWeather: 'sunny',
+    defaultTimeOfDay: 16.4,
+    bridgeFraction: 0.45,
+    hasHayBales: true,
+    sheepFlockCount: 2,
+    birdCount: 24,
+    waterBody: null,
+    checkpointLabels: [
+      'OAK',
+      'AMBER',
+      'HOLLOW',
+      'COPSE',
+      'BROOK',
+      'GLADE',
+      'MAPLE',
+      'LANE',
+    ],
+    controlPoints: [
+      // Flowing fast forest S-bends weaving through rich crimson & amber woods
+      { x: 0, z: 42, y: 2.2, zone: 'Maple Lane', wallL: true, wallR: true },
+      { x: 4, z: -26, y: 1.8, zone: 'Maple Lane', wallL: true, wallR: true },
+      { x: 28, z: -102, y: 3.0, zone: 'Amber Copse', wallL: false, wallR: true },
+      { x: 18, z: -182, y: 5.6, zone: 'Amber Copse', wallL: false, wallR: false },
+      { x: 78, z: -252, y: 9.2, zone: 'Russet Ridge', wallL: true, wallR: false },
+      { x: 168, z: -262, y: 11.4, zone: 'Russet Ridge', wallL: true, wallR: true },
+      { x: 242, z: -210, y: 8.8, zone: 'Chestnut Hollow', wallL: false, wallR: true },
+      { x: 256, z: -125, y: 5.0, zone: 'Chestnut Hollow', wallL: false, wallR: false },
+      { x: 298, z: -48, y: 3.2, zone: 'Timber Brook', wallL: false, wallR: false },
+      { x: 262, z: 42, y: 2.0, zone: 'Timber Brook', wallL: false, wallR: false },
+      { x: 196, z: 96, y: 3.5, zone: 'Golden Glade', wallL: true, wallR: false },
+      { x: 152, z: 170, y: 5.8, zone: 'Golden Glade', wallL: true, wallR: true },
+      { x: 74, z: 202, y: 4.8, zone: 'Acorn Bend', wallL: true, wallR: true },
+      { x: 8, z: 152, y: 3.4, zone: 'Acorn Bend', wallL: true, wallR: true },
+      { x: -10, z: 95, y: 2.6, zone: 'Maple Lane', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#8ca345',
+      clover: '#7c8a3b',
+      wheat: '#cf9e46',
+      woodland: '#8c5e34', // Leaf-carpeted copper woodland floor
+      fell: '#7d5b34',
+      rock: '#59422a',
+      treeCanopies: ['#d45c26', '#e09226', '#bf3d24', '#e3b232', '#b06424'],
+      treeCrownBoost: '#f7cc4a',
+      tallSageTint: '#d6822b',
+      tallCrownSunTint: '#f5c749',
+      distantPineTint: [1.08, 0.84, 0.62],
+      bushHueRange: [0.05, 0.13], // Warm autumn russet & amber shrubs
+      bushSaturation: 0.65,
+      bushLightnessRange: [0.3, 0.42],
+      flowerPalette: ['#f5b82e', '#e36426', '#f2d98d', '#d94d3b', '#f7f0d4'],
+      stoneWallTint: '#e6d8c3',
+      waterShallow: '#488fa3',
+      waterDeep: '#204a5e',
+      birdColor: '#453226',
+      birdWingTipColor: '#261a12',
+    },
+  },
+};
+
+export function getBiomeDefinition(routeId: RouteId): BiomeDefinition {
+  return BIOME_CATALOG[routeId] ?? BIOME_CATALOG[DEFAULT_ROUTE_ID];
+}

@@ -228,7 +228,7 @@ export class PerfRollingTracker {
     audioMs: number,
     renderMs: number
   ) {
-    const clampedFrame = Math.max(0.5, Math.min(250, frameDeltaMs));
+    const clampedFrame = Math.max(0.1, Math.min(250, frameDeltaMs));
     this.frameRing[this.ringCursor] = clampedFrame;
     this.ringCursor = (this.ringCursor + 1) % this.frameRing.length;
     if (this.ringCount < this.frameRing.length) {
@@ -276,7 +276,7 @@ export class PerfRollingTracker {
       this.sortedScratch[i] = v;
     }
     const avgFrameMs = sum / count;
-    const avgFps = Math.round(1000 / Math.max(0.5, avgFrameMs));
+    const avgFps = Math.round(1000 / Math.max(0.1, avgFrameMs));
 
     // Sort active slice descending (worst frames first) to compute 1% low FPS cleanly
     const slice = this.sortedScratch.subarray(0, count);
@@ -287,7 +287,7 @@ export class PerfRollingTracker {
       worstSum += slice[i];
     }
     const worstFrameMs = worstSum / worstBucket;
-    const onePercentLowFps = Math.round(1000 / Math.max(0.5, worstFrameMs));
+    const onePercentLowFps = Math.round(1000 / Math.max(0.1, worstFrameMs));
 
     const totalCpuMs =
       this.physicsMs +
