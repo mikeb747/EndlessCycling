@@ -108,7 +108,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       {/* Top-Left Compact Touring Telemetry Cluster */}
       <div
         data-testid="telemetry-cluster"
-        className="fixed top-4 left-4 sm:top-5 sm:left-5 pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-3 text-[#f6f3e8]"
+        className="fixed top-4 left-4 sm:top-5 sm:left-5 pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-3 text-[#f6f3e8] hud-enter-top-left"
       >
         <div className="flex items-baseline gap-4">
           <div className="flex items-baseline gap-1.5">
@@ -163,7 +163,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       )}
 
       {/* Top-Right Compact Mute Button */}
-      <div className="fixed top-4 right-4 sm:top-5 sm:right-5 pointer-events-auto flex items-center gap-2">
+      <div className="fixed top-4 right-4 sm:top-5 sm:right-5 pointer-events-auto flex items-center gap-2 hud-enter-top-right">
         <button
           type="button"
           tabIndex={-1}
@@ -192,7 +192,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       {/* Bottom-Left Reset & Pause Controls */}
       <div
         data-testid="bottom-left-controls"
-        className="fixed bottom-4 left-4 sm:bottom-5 sm:left-5 pointer-events-auto flex items-center gap-2"
+        className="fixed bottom-4 left-4 sm:bottom-5 sm:left-5 pointer-events-auto flex items-center gap-2 hud-enter-bottom-left"
       >
         <button
           type="button"
@@ -232,7 +232,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       {/* Bottom-Right Valley Loop Minimap + Camera Position Switcher */}
       <div
         data-testid="bottom-right-controls"
-        className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 flex flex-col items-end gap-2"
+        className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 flex flex-col items-end gap-2 hud-enter-bottom-right"
       >
         <div
           className="hidden md:block rounded-xl bg-[rgba(20,31,25,0.84)] border border-[rgba(246,243,232,0.16)] p-2 shadow-[0_6px_18px_rgba(8,14,10,0.38)]"
@@ -292,16 +292,32 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       {/* Bottom-Center Flush Collapsible Dock: Time & Weather + Graph Tabs (Zero bottom padding when hidden) */}
       <div
         data-testid="bottom-center-dock"
-        className="fixed bottom-0 left-1/2 -translate-x-1/2 max-w-[min(980px,92vw)] pointer-events-auto flex flex-col items-center"
+        className="fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[min(980px,92vw)] pointer-events-none flex flex-col items-center"
       >
-        {(graphOpen || dockExpanded) && (
-          <div className="mb-1.5 flex flex-col items-center gap-1.5 w-full">
-            {graphOpen && <TelemetryGraph samples={telemetryHistory} />}
+        <div className="hud-enter-bottom-center flex flex-col items-center max-w-full">
+          {/* Smoothly animated Graph drawer (slides open and closed cleanly) */}
+          <div
+            data-testid="graph-drawer"
+            data-open={graphOpen ? 'true' : 'false'}
+            aria-hidden={!graphOpen}
+            className="dock-drawer justify-items-center max-w-full"
+          >
+            <div className="dock-drawer-inner max-w-full">
+              <TelemetryGraph samples={telemetryHistory} />
+            </div>
+          </div>
 
-            {dockExpanded && (
+          {/* Smoothly animated Time & Weather drawer (slides open and closed cleanly) */}
+          <div
+            data-testid="environment-drawer"
+            data-open={dockExpanded ? 'true' : 'false'}
+            aria-hidden={!dockExpanded}
+            className="dock-drawer justify-items-center max-w-full"
+          >
+            <div className="dock-drawer-inner max-w-full">
               <div
                 data-testid="environment-dock"
-                className="w-full rounded-xl bg-[rgba(20,31,25,0.92)] border border-[rgba(246,243,232,0.2)] shadow-[0_8px_24px_rgba(8,14,10,0.48)] px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-[#f6f3e8]"
+                className="w-fit max-w-full rounded-xl bg-[rgba(20,31,25,0.92)] border border-[rgba(246,243,232,0.2)] shadow-[0_8px_24px_rgba(8,14,10,0.48)] px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-[#f6f3e8]"
               >
                 {/* Time of Day Continuous Slider & Presets */}
                 <div className="flex items-center gap-2">
@@ -317,6 +333,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
                     min={0}
                     max={23.95}
                     step={0.1}
+                    tabIndex={dockExpanded ? 0 : -1}
                     value={env.timeOfDay}
                     aria-label="Time of day"
                     onChange={(e) => {
@@ -418,51 +435,51 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
                   </button>
                 </div>
               </div>
-            )}
+            </div>
           </div>
-        )}
 
-        {/* Side-by-side Flush Bottom Tabs: Time & Weather | Graph */}
-        <div className="flex items-end gap-1.5">
-          <button
-            type="button"
-            tabIndex={-1}
-            data-testid="time-weather-tab"
-            aria-expanded={dockExpanded}
-            aria-label={dockExpanded ? 'Hide Time and Weather controls' : 'Show Time and Weather controls'}
-            title="Time & Weather [H]"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleDock();
-            }}
-            className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
-              dockExpanded
-                ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(233,180,76,0.5)] text-[#e9b44c]'
-                : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
-            }`}
-          >
-            <span>{dockExpanded ? '▾ Time & Weather' : '▴ Time & Weather'}</span>
-          </button>
+          {/* Side-by-side Flush Bottom Tabs: Time & Weather | Graph */}
+          <div className="pointer-events-auto flex items-end gap-1.5">
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="time-weather-tab"
+              aria-expanded={dockExpanded}
+              aria-label={dockExpanded ? 'Hide Time and Weather controls' : 'Show Time and Weather controls'}
+              title="Time & Weather [H]"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleDock();
+              }}
+              className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
+                dockExpanded
+                  ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(233,180,76,0.5)] text-[#e9b44c]'
+                  : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
+              }`}
+            >
+              <span>{dockExpanded ? '▾ Time & Weather' : '▴ Time & Weather'}</span>
+            </button>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            data-testid="graph-tab"
-            aria-expanded={graphOpen}
-            aria-label={graphOpen ? 'Hide Speed and Gear Graph' : 'Show Speed and Gear Graph'}
-            title="Speed & Gear Graph [G]"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleGraph();
-            }}
-            className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
-              graphOpen
-                ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(56,211,255,0.55)] text-[#38d3ff]'
-                : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
-            }`}
-          >
-            <span>{graphOpen ? '▾ Graph' : '▴ Graph'}</span>
-          </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="graph-tab"
+              aria-expanded={graphOpen}
+              aria-label={graphOpen ? 'Hide Speed and Gear Graph' : 'Show Speed and Gear Graph'}
+              title="Speed & Gear Graph [G]"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleGraph();
+              }}
+              className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
+                graphOpen
+                  ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(56,211,255,0.55)] text-[#38d3ff]'
+                  : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
+              }`}
+            >
+              <span>{graphOpen ? '▾ Graph' : '▴ Graph'}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

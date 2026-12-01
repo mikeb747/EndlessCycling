@@ -20,7 +20,15 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   onStart,
 }) => {
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between px-6 py-8 sm:px-10 sm:py-10">
+    <>
+      {/* Solid black frame over the 3D world image (~75% of the 32px/40px gap below the WASD hint line) */}
+      <div
+        data-testid="title-world-border"
+        aria-hidden="true"
+        className="fixed inset-0 z-[15] pointer-events-none border-[24px] sm:border-[30px] border-black"
+      />
+
+      <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between px-6 py-8 sm:px-10 sm:py-10">
       {/* Upper calm sky negative space: bespoke touring crest + start CTA + graphics selector */}
       <div className="flex flex-col items-center text-center mt-2 sm:mt-4">
         {/* Custom inline SVG countryside touring emblem */}
@@ -150,6 +158,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
         </p>
       </div>
     </div>
+    </>
   );
 };
 

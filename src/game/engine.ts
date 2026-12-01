@@ -841,23 +841,34 @@ export function createDrivingGameEngine(
 
     // --- Camera Choreography ---
     if (phase === 'title') {
-      // Live World Scenic Valley Flyover moving smoothly with the auto-riding cyclist around the loop!
+      // Live World Scenic Valley Flyover: smoothly orbits/spins around the auto-riding cyclist
+      // inside the lane corridor while remaining strictly upright at every heading around the 360° loop!
       _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
       _rightVec.set(-_forwardVec.z, 0, _forwardVec.x);
 
-      const swayX = Math.sin(elapsedSeconds * 0.28) * 1.65;
-      const bobY = Math.sin(elapsedSeconds * 0.42) * 0.28;
-      const orbitDepth = Math.cos(elapsedSeconds * 0.28) * 0.45;
+      const orbitAngle = 0.44 + elapsedSeconds * 0.24;
+      const alongRoad = -Math.cos(orbitAngle) * 5.2;
+      const acrossRoad = Math.sin(orbitAngle) * 3.15;
+      const bobY = Math.sin(elapsedSeconds * 0.42) * 0.26;
+
       _camTargetPos.set(
-        vehicleState.x - _forwardVec.x * (5.2 + orbitDepth) + _rightVec.x * (2.25 + swayX),
-        vehicleVisualY + 2.4 + bobY,
-        vehicleState.z - _forwardVec.z * (5.2 + orbitDepth) + _rightVec.z * (2.25 + swayX)
+        vehicleState.x + _forwardVec.x * alongRoad + _rightVec.x * acrossRoad,
+        vehicleVisualY + 2.25 + bobY,
+        vehicleState.z + _forwardVec.z * alongRoad + _rightVec.z * acrossRoad
       );
+
+      // When behind the cyclist, look further ahead down the sunlit valley lane;
+      // when sweeping around the sides and front, frame the cyclist heroically.
+      const behindBlend = Math.max(0, Math.cos(orbitAngle));
+      const lookAhead = 1.6 + behindBlend * behindBlend * 17.5;
+      const lookSide = Math.sin(orbitAngle) * 0.22;
+      const lookHeight = 1.26 + behindBlend * 0.28;
       _camLookAt.set(
-        vehicleState.x + _forwardVec.x * 24 + _rightVec.x * 0.35,
-        vehicleVisualY + 1.55,
-        vehicleState.z + _forwardVec.z * 24 + _rightVec.z * 0.35
+        vehicleState.x + _forwardVec.x * lookAhead + _rightVec.x * lookSide,
+        vehicleVisualY + lookHeight,
+        vehicleState.z + _forwardVec.z * lookAhead + _rightVec.z * lookSide
       );
+
       const titleTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
       if (!cameraInitialized) {
         camera.fov = titleTargetFov;
@@ -877,9 +888,10 @@ export function createDrivingGameEngine(
         _camCurrentPos.lerp(_camTargetPos, kPos);
         _camCurrentLook.lerp(_camLookAt, kLook);
       }
+      // Keep camera.up strictly world +Y and never overwrite Euler rotation.z (which flips upside-down facing +Z!)
+      camera.up.set(0, 1, 0);
       camera.position.copy(_camCurrentPos);
       camera.lookAt(_camCurrentLook);
-      camera.rotation.z = 0;
     } else {
       // Playing or Paused: First-Person Rider (default), Over-the-Shoulder, or Chase Cam
       _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));

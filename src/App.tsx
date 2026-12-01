@@ -458,8 +458,8 @@ export default function App() {
           aria-label={`Frames per second: ${fps}`}
           className={`fixed pointer-events-none select-none rounded-lg bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] px-2.5 py-1 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1.5 ${
             phase === 'title'
-              ? 'top-4 right-4 sm:top-5 sm:right-5 z-30'
-              : 'top-[64px] right-4 sm:top-[68px] sm:right-5 z-20'
+              ? 'top-8 right-8 sm:top-10 sm:right-10 z-30'
+              : 'top-[64px] right-4 sm:top-[68px] sm:right-5 z-20 hud-enter-top-right'
           }`}
         >
           <span
