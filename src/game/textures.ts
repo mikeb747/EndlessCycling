@@ -260,19 +260,18 @@ function buildRoadWearTexture(aniso: number): THREE.CanvasTexture {
 
   const offsets = [-size, 0, size];
 
-  // 1. Sparse asphalt repair patches (~20% frequency: 2 patches per 512x512 tile)
+  // 1. Sparse, softly feathered organic asphalt wear patches (no sharp box edges that stand out when wet)
   const patchCount = 2;
   for (let i = 0; i < patchCount; i++) {
     const cx = 86 + rand() * (size - 172);
     const cy = (i + 0.3 + rand() * 0.4) * (size / patchCount);
-    const isTrench = rand() < 0.4;
-    const pw = isTrench ? 26 + rand() * 38 : 64 + rand() * 88;
-    const ph = isTrench ? 92 + rand() * 110 : 72 + rand() * 98;
-    const rot = (rand() - 0.5) * 0.06;
+    const pw = 54 + rand() * 68;
+    const ph = 66 + rand() * 88;
+    const rot = (rand() - 0.5) * 0.14;
     const isFreshDark = rand() < 0.65;
 
-    const patchR = isFreshDark ? 64 + Math.floor(rand() * 28) : 156 + Math.floor(rand() * 24);
-    const patchB = isFreshDark ? 82 + Math.floor(rand() * 24) : 154 + Math.floor(rand() * 24);
+    const patchR = isFreshDark ? 88 + Math.floor(rand() * 20) : 146 + Math.floor(rand() * 18);
+    const patchB = isFreshDark ? 106 + Math.floor(rand() * 18) : 144 + Math.floor(rand() * 18);
 
     for (const ox of offsets) {
       for (const oy of offsets) {
@@ -288,31 +287,34 @@ function buildRoadWearTexture(aniso: number): THREE.CanvasTexture {
         pctx.translate(cx + ox, cy + oy);
         pctx.rotate(rot);
 
-        const hw = pw * 0.5;
-        const hh = ph * 0.5;
-        pctx.beginPath();
-        pctx.moveTo(-hw + (rand() - 0.5) * 4, -hh + (rand() - 0.5) * 4);
-        pctx.lineTo(hw + (rand() - 0.5) * 4, -hh + (rand() - 0.5) * 4);
-        pctx.lineTo(hw + (rand() - 0.5) * 4, hh + (rand() - 0.5) * 4);
-        pctx.lineTo(-hw + (rand() - 0.5) * 4, hh + (rand() - 0.5) * 4);
-        pctx.closePath();
+        // Multi-lobe feathered radial ellipses so wear blends smoothly into wet & dry tarmac without hard lines
+        for (let lobe = 0; lobe < 3; lobe++) {
+          const lx = (lobe - 1) * pw * 0.18 + (rand() - 0.5) * 10;
+          const ly = (lobe - 1) * ph * 0.22 + (rand() - 0.5) * 10;
+          const rad = Math.max(pw, ph) * (0.42 + rand() * 0.16);
+          pctx.save();
+          pctx.translate(lx, ly);
+          pctx.scale(pw / Math.max(pw, ph), ph / Math.max(pw, ph));
+          const grad = pctx.createRadialGradient(0, 0, rad * 0.18, 0, 0, rad);
+          grad.addColorStop(0.0, `rgba(${patchR}, 0, ${patchB}, 0.72)`);
+          grad.addColorStop(0.58, `rgba(${patchR}, 0, ${patchB}, 0.42)`);
+          grad.addColorStop(1.0, 'rgba(128, 0, 128, 0.0)');
+          pctx.fillStyle = grad;
+          pctx.beginPath();
+          pctx.arc(0, 0, rad, 0, Math.PI * 2);
+          pctx.fill();
+          pctx.restore();
+        }
 
-        pctx.fillStyle = `rgb(${patchR}, 0, ${patchB})`;
-        pctx.fill();
-
-        // Subtle weathered bitumen perimeter seam (stored purely in R & B, never in G)
-        pctx.strokeStyle = 'rgb(44, 0, 68)';
-        pctx.lineWidth = 2.4 + rand() * 1.4;
-        pctx.lineJoin = 'round';
-        pctx.stroke();
-
-        // Subtle internal aggregate speckle so patch blends naturally with tarmac
-        for (let g = 0; g < 22; g++) {
-          const gx = (rand() - 0.5) * pw * 0.88;
-          const gy = (rand() - 0.5) * ph * 0.88;
-          const dr = Math.max(0, Math.min(255, patchR + Math.floor((rand() - 0.5) * 22)));
-          pctx.fillStyle = `rgba(${dr}, 0, ${patchB}, 0.5)`;
-          pctx.fillRect(gx, gy, 3 + rand() * 5, 3 + rand() * 5);
+        // Subtle internal aggregate speckle so wear blends naturally with tarmac
+        for (let g = 0; g < 18; g++) {
+          const ang = rand() * Math.PI * 2;
+          const dist = Math.sqrt(rand()) * 0.38;
+          const gx = Math.cos(ang) * pw * dist;
+          const gy = Math.sin(ang) * ph * dist;
+          const dr = Math.max(0, Math.min(255, patchR + Math.floor((rand() - 0.5) * 18)));
+          pctx.fillStyle = `rgba(${dr}, 0, ${patchB}, 0.32)`;
+          pctx.fillRect(gx, gy, 3 + rand() * 4, 3 + rand() * 4);
         }
 
         pctx.restore();

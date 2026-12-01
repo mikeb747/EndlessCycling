@@ -6,6 +6,10 @@ export type CameraMode = 'cockpit' | 'hood' | 'chase';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
+export type RiderModelType = 'classic' | 'detailed';
+
+export type BikeModelType = 'classic' | 'white';
+
 export interface GraphicsConfig {
   quality: GraphicsQuality;
   label: string;
@@ -28,11 +32,15 @@ export interface GraphicsConfig {
 export interface AdvancedGraphicsSettings {
   /** Base Rider Field of View in degrees (50..105, default 70) */
   fov: number;
+  /** Cyclist 3D character model ('classic' = original stylized rider, 'detailed' = sculpted anatomical pro rider) */
+  riderModel: RiderModelType;
+  /** Bicycle 3D model ('classic' = crimson aero road bike, 'white' = pearl white aero bike with rounded ergonomic saddle) */
+  bikeModel: BikeModelType;
   /** Whether speed-driven radial motion blur post-processing is enabled */
   motionBlur: boolean;
   /** Speed-driven radial motion blur intensity percentage (0..100, default 65) */
   motionBlurIntensity: number;
-  /** Dynamic HDR bloom post-processing intensity percentage (0..100, default 25) */
+  /** Dynamic HDR bloom post-processing intensity percentage (0..100, default 0 = Off) */
   bloomIntensity: number;
   /** Whether procedural wind particles (leaves, twigs, debris, sun-motes) are enabled */
   particles: boolean;

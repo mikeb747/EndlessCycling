@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DrivingHud } from './components/DrivingHud';
 import { PauseModal } from './components/PauseModal';
 import { PerformanceAnalyzer } from './components/PerformanceAnalyzer';
+import type { TelemetrySample } from './components/TelemetryGraph';
 import { TitleOverlay } from './components/TitleOverlay';
 import { createDrivingGameEngine, type DrivingGameEngine } from './game/engine';
 import type { PerfFeatureKey, PerfSnapshot } from './game/perfProfiler';
 import {
   DEFAULT_ADVANCED_GRAPHICS,
+  DEFAULT_BLOOM_INTENSITY,
   DEFAULT_GRAPHICS_QUALITY,
+  getDefaultRiderModelForQuality,
   isGraphicsQuality,
   normalizeAdvancedGraphics,
 } from './game/graphics';
@@ -43,16 +46,30 @@ function loadInitialGraphicsQuality(): GraphicsQuality {
   return DEFAULT_GRAPHICS_QUALITY;
 }
 
-function loadInitialAdvancedGraphics(): AdvancedGraphicsSettings {
+function loadInitialAdvancedGraphics(initialQuality: GraphicsQuality): AdvancedGraphicsSettings {
   try {
     const raw = window.localStorage.getItem(ADVANCED_GRAPHICS_STORAGE_KEY);
     if (raw) {
-      return normalizeAdvancedGraphics(JSON.parse(raw));
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+      const normalized = normalizeAdvancedGraphics(parsed);
+      // Migrate pre-bikeModel saved entries so returning riders get Bloom Off and quality-matched Rider Model
+      if (parsed && typeof parsed === 'object' && !('bikeModel' in parsed)) {
+        return {
+          ...normalized,
+          bloomIntensity: DEFAULT_BLOOM_INTENSITY,
+          riderModel: getDefaultRiderModelForQuality(initialQuality),
+        };
+      }
+      return normalized;
     }
   } catch {
     // Ignore storage or JSON errors
   }
-  return { ...DEFAULT_ADVANCED_GRAPHICS };
+  return {
+    ...DEFAULT_ADVANCED_GRAPHICS,
+    bloomIntensity: DEFAULT_BLOOM_INTENSITY,
+    riderModel: getDefaultRiderModelForQuality(initialQuality),
+  };
 }
 
 const INITIAL_ENV: EnvironmentSettings = {
@@ -90,19 +107,32 @@ export default function App() {
     shouldAutostart() ? 'playing' : 'title'
   );
   const [env, setEnv] = useState<EnvironmentSettings>(INITIAL_ENV);
+  const [initialGraphicsPrefs] = useState(() => {
+    const quality = loadInitialGraphicsQuality();
+    return {
+      quality,
+      advanced: loadInitialAdvancedGraphics(quality),
+    };
+  });
   const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(
-    loadInitialGraphicsQuality
+    initialGraphicsPrefs.quality
   );
   const [advancedGraphics, setAdvancedGraphics] = useState<AdvancedGraphicsSettings>(
-    loadInitialAdvancedGraphics
+    initialGraphicsPrefs.advanced
   );
   const [cameraMode, setCameraMode] = useState<CameraMode>('cockpit');
   const [muted, setMuted] = useState(false);
-  const [dockExpanded, setDockExpanded] = useState(true);
+  const [dockExpanded, setDockExpanded] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(false);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySample[]>([
+    { speedKmh: 0, gear: 1 },
+  ]);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [fps, setFps] = useState<number | null>(null);
   const [perfOpen, setPerfOpen] = useState(false);
   const [perfSnapshot, setPerfSnapshot] = useState<PerfSnapshot | null>(null);
+
+  const telemetryHistoryRef = useRef<TelemetrySample[]>([{ speedKmh: 0, gear: 1 }]);
 
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<DrivingGameEngine | null>(null);
@@ -142,6 +172,16 @@ export default function App() {
       {
         onHudUpdate: (snapshot) => {
           setHud(snapshot);
+          if (phaseRef.current === 'playing') {
+            const parsedGear = Math.max(1, Math.min(22, parseInt(snapshot.gear, 10) || 1));
+            const buf = telemetryHistoryRef.current;
+            const nextBuf =
+              buf.length >= 140
+                ? [...buf.slice(buf.length - 139), { speedKmh: snapshot.speedKmh, gear: parsedGear }]
+                : [...buf, { speedKmh: snapshot.speedKmh, gear: parsedGear }];
+            telemetryHistoryRef.current = nextBuf;
+            setTelemetryHistory(nextBuf);
+          }
         },
         onTimeAutoAdvance: (hour) => {
           setEnv((prev) => ({ ...prev, timeOfDay: hour }));
@@ -164,6 +204,18 @@ export default function App() {
 
   const handleStart = useCallback(() => {
     engineRef.current?.unlockAudio();
+    const startEnv: EnvironmentSettings = {
+      ...envRef.current,
+      timeOfDay: 6.5, // 06:30 golden dawn on Sunny preset
+      weather: 'sunny',
+      lightOverride: null,
+    };
+    setEnv(startEnv);
+    engineRef.current?.setEnvironment(startEnv);
+    engineRef.current?.resetVehicle(true);
+    const initialHistory = [{ speedKmh: 0, gear: 1 }];
+    telemetryHistoryRef.current = initialHistory;
+    setTelemetryHistory(initialHistory);
     document.body.dataset.state = 'playing';
     setPhase('playing');
     engineRef.current?.setPhase('playing');
@@ -183,6 +235,9 @@ export default function App() {
   const handleRestart = useCallback(() => {
     engineRef.current?.unlockAudio();
     engineRef.current?.resetVehicle(true);
+    const initialHistory = [{ speedKmh: 0, gear: 1 }];
+    telemetryHistoryRef.current = initialHistory;
+    setTelemetryHistory(initialHistory);
     setPhase('playing');
     engineRef.current?.setPhase('playing');
   }, []);
@@ -232,6 +287,21 @@ export default function App() {
   const handleChangeGraphics = useCallback((nextQuality: GraphicsQuality) => {
     setGraphicsQuality(nextQuality);
     engineRef.current?.setGraphicsQuality(nextQuality);
+    const qualityRiderModel = getDefaultRiderModelForQuality(nextQuality);
+    setAdvancedGraphics((prev) => {
+      // Medium & High presets select Pro Detailed rider; Low selects Classic. Never auto-enable bloom.
+      const next = normalizeAdvancedGraphics({
+        ...prev,
+        riderModel: qualityRiderModel,
+      });
+      engineRef.current?.setAdvancedGraphics(next);
+      try {
+        window.localStorage.setItem(ADVANCED_GRAPHICS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
     try {
       window.localStorage.setItem(GRAPHICS_STORAGE_KEY, nextQuality);
     } catch {
@@ -325,6 +395,8 @@ export default function App() {
         handleResetToRoad();
       } else if (e.code === 'KeyH') {
         setDockExpanded((prev) => !prev);
+      } else if (e.code === 'KeyG') {
+        setGraphOpen((prev) => !prev);
       } else if (e.code === 'KeyL') {
         handleUpdateEnv({ lightOverride: !hudRef.current.lightActive });
       }
@@ -355,9 +427,7 @@ export default function App() {
       {phase === 'title' && (
         <TitleOverlay
           graphicsQuality={graphicsQuality}
-          advancedGraphics={advancedGraphics}
           onChangeGraphics={handleChangeGraphics}
-          onChangeAdvancedGraphics={handleChangeAdvancedGraphics}
           onStart={handleStart}
         />
       )}
@@ -369,9 +439,12 @@ export default function App() {
           cameraMode={cameraMode}
           muted={muted}
           dockExpanded={dockExpanded}
+          graphOpen={graphOpen}
+          telemetryHistory={telemetryHistory}
           track={track}
           onUpdateEnv={handleUpdateEnv}
           onToggleDock={() => setDockExpanded((prev) => !prev)}
+          onToggleGraph={() => setGraphOpen((prev) => !prev)}
           onCycleCamera={handleCycleCamera}
           onToggleMute={handleToggleMute}
           onResetToRoad={handleResetToRoad}

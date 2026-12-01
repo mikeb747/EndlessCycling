@@ -5,12 +5,17 @@ import {
   clampFov,
   clampMotionBlurIntensity,
   computeCameraTargetFov,
+  DEFAULT_BIKE_MODEL,
   DEFAULT_BLOOM_INTENSITY,
   DEFAULT_FOV,
   DEFAULT_GRAPHICS_QUALITY,
   DEFAULT_MOTION_BLUR_INTENSITY,
+  DEFAULT_RIDER_MODEL,
+  getDefaultRiderModelForQuality,
   getGraphicsConfig,
+  isBikeModel,
   isGraphicsQuality,
+  isRiderModel,
   MAX_BLOOM_INTENSITY,
   MAX_FOV,
   MAX_MOTION_BLUR_INTENSITY,
@@ -151,4 +156,44 @@ test('computeRoadSurfaceLift keeps bike tires flush above the raised tarmac ribb
   assert.equal(onCenter, atEdge);
   assert.ok(midVerge > 0 && midVerge < onCenter);
   assert.equal(offRoad, 0);
+});
+
+test('riderModel defaults to detailed for Medium/High, classic for Low, and normalizes payloads safely', () => {
+  assert.equal(DEFAULT_RIDER_MODEL, 'detailed');
+  assert.equal(DEFAULT_BLOOM_INTENSITY, 0);
+  assert.equal(getDefaultRiderModelForQuality('low'), 'classic');
+  assert.equal(getDefaultRiderModelForQuality('medium'), 'detailed');
+  assert.equal(getDefaultRiderModelForQuality('high'), 'detailed');
+
+  assert.equal(isRiderModel('classic'), true);
+  assert.equal(isRiderModel('detailed'), true);
+  assert.equal(isRiderModel('pro'), false);
+  assert.equal(isRiderModel(null), false);
+
+  const fallback = normalizeAdvancedGraphics({ fov: 72 });
+  assert.equal(fallback.riderModel, 'detailed');
+  assert.equal(fallback.bloomIntensity, 0);
+
+  const classic = normalizeAdvancedGraphics({ riderModel: 'classic' });
+  assert.equal(classic.riderModel, 'classic');
+
+  const invalid = normalizeAdvancedGraphics({ riderModel: 'unknown' });
+  assert.equal(invalid.riderModel, 'detailed');
+});
+
+test('bikeModel defaults to classic and normalizes valid and invalid payloads safely', () => {
+  assert.equal(DEFAULT_BIKE_MODEL, 'classic');
+  assert.equal(isBikeModel('classic'), true);
+  assert.equal(isBikeModel('white'), true);
+  assert.equal(isBikeModel('carbon'), false);
+  assert.equal(isBikeModel(null), false);
+
+  const fallback = normalizeAdvancedGraphics({ fov: 72 });
+  assert.equal(fallback.bikeModel, 'classic');
+
+  const white = normalizeAdvancedGraphics({ bikeModel: 'white' });
+  assert.equal(white.bikeModel, 'white');
+
+  const invalid = normalizeAdvancedGraphics({ bikeModel: 'unknown' });
+  assert.equal(invalid.bikeModel, 'classic');
 });

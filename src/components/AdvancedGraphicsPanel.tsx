@@ -29,6 +29,92 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
 
   return (
     <div className="flex flex-col text-left">
+      {/* Rider Model Switch */}
+      <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-[rgba(246,243,232,0.12)]">
+        <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
+          Rider Model
+        </span>
+        <div
+          role="group"
+          aria-label="Rider Model"
+          className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]"
+        >
+          <button
+            type="button"
+            aria-pressed={advancedGraphics.riderModel === 'classic'}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ riderModel: 'classic' });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              advancedGraphics.riderModel === 'classic'
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            Classic
+          </button>
+          <button
+            type="button"
+            aria-pressed={advancedGraphics.riderModel === 'detailed'}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ riderModel: 'detailed' });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              advancedGraphics.riderModel === 'detailed'
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            Pro Detailed
+          </button>
+        </div>
+      </div>
+
+      {/* Bike Model Switch */}
+      <div className="flex items-center justify-between gap-3 pb-2.5 mb-2.5 border-b border-[rgba(246,243,232,0.12)]">
+        <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]">
+          Bike Model
+        </span>
+        <div
+          role="group"
+          aria-label="Bike Model"
+          className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]"
+        >
+          <button
+            type="button"
+            aria-pressed={advancedGraphics.bikeModel === 'classic'}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ bikeModel: 'classic' });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              advancedGraphics.bikeModel === 'classic'
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            Classic
+          </button>
+          <button
+            type="button"
+            aria-pressed={advancedGraphics.bikeModel === 'white'}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeAdvancedGraphics({ bikeModel: 'white' });
+            }}
+            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+              advancedGraphics.bikeModel === 'white'
+                ? 'bg-[#e9b44c] text-[#16221b]'
+                : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+            }`}
+          >
+            Aero White
+          </button>
+        </div>
+      </div>
+
       {/* Field of View Slider */}
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2">
@@ -214,9 +300,9 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
           aria-label="Bloom post-processing intensity percentage"
         />
         <div className="flex justify-between text-[10px] text-[#9eb0a3] font-mono-num">
-          <span>Off</span>
-          <span>{DEFAULT_BLOOM_INTENSITY}% Balanced</span>
-          <span>Radiant</span>
+          <span>Off (Default)</span>
+          <span>Subtle</span>
+          <span>Soft Glow</span>
         </div>
       </div>
 

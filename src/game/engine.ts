@@ -24,9 +24,10 @@ import {
   type PerfRawFeatureSample,
   type PerfSnapshot,
 } from './perfProfiler';
-import { createInitialVehicleState, stepVehicle } from './physics';
+import { computeTitleAutopilotInput, createInitialVehicleState, stepVehicle } from './physics';
 import { computeBikeSwayAndCameraShake } from './rideFeel';
 import { createSkyAndWeatherSystem } from './skyAndWeather';
+import { createSunFlareSystem } from './sunFlare';
 import { createProceduralTextures } from './textures';
 import { createTireSpraySystem } from './tireSpray';
 import { computeRoadSurfaceLift, type TrackData } from './track';
@@ -180,7 +181,10 @@ export function createDrivingGameEngine(
   );
   let worldFlora = createWorldFloraSystem(track, textures, currentGraphics);
   const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
+  vehicleRig.setRiderModel(advancedGraphics.riderModel);
+  vehicleRig.setBikeModel(advancedGraphics.bikeModel);
   const tireSpray = createTireSpraySystem();
+  const sunFlare = createSunFlareSystem();
 
   // Attach custom distance-based atmospheric fog shader to terrain, hills, flora & bike
   applyDistanceFogToObject(skyWeather.group, distanceFogUniforms);
@@ -191,6 +195,7 @@ export function createDrivingGameEngine(
   scene.add(worldFlora.group);
   scene.add(vehicleRig.root);
   scene.add(tireSpray.group);
+  scene.add(sunFlare.mesh);
 
   if (!isSoftwareGl) {
     renderer.compile(scene, camera);
@@ -314,6 +319,8 @@ export function createDrivingGameEngine(
     const particlesOn = advancedGraphics.particles && perfToggles.particles;
     worldFlora.setParticlesEnabled(particlesOn);
     tireSpray.setEnabled(particlesOn);
+    vehicleRig.setRiderModel(advancedGraphics.riderModel);
+    vehicleRig.setBikeModel(advancedGraphics.bikeModel);
 
     const prevShadows = renderer.shadowMap.enabled;
     const nextShadows = currentGraphics.shadowsEnabled && perfToggles.shadows && !isSoftwareGl;
@@ -551,6 +558,8 @@ export function createDrivingGameEngine(
   let forceShadowRefresh = true;
   let lastShadowSnapX = Number.NaN;
   let lastShadowSnapZ = Number.NaN;
+  let lastShadowCarX = Number.NaN;
+  let lastShadowCarZ = Number.NaN;
   let lastShadowSunX = Number.NaN;
   let lastShadowSunY = Number.NaN;
   let shadowMoveFrameCounter = 0;
@@ -585,8 +594,10 @@ export function createDrivingGameEngine(
     vehicleRig.root.position.set(v.x, vehicleVisualY, v.z);
     // In vehicleRig local space, +Z is forward, +X is left when heading=0 -> rotation.y = heading.
     // Adding frameSwayRoll around local Z rocks the top of the bike frame left & right around the tire contact line (y = 0)!
-    _euler.set(-v.pitch, v.heading, v.roll + frameSwayRoll, 'YXZ');
+    const totalRoll = v.roll + frameSwayRoll;
+    _euler.set(-v.pitch, v.heading, totalRoll, 'YXZ');
     vehicleRig.root.quaternion.setFromEuler(_euler);
+    vehicleRig.setGroundRoll(totalRoll);
     vehicleRig.root.updateMatrixWorld(true);
   }
 
@@ -688,7 +699,7 @@ export function createDrivingGameEngine(
     const lightActive =
       env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
 
-    // Update cyclist physics during playing phase
+    // Update cyclist physics: live player control during playing, smooth course autopilot on Title screen
     let input: DrivingInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
     if (phase === 'playing') {
       input = readDrivingInput();
@@ -701,6 +712,10 @@ export function createDrivingGameEngine(
         lastWallThudTime = elapsedSeconds;
         audio.playWallThud();
       }
+    } else if (phase === 'title') {
+      input = computeTitleAutopilotInput(vehicleState, track);
+      const stepRes = stepVehicle(vehicleState, input, track, env.weather, dt);
+      vehicleState = stepRes.state;
     }
 
     // Hide rider's own head/torso only in 1st-person Rider view so nothing clips into the camera
@@ -708,7 +723,10 @@ export function createDrivingGameEngine(
 
     // Update cyclist animations (steering fork, spinning aero wheels, speed-scaled IK pedaling, torso lean, live bike computer, central Light)
     const nightBacklight = 1 - atmo.daylightFactor;
-    const isPedaling = phase === 'playing' && input.throttle > 0 && vehicleState.speed > 0.15;
+    const isPedaling =
+      (phase === 'playing' || phase === 'title') &&
+      input.throttle > 0 &&
+      vehicleState.speed > 0.15;
     const speedRatio = Math.min(1, Math.abs(vehicleState.speed) / 19.5);
     const dynamicCadenceRpm = isPedaling
       ? Math.round(
@@ -720,7 +738,7 @@ export function createDrivingGameEngine(
       vehicleState.speed,
       vehicleState.wheelTurn,
       vehicleState.steerAngle,
-      phase === 'playing' ? input.steer : 0,
+      phase === 'playing' || phase === 'title' ? input.steer : 0,
       dynamicCadenceRpm,
       isPedaling,
       vehicleState.gear,
@@ -730,19 +748,19 @@ export function createDrivingGameEngine(
 
     // Compute speed-scaled bike pedal sway (top of frame rocks left-right as rider pedals) & camera shake
     const rideFeel = computeBikeSwayAndCameraShake({
-      speedMs: phase === 'title' ? 0 : vehicleState.speed,
+      speedMs: vehicleState.speed,
       crankAngle: vehicleRig.getCrankAngle(),
       isPedaling,
       cadenceRpm: dynamicCadenceRpm,
       onRoad: vehicleState.onRoad,
-      trauma: vehicleState.trauma,
+      trauma: phase === 'title' ? 0 : vehicleState.trauma,
       elapsed: elapsedSeconds,
       cameraMode,
     });
     if (phase !== 'paused') {
       smoothedFrameSway = THREE.MathUtils.damp(
         smoothedFrameSway,
-        phase === 'title' ? 0 : rideFeel.frameSwayRoll,
+        rideFeel.frameSwayRoll,
         12,
         dt
       );
@@ -790,14 +808,22 @@ export function createDrivingGameEngine(
         forceShadowRefresh = false;
         lastShadowSnapX = shadowSnapX;
         lastShadowSnapZ = shadowSnapZ;
+        lastShadowCarX = _carPos.x;
+        lastShadowCarZ = _carPos.z;
         lastShadowSunX = atmo.sunDirection.x;
         lastShadowSunY = atmo.sunDirection.y;
         shadowMoveFrameCounter = 0;
-      } else if (phase === 'playing' && Math.abs(vehicleState.speed) > 0.05) {
+      } else if ((phase === 'playing' || phase === 'title') && Math.abs(vehicleState.speed) > 0.05) {
         shadowMoveFrameCounter++;
-        // High updates cyclist shadow every moving frame; Medium updates every 2nd moving frame for extra FPS
-        if (currentGraphics.quality === 'high' || shadowMoveFrameCounter % 2 === 0) {
+        const dx = _carPos.x - lastShadowCarX;
+        const dz = _carPos.z - lastShadowCarZ;
+        const movedDistSq = dx * dx + dz * dz;
+        // Adaptive 30 Hz + 0.15 m movement-threshold shadow refresh:
+        // halves shadow pass frequency during cruising and skips redundant passes at slow roll
+        if (movedDistSq >= 0.0225 && shadowMoveFrameCounter % 2 === 0) {
           renderer.shadowMap.needsUpdate = true;
+          lastShadowCarX = _carPos.x;
+          lastShadowCarZ = _carPos.z;
         }
       }
     }
@@ -815,18 +841,22 @@ export function createDrivingGameEngine(
 
     // --- Camera Choreography ---
     if (phase === 'title') {
-      // Live World Scenic Valley Flyover behind our stylized cyclist on Stonegate Lane!
+      // Live World Scenic Valley Flyover moving smoothly with the auto-riding cyclist around the loop!
+      _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
+      _rightVec.set(-_forwardVec.z, 0, _forwardVec.x);
+
       const swayX = Math.sin(elapsedSeconds * 0.28) * 1.65;
       const bobY = Math.sin(elapsedSeconds * 0.42) * 0.28;
+      const orbitDepth = Math.cos(elapsedSeconds * 0.28) * 0.45;
       _camTargetPos.set(
-        vehicleState.x + 2.25 + swayX,
+        vehicleState.x - _forwardVec.x * (5.2 + orbitDepth) + _rightVec.x * (2.25 + swayX),
         vehicleVisualY + 2.4 + bobY,
-        vehicleState.z + 5.2
+        vehicleState.z - _forwardVec.z * (5.2 + orbitDepth) + _rightVec.z * (2.25 + swayX)
       );
       _camLookAt.set(
-        vehicleState.x + 0.35,
+        vehicleState.x + _forwardVec.x * 24 + _rightVec.x * 0.35,
         vehicleVisualY + 1.55,
-        vehicleState.z - 28
+        vehicleState.z + _forwardVec.z * 24 + _rightVec.z * 0.35
       );
       const titleTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
       if (!cameraInitialized) {
@@ -842,9 +872,10 @@ export function createDrivingGameEngine(
         _camCurrentLook.copy(_camLookAt);
         cameraInitialized = true;
       } else {
-        const k = 1 - Math.exp(-3.5 * dt);
-        _camCurrentPos.lerp(_camTargetPos, k);
-        _camCurrentLook.lerp(_camLookAt, k);
+        const kPos = 1 - Math.exp(-5.8 * dt);
+        const kLook = 1 - Math.exp(-6.5 * dt);
+        _camCurrentPos.lerp(_camTargetPos, kPos);
+        _camCurrentLook.lerp(_camLookAt, kLook);
       }
       camera.position.copy(_camCurrentPos);
       camera.lookAt(_camCurrentLook);
@@ -920,8 +951,9 @@ export function createDrivingGameEngine(
       }
     }
 
-    // Sync 3D spatial audio listener & distance-based fog shader uniforms to rendered camera pose
+    // Sync 3D spatial audio listener, sun flare & distance-based fog shader uniforms to rendered camera pose
     camera.updateMatrixWorld();
+    sunFlare.update(env.weather, atmo, camera, camera.aspect);
     camera.getWorldPosition(_camWorldPos);
     const distanceFogParams = computeDistanceFogParams(atmo, env.weather, env.timeOfDay);
     syncDistanceFogUniforms(distanceFogUniforms, distanceFogParams, _camWorldPos.y);
@@ -967,7 +999,7 @@ export function createDrivingGameEngine(
       weather: env.weather,
       atmo,
       cameraQuaternion: camera.quaternion,
-      active: phase === 'playing',
+      active: phase === 'playing' || phase === 'title',
     });
     if (measurePerf) {
       const now = performance.now();
@@ -1101,6 +1133,9 @@ export function createDrivingGameEngine(
         skyWeather.invalidateCloudHistory();
       }
       audio.setPaused(nextPhase !== 'playing');
+      if (nextPhase === 'title' && prevPhase !== 'title') {
+        cameraInitialized = false;
+      }
       if (nextPhase === 'playing') {
         clearInputs();
         if (prevPhase === 'title') {
@@ -1142,7 +1177,15 @@ export function createDrivingGameEngine(
       applyPerfTogglesToScene();
     },
     setAdvancedGraphics: (nextAdvanced: AdvancedGraphicsSettings) => {
+      const prevRiderModel = advancedGraphics.riderModel;
+      const prevBikeModel = advancedGraphics.bikeModel;
       advancedGraphics = normalizeAdvancedGraphics(nextAdvanced);
+      if (
+        prevRiderModel !== advancedGraphics.riderModel ||
+        prevBikeModel !== advancedGraphics.bikeModel
+      ) {
+        forceShadowRefresh = true;
+      }
       applyPerfTogglesToScene();
     },
     setCameraMode: (mode: CameraMode) => {
@@ -1251,6 +1294,7 @@ export function createDrivingGameEngine(
       audio.dispose();
       skyWeather.dispose();
       tireSpray.dispose();
+      sunFlare.dispose();
       worldFlora.dispose();
       vehicleRig.dispose();
       textures.dispose();

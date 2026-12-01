@@ -1,11 +1,16 @@
 import * as THREE from 'three';
+import { createProRiderModel } from './proRiderModel';
 import type { ProceduralTextureSet } from './textures';
+import type { BikeModelType, RiderModelType } from './types';
 
 export interface VehicleCockpitRig {
   root: THREE.Group;
   cockpitCameraAnchor: THREE.Vector3;
   hoodCameraAnchor: THREE.Vector3;
   setFirstPersonMode: (isFirstPerson: boolean) => void;
+  setRiderModel: (model: RiderModelType) => void;
+  setBikeModel: (model: BikeModelType) => void;
+  setGroundRoll: (rollRad: number) => void;
   getCrankAngle: () => number;
   getFrontLightWorldRay: (originOut: THREE.Vector3, dirOut: THREE.Vector3) => void;
   update: (
@@ -73,6 +78,28 @@ export function createVehicleCockpitRig(
     roughness: 0.28,
     clearcoat: 0.78,
     clearcoatRoughness: 0.18,
+  });
+  const frameWhiteMat = new THREE.MeshPhysicalMaterial({
+    color: 0xf4f6f9,
+    metalness: 0.14,
+    roughness: 0.22,
+    clearcoat: 0.88,
+    clearcoatRoughness: 0.12,
+  });
+  const bottleSmokeMat = new THREE.MeshStandardMaterial({
+    color: 0x242830,
+    metalness: 0.1,
+    roughness: 0.36,
+  });
+  const roundedSaddleMat = new THREE.MeshStandardMaterial({
+    color: 0x1b1d23,
+    metalness: 0.08,
+    roughness: 0.54,
+  });
+  const saddleChannelMat = new THREE.MeshStandardMaterial({
+    color: 0x101216,
+    metalness: 0.06,
+    roughness: 0.72,
   });
   const carbonMat = new THREE.MeshStandardMaterial({
     color: 0x1e2128,
@@ -146,30 +173,6 @@ export function createVehicleCockpitRig(
     roughness: 0.14,
   });
 
-  // Soft vertical-gradient fade texture for the single central bike Light volumetric cone
-  const beamCanvas = document.createElement('canvas');
-  beamCanvas.width = 64;
-  beamCanvas.height = 128;
-  const bCtx = beamCanvas.getContext('2d')!;
-  const bGrad = bCtx.createLinearGradient(0, 0, 0, 128);
-  bGrad.addColorStop(0.0, 'rgba(255, 246, 212, 0.0)');
-  bGrad.addColorStop(0.22, 'rgba(255, 246, 212, 0.36)');
-  bGrad.addColorStop(0.75, 'rgba(255, 242, 198, 0.72)');
-  bGrad.addColorStop(1.0, 'rgba(255, 246, 212, 0.0)');
-  bCtx.fillStyle = bGrad;
-  bCtx.fillRect(0, 0, 64, 128);
-  const beamTex = new THREE.CanvasTexture(beamCanvas);
-
-  const beamConeMat = new THREE.MeshBasicMaterial({
-    color: 0xfff2c6,
-    map: beamTex,
-    transparent: true,
-    opacity: 0.0,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide,
-  });
-
   // Live out-front cycling computer display canvas (only redrawn when values change)
   const compCanvas = document.createElement('canvas');
   compCanvas.width = 256;
@@ -188,15 +191,29 @@ export function createVehicleCockpitRig(
   const contactShadowMat = new THREE.MeshBasicMaterial({
     map: textures.contactShadowMap,
     transparent: true,
-    opacity: 0.44,
+    opacity: 0.42,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
 
+  const tireContactShadowMat = new THREE.MeshBasicMaterial({
+    map: textures.contactShadowMap,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+
   disposables.push(
     frameRedMat,
+    frameWhiteMat,
+    bottleSmokeMat,
+    roundedSaddleMat,
+    saddleChannelMat,
     carbonMat,
     tireMat,
     alloyMat,
@@ -210,20 +227,31 @@ export function createVehicleCockpitRig(
     visorMat,
     tailLightMat,
     lightLensMat,
-    beamTex,
-    beamConeMat,
     compTex,
     compScreenMat,
-    contactShadowMat
+    contactShadowMat,
+    tireContactShadowMat
   );
 
-  // Soft radial ground contact shadow beneath bicycle (rests cleanly on top of tarmac)
-  const shadowGeo = new THREE.PlaneGeometry(1.15, 2.25);
+  // Roll-stabilized ground contact shadow rig beneath bicycle:
+  // pairs soft chassis ambient occlusion with dedicated rear-tire & steered front-tire contact patches
+  const contactShadowGroup = new THREE.Group();
+  root.add(contactShadowGroup);
+
+  const shadowGeo = new THREE.PlaneGeometry(1.12, 2.22);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowPlane = new THREE.Mesh(shadowGeo, contactShadowMat);
-  shadowPlane.position.set(0, 0.008, 0);
-  root.add(shadowPlane);
-  disposables.push(shadowGeo);
+  shadowPlane.position.set(0, 0.007, 0);
+  contactShadowGroup.add(shadowPlane);
+
+  const tirePatchGeo = new THREE.PlaneGeometry(0.19, 0.58);
+  tirePatchGeo.rotateX(-Math.PI / 2);
+  const rearTireShadow = new THREE.Mesh(tirePatchGeo, tireContactShadowMat);
+  rearTireShadow.position.set(0, 0.009, -0.56);
+  const frontTireShadow = new THREE.Mesh(tirePatchGeo, tireContactShadowMat);
+  frontTireShadow.position.set(0, 0.009, 0.56);
+  contactShadowGroup.add(rearTireShadow, frontTireShadow);
+  disposables.push(shadowGeo, tirePatchGeo);
 
   // --- Helper for creating a fixed frame tube between two local points ---
   function addFrameTube(
@@ -301,10 +329,56 @@ export function createVehicleCockpitRig(
   const ptBBR = new THREE.Vector3(-0.036, 0.34, -0.10);
   const ptSaddlePost = new THREE.Vector3(0, 0.94, -0.285);
 
-  addFrameTube(root, ptSeatTop, ptHeadTop, 0.02, 0.022, frameRedMat); // Top tube
-  addFrameTube(root, ptBB, ptHeadBot, 0.027, 0.025, frameRedMat); // Down tube
-  addFrameTube(root, ptBB, ptSeatTop, 0.022, 0.023, frameRedMat); // Seat tube
-  addFrameTube(root, ptHeadBot, ptHeadTop, 0.026, 0.026, frameRedMat); // Head tube
+  const framePaintMeshes: THREE.Mesh[] = [];
+  const classicTopTube = addFrameTube(root, ptSeatTop, ptHeadTop, 0.02, 0.022, frameRedMat); // Classic round top tube
+
+  // Sculpted flat-topped carbon aero top tube for the Aero White bike variant
+  const topTubeLen = ptSeatTop.distanceTo(ptHeadTop);
+  const aeroTopTubeShape = new THREE.Shape();
+  // Cross-section in local XY (+Y faces straight up): wide crisp flat upper deck, chamfered shoulders, tapered belly
+  aeroTopTubeShape.moveTo(-0.024, 0.0155);
+  aeroTopTubeShape.lineTo(0.024, 0.0155);
+  aeroTopTubeShape.quadraticCurveTo(0.029, 0.0155, 0.0285, 0.009);
+  aeroTopTubeShape.bezierCurveTo(0.027, -0.004, 0.021, -0.018, 0.011, -0.021);
+  aeroTopTubeShape.quadraticCurveTo(0, -0.0225, -0.011, -0.021);
+  aeroTopTubeShape.bezierCurveTo(-0.021, -0.018, -0.027, -0.004, -0.0285, 0.009);
+  aeroTopTubeShape.quadraticCurveTo(-0.029, 0.0155, -0.024, 0.0155);
+
+  const aeroTopTubeGeo = new THREE.ExtrudeGeometry(aeroTopTubeShape, {
+    depth: topTubeLen,
+    steps: 8,
+    bevelEnabled: false,
+    curveSegments: 10,
+  });
+  aeroTopTubeGeo.translate(0, 0, -topTubeLen * 0.5);
+  // Gently flare forward toward head tube (+Z) while keeping upper deck strictly flat
+  const ttPos = aeroTopTubeGeo.attributes.position;
+  for (let i = 0; i < ttPos.count; i++) {
+    const z = ttPos.getZ(i);
+    const t = THREE.MathUtils.clamp((z + topTubeLen * 0.5) / topTubeLen, 0, 1);
+    const widthScale = 0.88 + t * 0.28;
+    const depthScale = 0.90 + t * 0.22;
+    const y = ttPos.getY(i);
+    ttPos.setX(i, ttPos.getX(i) * widthScale);
+    ttPos.setY(i, y >= 0.012 ? y : y * depthScale);
+  }
+  aeroTopTubeGeo.computeVertexNormals();
+  disposables.push(aeroTopTubeGeo);
+
+  const aeroTopTube = new THREE.Mesh(aeroTopTubeGeo, frameWhiteMat);
+  aeroTopTube.castShadow = true;
+  aeroTopTube.receiveShadow = true;
+  aeroTopTube.position.copy(ptSeatTop).add(ptHeadTop).multiplyScalar(0.5);
+  aeroTopTube.lookAt(ptHeadTop);
+  aeroTopTube.visible = false;
+  root.add(aeroTopTube);
+
+  framePaintMeshes.push(
+    classicTopTube,
+    addFrameTube(root, ptBB, ptHeadBot, 0.027, 0.025, frameRedMat), // Down tube
+    addFrameTube(root, ptBB, ptSeatTop, 0.022, 0.023, frameRedMat), // Seat tube
+    addFrameTube(root, ptHeadBot, ptHeadTop, 0.026, 0.026, frameRedMat) // Head tube
+  );
   addFrameTube(root, ptSeatTop, ptRearL, 0.01, 0.011, carbonMat, 8); // Left seatstay
   addFrameTube(root, ptSeatTop, ptRearR, 0.01, 0.011, carbonMat, 8); // Right seatstay
   addFrameTube(root, ptBBL, ptRearL, 0.013, 0.011, carbonMat, 8); // Left chainstay
@@ -320,6 +394,67 @@ export function createVehicleCockpitRig(
   const bottleGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.18, 12);
   const rearLedGeo = new THREE.BoxGeometry(0.028, 0.048, 0.024);
   disposables.push(bbShellGeo, chainringGeo, saddleGeo, bottleGeo, rearLedGeo);
+
+  // Sculpted ergonomic rounded road saddle for the Aero White bike variant
+  const roundedSaddleGroup = new THREE.Group();
+  roundedSaddleGroup.position.set(0, 0.958, -0.27);
+  roundedSaddleGroup.visible = false;
+
+  const saddleShape = new THREE.Shape();
+  // Drawn in 2D (x = width, y = -Z so +y maps to rear tail after rotateX(-PI/2))
+  saddleShape.moveTo(0, 0.118);
+  saddleShape.bezierCurveTo(0.036, 0.118, 0.062, 0.104, 0.064, 0.072);
+  saddleShape.bezierCurveTo(0.065, 0.046, 0.052, 0.022, 0.036, -0.012);
+  saddleShape.bezierCurveTo(0.024, -0.038, 0.017, -0.088, 0.014, -0.122);
+  saddleShape.quadraticCurveTo(0.008, -0.138, 0, -0.138);
+  saddleShape.quadraticCurveTo(-0.008, -0.138, -0.014, -0.122);
+  saddleShape.bezierCurveTo(-0.017, -0.088, -0.024, -0.038, -0.036, -0.012);
+  saddleShape.bezierCurveTo(-0.052, 0.022, -0.065, 0.046, -0.064, 0.072);
+  saddleShape.bezierCurveTo(-0.062, 0.104, -0.036, 0.118, 0, 0.118);
+
+  const roundedSaddleShellGeo = new THREE.ExtrudeGeometry(saddleShape, {
+    depth: 0.012,
+    bevelEnabled: true,
+    bevelThickness: 0.012,
+    bevelSize: 0.011,
+    bevelSegments: 5,
+    curveSegments: 16,
+  });
+  roundedSaddleShellGeo.rotateX(-Math.PI / 2);
+  roundedSaddleShellGeo.translate(0, -0.006, 0);
+  // Subtle ergonomic crown & gentle upturned rear tail camber so the rear profile is sleek and curved
+  const rsPos = roundedSaddleShellGeo.attributes.position;
+  for (let i = 0; i < rsPos.count; i++) {
+    const x = rsPos.getX(i);
+    const y = rsPos.getY(i);
+    const z = rsPos.getZ(i);
+    const rearT = THREE.MathUtils.clamp((-z - 0.02) / 0.11, 0, 1);
+    const tailLift = rearT * rearT * 0.01;
+    const crownDrop = -(x * x) * 1.45;
+    rsPos.setY(i, y + tailLift + crownDrop);
+  }
+  roundedSaddleShellGeo.computeVertexNormals();
+
+  const saddleChannelGeo = new THREE.CapsuleGeometry(0.007, 0.085, 5, 8);
+  saddleChannelGeo.rotateX(Math.PI / 2);
+  saddleChannelGeo.scale(1.1, 0.32, 1.0);
+  const saddleRailGeo = new THREE.CylinderGeometry(0.0038, 0.0038, 0.14, 8);
+  saddleRailGeo.rotateX(Math.PI / 2);
+  const saddleClampGeo = new THREE.BoxGeometry(0.052, 0.016, 0.028);
+  disposables.push(roundedSaddleShellGeo, saddleChannelGeo, saddleRailGeo, saddleClampGeo);
+
+  const roundedSaddleShell = new THREE.Mesh(roundedSaddleShellGeo, roundedSaddleMat);
+  roundedSaddleShell.castShadow = true;
+  roundedSaddleShell.receiveShadow = true;
+  const saddleChannel = new THREE.Mesh(saddleChannelGeo, saddleChannelMat);
+  saddleChannel.position.set(0, 0.018, -0.018);
+  const railL = new THREE.Mesh(saddleRailGeo, alloyMat);
+  railL.position.set(0.024, -0.019, -0.015);
+  const railR = new THREE.Mesh(saddleRailGeo, alloyMat);
+  railR.position.set(-0.024, -0.019, -0.015);
+  const railClamp = new THREE.Mesh(saddleClampGeo, blackHardwareMat);
+  railClamp.position.set(0, -0.022, -0.016);
+  roundedSaddleGroup.add(roundedSaddleShell, saddleChannel, railL, railR, railClamp);
 
   const bbShell = new THREE.Mesh(bbShellGeo, carbonMat);
   bbShell.position.copy(ptBB);
@@ -338,7 +473,7 @@ export function createVehicleCockpitRig(
   const rearLed = new THREE.Mesh(rearLedGeo, tailLightMat);
   rearLed.position.set(0, 0.87, -0.285);
 
-  root.add(bbShell, chainring, saddle, bottle, rearLed);
+  root.add(bbShell, chainring, saddle, roundedSaddleGroup, bottle, rearLed);
 
   // Upper & lower chain lines on drive side (-X)
   addFrameTube(
@@ -374,8 +509,10 @@ export function createVehicleCockpitRig(
   const forkCrownR = new THREE.Vector3(-0.028, 0.69, -0.01);
   const frontHubL = new THREE.Vector3(0.058, WHEEL_RADIUS, 0.17);
   const frontHubR = new THREE.Vector3(-0.058, WHEEL_RADIUS, 0.17);
-  addFrameTube(frontForkPivot, forkCrownL, frontHubL, 0.016, 0.012, frameRedMat, 8);
-  addFrameTube(frontForkPivot, forkCrownR, frontHubR, 0.016, 0.012, frameRedMat, 8);
+  framePaintMeshes.push(
+    addFrameTube(frontForkPivot, forkCrownL, frontHubL, 0.016, 0.012, frameRedMat, 8),
+    addFrameTube(frontForkPivot, forkCrownR, frontHubR, 0.016, 0.012, frameRedMat, 8)
+  );
 
   // Steerer & forward stem
   const stemBase = new THREE.Vector3(0, 0.86, -0.04);
@@ -383,10 +520,59 @@ export function createVehicleCockpitRig(
   addFrameTube(frontForkPivot, new THREE.Vector3(0, 0.69, -0.01), stemBase, 0.018, 0.018, carbonMat, 10);
   addFrameTube(frontForkPivot, stemBase, stemTip, 0.018, 0.018, carbonMat, 10);
 
-  // Horizontal aero handlebar top bar (width 0.44m)
+  // Horizontal handlebar top bar (width 0.44m)
   const barL = new THREE.Vector3(0.22, 0.90, 0.075);
   const barR = new THREE.Vector3(-0.22, 0.90, 0.075);
-  addFrameTube(frontForkPivot, barL, barR, 0.017, 0.017, barTapeMat, 10);
+  const classicTopBar = addFrameTube(frontForkPivot, barL, barR, 0.017, 0.017, barTapeMat, 10);
+
+  // Flattened wing-profile carbon aero handlebar top section for the Aero White bike variant
+  const aeroBarWidth = 0.44;
+  const aeroWingShape = new THREE.Shape();
+  // Cross-section in 2D: X = front-to-back chord (+X = forward leading edge), Y = slim vertical thickness
+  aeroWingShape.moveTo(-0.026, 0.0068);
+  aeroWingShape.lineTo(0.021, 0.0074);
+  aeroWingShape.quadraticCurveTo(0.030, 0.0068, 0.030, 0.0);
+  aeroWingShape.quadraticCurveTo(0.029, -0.0074, 0.016, -0.008);
+  aeroWingShape.lineTo(-0.021, -0.0062);
+  aeroWingShape.quadraticCurveTo(-0.030, -0.004, -0.030, 0.0012);
+  aeroWingShape.quadraticCurveTo(-0.030, 0.0064, -0.026, 0.0068);
+
+  const aeroBarGeo = new THREE.ExtrudeGeometry(aeroWingShape, {
+    depth: aeroBarWidth,
+    steps: 24,
+    bevelEnabled: false,
+    curveSegments: 10,
+  });
+  // Extrusion runs along +Z; rotate so extrusion runs along X (-0.22..+0.22), chord along Z (+Z forward), thickness along Y
+  aeroBarGeo.translate(0, 0, -aeroBarWidth * 0.5);
+  aeroBarGeo.rotateY(-Math.PI / 2);
+  const abPos = aeroBarGeo.attributes.position;
+  for (let i = 0; i < abPos.count; i++) {
+    const x = abPos.getX(i);
+    const y = abPos.getY(i);
+    const z = abPos.getZ(i);
+    const ax = Math.abs(x);
+    // Smoothly blend center stem clamp (|x| < 0.042) & outer drop bends (|x| > 0.19) into broad flat aero wings
+    const centerBlend = 1 - THREE.MathUtils.smoothstep(ax, 0.022, 0.068);
+    const tipBlend = THREE.MathUtils.smoothstep(ax, 0.175, 0.22);
+    const roundBlend = Math.max(centerBlend * 0.72, tipBlend);
+    // Wide flat chord on the aero wing sections; slightly taller/narrower at stem clamp & outer bends
+    const chordScale = THREE.MathUtils.lerp(1.06, 0.56, roundBlend);
+    const heightScale = THREE.MathUtils.lerp(0.95, 1.85, roundBlend);
+    // Subtle ergonomic backward sweep on outer wings
+    const backSweep = (1 - centerBlend) * (1 - tipBlend) * 0.006;
+    abPos.setY(i, y * heightScale);
+    abPos.setZ(i, z * chordScale - backSweep);
+  }
+  aeroBarGeo.computeVertexNormals();
+  disposables.push(aeroBarGeo);
+
+  const aeroTopBar = new THREE.Mesh(aeroBarGeo, carbonMat);
+  aeroTopBar.position.set(0, 0.90, 0.075);
+  aeroTopBar.castShadow = true;
+  aeroTopBar.receiveShadow = true;
+  aeroTopBar.visible = false;
+  frontForkPivot.add(aeroTopBar);
 
   // Forward brake/shift hoods & curved road drops on both sides
   const hoodGeo = new THREE.BoxGeometry(0.042, 0.072, 0.095);
@@ -430,15 +616,12 @@ export function createVehicleCockpitRig(
   compGroup.add(compArm, compBody, compScreen);
   frontForkPivot.add(compGroup);
 
-  // --- 3. Single Central Bike Light ("Light") — 1 Housing, 1 SpotLight, 1 Volumetric Glow Cone ---
+  // --- 3. Single Central Bike Light ("Light") — 1 Housing & 1 Road-Casting SpotLight (no volumetric cone) ---
   const lightHousingGeo = new THREE.CylinderGeometry(0.028, 0.025, 0.095, 14);
   lightHousingGeo.rotateX(Math.PI / 2);
   const lightBezelGeo = new THREE.TorusGeometry(0.027, 0.005, 8, 16);
   const lightLensGeo = new THREE.CircleGeometry(0.024, 14);
-  const beamConeGeo = new THREE.ConeGeometry(2.1, 17, 16, 1, true);
-  beamConeGeo.rotateX(-Math.PI / 2);
-  beamConeGeo.translate(0, 0, 8.5);
-  disposables.push(lightHousingGeo, lightBezelGeo, lightLensGeo, beamConeGeo);
+  disposables.push(lightHousingGeo, lightBezelGeo, lightLensGeo);
 
   const lightHousing = new THREE.Mesh(lightHousingGeo, carbonMat);
   lightHousing.position.set(0, 0.855, 0.145);
@@ -447,12 +630,6 @@ export function createVehicleCockpitRig(
   const lightLens = new THREE.Mesh(lightLensGeo, lightLensMat);
   lightLens.position.set(0, 0.855, 0.195);
   frontForkPivot.add(lightHousing, lightBezel, lightLens);
-
-  const beamCone = new THREE.Mesh(beamConeGeo, beamConeMat);
-  beamCone.position.set(0, 0.85, 0.21);
-  beamCone.rotation.x = 0.055;
-  beamCone.visible = false;
-  frontForkPivot.add(beamCone);
 
   const centralSpotLight = new THREE.SpotLight(0xfff1cc, 0, 82, Math.PI * 0.27, 0.62, 1.2);
   centralSpotLight.position.set(0, 0.88, 0.21);
@@ -774,6 +951,9 @@ export function createVehicleCockpitRig(
     legRigs.push({ side, hipCapMesh, thighGroup, kneeMesh, shinGroup, shoeGroup });
   }
 
+  // --- 7b. Optional High-Detail Sculpted Anatomical Pro Cyclist Model (mounted on the same bike) ---
+  const proRider = createProRiderModel(root, ptBB);
+
   // Camera anchors:
   // - cockpitCameraAnchor ("Rider"): 1st-person cyclist eye view framing drop handlebars, gloved hands & live computer above HUD dock!
   // - hoodCameraAnchor ("Shoulder"): Over-the-shoulder stylized 3D cyclist view matching reference image!
@@ -792,6 +972,11 @@ export function createVehicleCockpitRig(
 
   let crankAngle = Math.PI * 0.35;
   let currentTorsoLean = 0;
+  let lastTotalTorsoRoll = 0;
+  let lastSteerAngle = 0;
+  let isFirstPersonMode = false;
+  let activeRiderModel: RiderModelType = 'classic';
+  let activeBikeModel: BikeModelType = 'classic';
   let lastCompKey = '';
 
   function redrawBikeComputer(speedKmh: number, gearLabel: string, cadence: number) {
@@ -914,18 +1099,76 @@ export function createVehicleCockpitRig(
     }
   }
 
-  function setFirstPersonMode(isFirstPerson: boolean) {
-    riderUpperBody.visible = !isFirstPerson;
-    legsGroup.visible = !isFirstPerson;
+  function syncRiderVisibility() {
+    const showClassicThirdPerson = !isFirstPersonMode && activeRiderModel === 'classic';
+    const showDetailedThirdPerson = !isFirstPersonMode && activeRiderModel === 'detailed';
+
+    riderUpperBody.visible = showClassicThirdPerson;
+    legsGroup.visible = showClassicThirdPerson;
     for (let i = 0; i < forearmMeshes.length; i++) {
-      forearmMeshes[i].visible = !isFirstPerson;
+      forearmMeshes[i].visible = showClassicThirdPerson;
     }
-    firstPersonArmsGroup.visible = isFirstPerson;
+    for (let i = 0; i < gloveMeshes.length; i++) {
+      // Classic gloves stay visible in both Classic 3rd-person and 1st-person Rider view; hidden when Pro Detailed gloves are shown
+      gloveMeshes[i].visible = !showDetailedThirdPerson;
+    }
+    proRider.setVisible(showDetailedThirdPerson);
+    firstPersonArmsGroup.visible = isFirstPersonMode;
+  }
+
+  function setFirstPersonMode(isFirstPerson: boolean) {
+    if (isFirstPersonMode === isFirstPerson) return;
+    isFirstPersonMode = isFirstPerson;
+    syncRiderVisibility();
+  }
+
+  function setRiderModel(model: RiderModelType) {
+    if (activeRiderModel === model) return;
+    activeRiderModel = model;
+    syncRiderVisibility();
+    if (activeRiderModel === 'detailed') {
+      proRider.updatePose({
+        crankAngle,
+        steerAngle: lastSteerAngle,
+        currentTorsoLean,
+        totalTorsoRoll: lastTotalTorsoRoll,
+        crankRadius: CRANK_RADIUS,
+        thighLen: THIGH_LEN,
+        shinLen: SHIN_LEN,
+      });
+    }
+  }
+
+  function setBikeModel(model: BikeModelType) {
+    if (activeBikeModel === model) return;
+    activeBikeModel = model;
+    const isWhite = model === 'white';
+    const nextFrameMat = isWhite ? frameWhiteMat : frameRedMat;
+    for (let i = 0; i < framePaintMeshes.length; i++) {
+      framePaintMeshes[i].material = nextFrameMat;
+    }
+    classicTopTube.visible = !isWhite;
+    aeroTopTube.visible = isWhite;
+    classicTopBar.visible = !isWhite;
+    aeroTopBar.visible = isWhite;
+    bottle.material = isWhite ? bottleSmokeMat : whiteGearMat;
+    saddle.visible = !isWhite;
+    roundedSaddleGroup.visible = isWhite;
   }
 
   // Initialize pose & computer screen for frame 0
   redrawBikeComputer(0, '1', 0);
   updateLimbs(0);
+  proRider.updatePose({
+    crankAngle,
+    steerAngle: 0,
+    currentTorsoLean: 0,
+    totalTorsoRoll: 0,
+    crankRadius: CRANK_RADIUS,
+    thighLen: THIGH_LEN,
+    shinLen: SHIN_LEN,
+  });
+  syncRiderVisibility();
 
   function update(
     dt: number,
@@ -939,8 +1182,16 @@ export function createVehicleCockpitRig(
     lightOn: boolean,
     nightBacklight: number
   ) {
-    // 1. Steer front fork, wheel, handlebars, bike computer & central Light together
+    // 1. Steer front fork, wheel, handlebars, bike computer, central Light & front tire contact patch together
     frontForkPivot.rotation.y = steerAngle;
+    frontTireShadow.position.set(
+      0.17 * Math.sin(steerAngle),
+      0.009,
+      0.39 + 0.17 * Math.cos(steerAngle)
+    );
+    frontTireShadow.rotation.y = steerAngle;
+    contactShadowMat.opacity = 0.42 - nightBacklight * 0.12;
+    tireContactShadowMat.opacity = 0.72 - nightBacklight * 0.16;
 
     // 2. Spin rear & front aero wheels forward (+rotation.x rolls along +Z)
     const wheelSpinDelta = (speedMs / WHEEL_RADIUS) * dt;
@@ -979,6 +1230,7 @@ export function createVehicleCockpitRig(
           ? -Math.sin(crankAngle) * (0.018 + 0.022 * speedLeanFactor) * Math.min(1, cadenceRpm / 90)
           : 0;
       const totalTorsoRoll = currentTorsoLean + pedalCounterSway;
+      lastTotalTorsoRoll = totalTorsoRoll;
 
       torsoLeanPivot.rotation.z = totalTorsoRoll;
       // Slight inward shoulder yaw & hip weight shift into the corner
@@ -993,22 +1245,31 @@ export function createVehicleCockpitRig(
       headGroup.rotation.z = -totalTorsoRoll * 0.48;
     }
 
+    lastSteerAngle = steerAngle;
     crankPivot.rotation.x = crankAngle;
     updateLimbs(steerAngle);
+    if (activeRiderModel === 'detailed') {
+      proRider.updatePose({
+        crankAngle,
+        steerAngle,
+        currentTorsoLean,
+        totalTorsoRoll: lastTotalTorsoRoll,
+        crankRadius: CRANK_RADIUS,
+        thighLen: THIGH_LEN,
+        shinLen: SHIN_LEN,
+      });
+    }
 
     // 5. Update live cycling computer readout
     const speedKmh = Math.round(Math.max(0, speedMs) * 3.6);
     redrawBikeComputer(speedKmh, gearLabel, cadenceRpm);
     compScreenMat.emissiveIntensity = 0.45 + nightBacklight * 0.55;
 
-    // 6. Single Central Bike Light ("Light") SpotLight + soft volumetric beam cone
+    // 6. Single Central Bike Light ("Light") SpotLight casting clean road illumination (no volumetric beam cone)
     const targetIntensity = lightOn ? 78 : 0;
     centralSpotLight.intensity +=
       (targetIntensity - centralSpotLight.intensity) * (1 - Math.exp(-9 * Math.max(dt, 0.016)));
     lightLensMat.emissiveIntensity = lightOn ? 3.2 : 0.15;
-    const coneAlpha = lightOn ? 0.032 + nightBacklight * 0.052 : 0;
-    beamConeMat.opacity = coneAlpha;
-    beamCone.visible = coneAlpha > 0.005;
 
     // Rear red tail LED glows brighter at night or when Light is active
     tailLightMat.emissiveIntensity = lightOn || nightBacklight > 0.35 ? 1.8 : 0.55;
@@ -1027,15 +1288,24 @@ export function createVehicleCockpitRig(
     }
   }
 
+  function setGroundRoll(rollRad: number) {
+    // Counter-rotate ground contact shadow group around local Z so tire & chassis contact decals stay flush on tarmac
+    contactShadowGroup.rotation.z = -rollRad;
+  }
+
   return {
     root,
     cockpitCameraAnchor,
     hoodCameraAnchor,
     setFirstPersonMode,
+    setRiderModel,
+    setBikeModel,
+    setGroundRoll,
     getCrankAngle: () => crankAngle,
     getFrontLightWorldRay,
     update,
     dispose: () => {
+      proRider.dispose();
       disposables.forEach((d) => d.dispose());
     },
   };

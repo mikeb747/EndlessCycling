@@ -7,6 +7,7 @@ import type {
   HudSnapshot,
   WeatherMode,
 } from '../game/types';
+import { TelemetryGraph, type TelemetrySample } from './TelemetryGraph';
 
 interface DrivingHudProps {
   hud: HudSnapshot;
@@ -14,9 +15,12 @@ interface DrivingHudProps {
   cameraMode: CameraMode;
   muted: boolean;
   dockExpanded: boolean;
+  graphOpen: boolean;
+  telemetryHistory: TelemetrySample[];
   track: TrackData;
   onUpdateEnv: (patch: Partial<EnvironmentSettings>) => void;
   onToggleDock: () => void;
+  onToggleGraph: () => void;
   onCycleCamera: () => void;
   onToggleMute: () => void;
   onResetToRoad: () => void;
@@ -52,9 +56,12 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
   cameraMode,
   muted,
   dockExpanded,
+  graphOpen,
+  telemetryHistory,
   track,
   onUpdateEnv,
   onToggleDock,
+  onToggleGraph,
   onCycleCamera,
   onToggleMute,
   onResetToRoad,
@@ -155,26 +162,8 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
         </div>
       )}
 
-      {/* Top-Right Compact Utility Controls */}
+      {/* Top-Right Compact Mute Button */}
       <div className="fixed top-4 right-4 sm:top-5 sm:right-5 pointer-events-auto flex items-center gap-2">
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label={`Switch camera view (currently ${cameraLabel})`}
-          title={`Camera: ${cameraLabel} [C]`}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onCycleCamera();
-          }}
-          className="h-10 px-3 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
-        >
-          <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M4 8h3l2-2h6l2 2h3v10H4V8z" strokeLinejoin="round" />
-            <circle cx="12" cy="13" r="3" />
-          </svg>
-          <span>{cameraLabel}</span>
-        </button>
-
         <button
           type="button"
           tabIndex={-1}
@@ -198,7 +187,13 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
             </svg>
           )}
         </button>
+      </div>
 
+      {/* Bottom-Left Reset & Pause Controls */}
+      <div
+        data-testid="bottom-left-controls"
+        className="fixed bottom-4 left-4 sm:bottom-5 sm:left-5 pointer-events-auto flex items-center gap-2"
+      >
         <button
           type="button"
           tabIndex={-1}
@@ -208,7 +203,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
             e.currentTarget.blur();
             onResetToRoad();
           }}
-          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
         >
           <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
             <path d="M4 12a8 8 0 1 0 2.3-5.6L4 8.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -225,7 +220,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
             e.currentTarget.blur();
             onPause();
           }}
-          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+          className="w-10 h-10 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] flex items-center justify-center cursor-pointer shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
         >
           <svg viewBox="0 0 24 24" className="w-4 h-4" fill="currentColor">
             <rect x="6" y="5" width="4" height="14" rx="1" />
@@ -234,180 +229,243 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
         </button>
       </div>
 
-      {/* Bottom-Right Compact SVG Valley Loop Minimap */}
+      {/* Bottom-Right Valley Loop Minimap + Camera Position Switcher */}
       <div
-        className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 hidden md:block rounded-xl bg-[rgba(20,31,25,0.84)] border border-[rgba(246,243,232,0.16)] p-2 shadow-[0_6px_18px_rgba(8,14,10,0.38)]"
-        aria-hidden="true"
+        data-testid="bottom-right-controls"
+        className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 flex flex-col items-end gap-2"
       >
-        <svg width={minimapData.size} height={minimapData.size} viewBox={`0 0 ${minimapData.size} ${minimapData.size}`}>
-          <path
-            d={minimapData.d}
-            fill="none"
-            stroke="rgba(246,243,232,0.28)"
-            strokeWidth="5"
-            strokeLinejoin="round"
-          />
-          <path
-            d={minimapData.d}
-            fill="none"
-            stroke="#c6d4c8"
-            strokeWidth="2.2"
-            strokeLinejoin="round"
-          />
-          {nextCpMapPos && (
-            <circle
-              cx={nextCpMapPos.mx}
-              cy={nextCpMapPos.my}
-              r="4"
-              fill="#e9b44c"
-              stroke="#16221b"
-              strokeWidth="1.5"
+        <div
+          className="hidden md:block rounded-xl bg-[rgba(20,31,25,0.84)] border border-[rgba(246,243,232,0.16)] p-2 shadow-[0_6px_18px_rgba(8,14,10,0.38)]"
+          aria-hidden="true"
+        >
+          <svg width={minimapData.size} height={minimapData.size} viewBox={`0 0 ${minimapData.size} ${minimapData.size}`}>
+            <path
+              d={minimapData.d}
+              fill="none"
+              stroke="rgba(246,243,232,0.28)"
+              strokeWidth="5"
+              strokeLinejoin="round"
             />
-          )}
-          <g transform={`translate(${playerMapPos.mx.toFixed(1)}, ${playerMapPos.my.toFixed(1)}) rotate(${playerArrowDeg.toFixed(1)})`}>
-            <polygon points="0,-6.5 4.8,5.5 0,2.8 -4.8,5.5" fill="#4fc3ff" stroke="#101a14" strokeWidth="1.3" />
-          </g>
-        </svg>
-      </div>
+            <path
+              d={minimapData.d}
+              fill="none"
+              stroke="#c6d4c8"
+              strokeWidth="2.2"
+              strokeLinejoin="round"
+            />
+            {nextCpMapPos && (
+              <circle
+                cx={nextCpMapPos.mx}
+                cy={nextCpMapPos.my}
+                r="4"
+                fill="#e9b44c"
+                stroke="#16221b"
+                strokeWidth="1.5"
+              />
+            )}
+            <g transform={`translate(${playerMapPos.mx.toFixed(1)}, ${playerMapPos.my.toFixed(1)}) rotate(${playerArrowDeg.toFixed(1)})`}>
+              <polygon points="0,-6.5 4.8,5.5 0,2.8 -4.8,5.5" fill="#4fc3ff" stroke="#101a14" strokeWidth="1.3" />
+            </g>
+          </svg>
+        </div>
 
-      {/* Bottom-Center Unified Collapsible Environment & Weather Control Dock */}
-      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 max-w-[min(980px,94vw)] pointer-events-auto flex flex-col items-center">
         <button
           type="button"
           tabIndex={-1}
-          aria-expanded={dockExpanded}
-          aria-label={dockExpanded ? 'Hide environment controls' : 'Show environment controls'}
+          data-testid="camera-button"
+          aria-label={`Switch camera view (currently ${cameraLabel})`}
+          title={`Camera: ${cameraLabel} [C]`}
           onClick={(e) => {
             e.currentTarget.blur();
-            onToggleDock();
+            onCycleCamera();
           }}
-          className="px-3 py-0.5 rounded-t-lg bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border border-b-0 border-[rgba(246,243,232,0.18)] text-[11px] font-semibold tracking-wide text-[#dbe4dc] flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+          className="pointer-events-auto h-10 px-3 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(32,49,39,0.94)] border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-[0_6px_18px_rgba(8,14,10,0.38)] focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
         >
-          <span>{dockExpanded ? '▾ Hide Controls' : '▴ Lighting & Weather'}</span>
+          <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M4 8h3l2-2h6l2 2h3v10H4V8z" strokeLinejoin="round" />
+            <circle cx="12" cy="13" r="3" />
+          </svg>
+          <span>{cameraLabel}</span>
         </button>
+      </div>
 
-        {dockExpanded && (
-          <div
-            data-testid="environment-dock"
-            className="w-full rounded-xl bg-[rgba(20,31,25,0.92)] border border-[rgba(246,243,232,0.2)] shadow-[0_8px_24px_rgba(8,14,10,0.48)] px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-[#f6f3e8]"
-          >
-            {/* Time of Day Continuous Slider & Presets */}
-            <div className="flex items-center gap-2">
-              <label htmlFor="time-of-day-slider" className="font-mono-num font-semibold text-[#f6f3e8] whitespace-nowrap">
-                {formatTimeOfDay(env.timeOfDay)}
-              </label>
-              <span className="text-[#a5b5a8] whitespace-nowrap hidden xl:inline">
-                {getTimeLabel(env.timeOfDay)}
-              </span>
-              <input
-                id="time-of-day-slider"
-                type="range"
-                min={0}
-                max={23.95}
-                step={0.1}
-                value={env.timeOfDay}
-                aria-label="Time of day"
-                onChange={(e) => {
-                  onUpdateEnv({
-                    timeOfDay: parseFloat(e.target.value),
-                    autoCycleTime: false,
-                  });
-                }}
-                className="dales-slider w-20 sm:w-24"
-              />
-              <div className="flex items-center gap-0.5 bg-[rgba(12,19,15,0.65)] p-0.5 rounded-lg">
-                {TIME_PRESETS.map((preset) => {
-                  const active = Math.abs(env.timeOfDay - preset.hour) < 1.3;
-                  return (
+      {/* Bottom-Center Flush Collapsible Dock: Time & Weather + Graph Tabs (Zero bottom padding when hidden) */}
+      <div
+        data-testid="bottom-center-dock"
+        className="fixed bottom-0 left-1/2 -translate-x-1/2 max-w-[min(980px,92vw)] pointer-events-auto flex flex-col items-center"
+      >
+        {(graphOpen || dockExpanded) && (
+          <div className="mb-1.5 flex flex-col items-center gap-1.5 w-full">
+            {graphOpen && <TelemetryGraph samples={telemetryHistory} />}
+
+            {dockExpanded && (
+              <div
+                data-testid="environment-dock"
+                className="w-full rounded-xl bg-[rgba(20,31,25,0.92)] border border-[rgba(246,243,232,0.2)] shadow-[0_8px_24px_rgba(8,14,10,0.48)] px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-[#f6f3e8]"
+              >
+                {/* Time of Day Continuous Slider & Presets */}
+                <div className="flex items-center gap-2">
+                  <label htmlFor="time-of-day-slider" className="font-mono-num font-semibold text-[#f6f3e8] whitespace-nowrap">
+                    {formatTimeOfDay(env.timeOfDay)}
+                  </label>
+                  <span className="text-[#a5b5a8] whitespace-nowrap hidden xl:inline">
+                    {getTimeLabel(env.timeOfDay)}
+                  </span>
+                  <input
+                    id="time-of-day-slider"
+                    type="range"
+                    min={0}
+                    max={23.95}
+                    step={0.1}
+                    value={env.timeOfDay}
+                    aria-label="Time of day"
+                    onChange={(e) => {
+                      onUpdateEnv({
+                        timeOfDay: parseFloat(e.target.value),
+                        autoCycleTime: false,
+                      });
+                    }}
+                    className="dales-slider w-20 sm:w-24"
+                  />
+                  <div className="flex items-center gap-0.5 bg-[rgba(12,19,15,0.65)] p-0.5 rounded-lg">
+                    {TIME_PRESETS.map((preset) => {
+                      const active = Math.abs(env.timeOfDay - preset.hour) < 1.3;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          tabIndex={-1}
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            onUpdateEnv({ timeOfDay: preset.hour, autoCycleTime: false });
+                          }}
+                          className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-[#e9b44c] text-[#16221b]'
+                              : 'text-[#cfd9d1] hover:text-white'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
                     <button
-                      key={preset.label}
                       type="button"
                       tabIndex={-1}
+                      aria-pressed={env.autoCycleTime}
                       onClick={(e) => {
                         e.currentTarget.blur();
-                        onUpdateEnv({ timeOfDay: preset.hour, autoCycleTime: false });
+                        onUpdateEnv({ autoCycleTime: !env.autoCycleTime });
                       }}
                       className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        active
-                          ? 'bg-[#e9b44c] text-[#16221b]'
-                          : 'text-[#cfd9d1] hover:text-white'
+                        env.autoCycleTime
+                          ? 'bg-[#4fa845] text-[#f6f3e8]'
+                          : 'text-[#a5b5a8] hover:text-white'
                       }`}
                     >
-                      {preset.label}
+                      Cycle
                     </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-pressed={env.autoCycleTime}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onUpdateEnv({ autoCycleTime: !env.autoCycleTime });
-                  }}
-                  className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    env.autoCycleTime
-                      ? 'bg-[#4fa845] text-[#f6f3e8]'
-                      : 'text-[#a5b5a8] hover:text-white'
-                  }`}
-                >
-                  Cycle
-                </button>
-              </div>
-            </div>
+                  </div>
+                </div>
 
-            <div className="hidden lg:block h-4 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
+                <div className="hidden lg:block h-4 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
 
-            {/* Weather Controls */}
-            <div className="flex items-center gap-0.5 bg-[rgba(12,19,15,0.65)] p-0.5 rounded-lg" role="group" aria-label="Weather controls">
-              {WEATHER_OPTIONS.map((w) => {
-                const active = env.weather === w.id;
-                return (
+                {/* Weather Controls */}
+                <div className="flex items-center gap-0.5 bg-[rgba(12,19,15,0.65)] p-0.5 rounded-lg" role="group" aria-label="Weather controls">
+                  {WEATHER_OPTIONS.map((w) => {
+                    const active = env.weather === w.id;
+                    return (
+                      <button
+                        key={w.id}
+                        type="button"
+                        tabIndex={-1}
+                        aria-pressed={active}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          onUpdateEnv({ weather: w.id });
+                        }}
+                        className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-[#3b9eff] text-[#0f1a15]'
+                            : 'text-[#cfd9d1] hover:text-white'
+                        }`}
+                      >
+                        {w.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="hidden lg:block h-4 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
+
+                {/* Single Central Bike Light Toggle */}
+                <div className="flex items-center gap-1">
                   <button
-                    key={w.id}
                     type="button"
                     tabIndex={-1}
-                    aria-pressed={active}
+                    aria-pressed={hud.lightActive}
                     onClick={(e) => {
                       e.currentTarget.blur();
-                      onUpdateEnv({ weather: w.id });
+                      onUpdateEnv({ lightOverride: !hud.lightActive });
                     }}
-                    className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                      active
-                        ? 'bg-[#3b9eff] text-[#0f1a15]'
-                        : 'text-[#cfd9d1] hover:text-white'
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                      hud.lightActive
+                        ? 'bg-[#e9b44c] text-[#16221b] border-[#e9b44c]'
+                        : 'bg-[rgba(12,19,15,0.55)] text-[#cfd9d1] border-[rgba(246,243,232,0.16)] hover:text-white'
                     }`}
                   >
-                    {w.label}
+                    Light {hud.lightActive ? 'On' : 'Off'}
                   </button>
-                );
-              })}
-            </div>
-
-            <div className="hidden lg:block h-4 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
-
-            {/* Single Central Bike Light Toggle */}
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-pressed={hud.lightActive}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onUpdateEnv({ lightOverride: !hud.lightActive });
-                }}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
-                  hud.lightActive
-                    ? 'bg-[#e9b44c] text-[#16221b] border-[#e9b44c]'
-                    : 'bg-[rgba(12,19,15,0.55)] text-[#cfd9d1] border-[rgba(246,243,232,0.16)] hover:text-white'
-                }`}
-              >
-                Light {hud.lightActive ? 'On' : 'Off'}
-              </button>
-            </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
+
+        {/* Side-by-side Flush Bottom Tabs: Time & Weather | Graph */}
+        <div className="flex items-end gap-1.5">
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="time-weather-tab"
+            aria-expanded={dockExpanded}
+            aria-label={dockExpanded ? 'Hide Time and Weather controls' : 'Show Time and Weather controls'}
+            title="Time & Weather [H]"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleDock();
+            }}
+            className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
+              dockExpanded
+                ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(233,180,76,0.5)] text-[#e9b44c]'
+                : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
+            }`}
+          >
+            <span>{dockExpanded ? '▾ Time & Weather' : '▴ Time & Weather'}</span>
+          </button>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="graph-tab"
+            aria-expanded={graphOpen}
+            aria-label={graphOpen ? 'Hide Speed and Gear Graph' : 'Show Speed and Gear Graph'}
+            title="Speed & Gear Graph [G]"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleGraph();
+            }}
+            className={`px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-semibold tracking-wide flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#e9b44c] transition-colors ${
+              graphOpen
+                ? 'bg-[rgba(30,46,37,0.96)] border-[rgba(56,211,255,0.55)] text-[#38d3ff]'
+                : 'bg-[rgba(20,31,25,0.92)] hover:bg-[rgba(30,46,37,0.96)] border-[rgba(246,243,232,0.18)] text-[#dbe4dc]'
+            }`}
+          >
+            <span>{graphOpen ? '▾ Graph' : '▴ Graph'}</span>
+          </button>
+        </div>
       </div>
     </div>
   );
 };
+

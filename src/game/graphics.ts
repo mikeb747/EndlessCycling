@@ -1,14 +1,28 @@
 import type {
   AdvancedGraphicsSettings,
+  BikeModelType,
   CameraMode,
   GamePhase,
   GraphicsConfig,
   GraphicsQuality,
+  RiderModelType,
 } from './types';
 
 export const GRAPHICS_PRESETS: readonly GraphicsQuality[] = ['low', 'medium', 'high'] as const;
 
 export const DEFAULT_GRAPHICS_QUALITY: GraphicsQuality = 'high';
+
+export const RIDER_MODELS: readonly RiderModelType[] = ['classic', 'detailed'] as const;
+
+export const DEFAULT_RIDER_MODEL: RiderModelType = 'detailed';
+
+export const BIKE_MODELS: readonly BikeModelType[] = ['classic', 'white'] as const;
+
+export const DEFAULT_BIKE_MODEL: BikeModelType = 'classic';
+
+export function getDefaultRiderModelForQuality(quality: GraphicsQuality): RiderModelType {
+  return quality === 'low' ? 'classic' : 'detailed';
+}
 
 export const MIN_FOV = 50;
 export const MAX_FOV = 105;
@@ -20,10 +34,12 @@ export const DEFAULT_MOTION_BLUR_INTENSITY = 65;
 
 export const MIN_BLOOM_INTENSITY = 0;
 export const MAX_BLOOM_INTENSITY = 100;
-export const DEFAULT_BLOOM_INTENSITY = 25;
+export const DEFAULT_BLOOM_INTENSITY = 0;
 
 export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   fov: DEFAULT_FOV,
+  riderModel: DEFAULT_RIDER_MODEL,
+  bikeModel: DEFAULT_BIKE_MODEL,
   motionBlur: true,
   motionBlurIntensity: DEFAULT_MOTION_BLUR_INTENSITY,
   bloomIntensity: DEFAULT_BLOOM_INTENSITY,
@@ -33,6 +49,14 @@ export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
 
 export function isGraphicsQuality(value: unknown): value is GraphicsQuality {
   return value === 'low' || value === 'medium' || value === 'high';
+}
+
+export function isRiderModel(value: unknown): value is RiderModelType {
+  return value === 'classic' || value === 'detailed';
+}
+
+export function isBikeModel(value: unknown): value is BikeModelType {
+  return value === 'classic' || value === 'white';
 }
 
 export function clampFov(value: number): number {
@@ -61,6 +85,8 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
   const obj = raw as Record<string, unknown>;
   return {
     fov: typeof obj.fov === 'number' ? clampFov(obj.fov) : DEFAULT_FOV,
+    riderModel: isRiderModel(obj.riderModel) ? obj.riderModel : DEFAULT_RIDER_MODEL,
+    bikeModel: isBikeModel(obj.bikeModel) ? obj.bikeModel : DEFAULT_BIKE_MODEL,
     motionBlur: typeof obj.motionBlur === 'boolean' ? obj.motionBlur : true,
     motionBlurIntensity:
       typeof obj.motionBlurIntensity === 'number'

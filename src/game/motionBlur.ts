@@ -24,8 +24,8 @@ export interface BloomTargetParams {
 
 /**
  * Pure deterministic mapping from the user's Bloom Intensity slider (0..100%)
- * to UnrealBloomPass parameters calibrated for linear HDR sky/sun/headlight glow
- * without ever washing out the blue daylight sky.
+ * to UnrealBloomPass parameters calibrated strictly for high-luminance HDR peaks
+ * (solar disk, bike light, night reflectors) so normal terrain, walls, and sky never glow.
  */
 export function computeBloomParams(bloomIntensityPercent: number): BloomTargetParams {
   const clamped = clampBloomIntensity(bloomIntensityPercent);
@@ -33,18 +33,18 @@ export function computeBloomParams(bloomIntensityPercent: number): BloomTargetPa
     return {
       enabled: false,
       strength: 0,
-      radius: 0.42,
-      threshold: 0.9,
+      radius: 0.24,
+      threshold: 1.38,
     };
   }
   const norm = clamped / 100;
   return {
     enabled: true,
-    // Gentle non-linear curve gives fine control at low display contrast while allowing vivid glow near 100%
-    strength: Math.pow(norm, 1.15) * 0.95,
-    radius: 0.34 + norm * 0.24,
-    // Threshold stays cleanly above blue sky luminance (~0.24..0.63) so only sun, bright cloud crowns & lights bloom
-    threshold: 0.94 - norm * 0.14,
+    // Subtle restrained glow curve so even higher settings never wash out or over-glow the scene
+    strength: Math.pow(norm, 1.35) * 0.36,
+    radius: 0.2 + norm * 0.2,
+    // High linear-HDR threshold (>1.16) isolates only genuine bright emissive highlights
+    threshold: 1.38 - norm * 0.22,
   };
 }
 
@@ -111,13 +111,13 @@ export function computeMotionBlurParams(
     1
   );
 
-  // Smooth progressive ramp tuned for tactile road/verge speed perception in cockpit & chase views
-  const cameraSpeedBoost = cameraMode === 'chase' ? 0.96 : 0.92;
-  const strength = clamp(Math.pow(norm, 1.55) * cameraSpeedBoost * intensityScale, 0, 1.0);
+  // Responsive progressive ramp so cruising speeds (25-45 km/h) clearly convey speed up to 70 km/h sprint
+  const cameraSpeedBoost = cameraMode === 'chase' ? 1.0 : 0.96;
+  const strength = clamp(Math.pow(norm, 1.08) * cameraSpeedBoost * intensityScale, 0, 1.0);
   const centerX = 0.5 - clamp(steerAngle * 0.14, -0.09, 0.09);
-  const turnShear = clamp(steerAngle, -0.6, 0.6) * norm * 0.26 * intensityScale;
-  const chromaticAmount = smoothstep(0.32, 1.0, norm) * 0.0042 * intensityScale;
-  const vignetteAmount = norm * norm * 0.14 * intensityScale;
+  const turnShear = clamp(steerAngle, -0.6, 0.6) * norm * 0.30 * intensityScale;
+  const chromaticAmount = smoothstep(0.24, 1.0, norm) * 0.0056 * intensityScale;
+  const vignetteAmount = norm * norm * 0.15 * intensityScale;
   const cockpitProtect = cameraMode === 'cockpit' ? 1.0 : 0.0;
 
   return {
@@ -131,10 +131,14 @@ export function computeMotionBlurParams(
   };
 }
 
+export const BIKE_MOTION_BLUR_SCALE = 0.4; // 40% blur on bike, handlebars, and rider arms vs world objects
+
 /**
- * Custom Three.js post-processing shader for speed-driven radial optical-flow motion blur.
- * Keeps the central horizon vanishing point crisp so upcoming bends, checkpoints, and roadside
- * distance marker posts remain readable while peripheral tarmac, walls, and trees streak dynamically.
+ * Custom Three.js post-processing shader for depth-aware speed-driven radial optical-flow motion blur.
+ * Uses the WebGL2 scene depth buffer so:
+ *  - Open sky, clouds, and distant horizon hills remain crystal-clear (depth-based skyClarityMask)
+ *  - Close road signs, passing trees, and overhead arches get full motion blur even above the horizon
+ *  - Bike frame, handlebars, computer, and rider arms receive 40% of surrounding world blur
  */
 export const SpeedMotionBlurShader = {
   name: 'SpeedMotionBlurShader',
@@ -143,6 +147,12 @@ export const SpeedMotionBlurShader = {
   },
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
+    tDepth: { value: null as THREE.Texture | null },
+    uUseDepth: { value: 0.0 },
+    uCameraNear: { value: 0.1 },
+    uCameraFar: { value: 900.0 },
+    uCameraModeId: { value: 0.0 }, // 0 = cockpit, 1 = hood, 2 = chase
+    uBikeBlurScale: { value: BIKE_MOTION_BLUR_SCALE },
     uStrength: { value: 0.0 },
     uCenter: { value: new THREE.Vector2(0.5, 0.56) },
     uAspect: { value: 16 / 9 },
@@ -161,6 +171,12 @@ export const SpeedMotionBlurShader = {
   `,
   fragmentShader: /* glsl */ `
     uniform sampler2D tDiffuse;
+    uniform sampler2D tDepth;
+    uniform float uUseDepth;
+    uniform float uCameraNear;
+    uniform float uCameraFar;
+    uniform float uCameraModeId;
+    uniform float uBikeBlurScale;
     uniform float uStrength;
     uniform vec2 uCenter;
     uniform float uAspect;
@@ -177,73 +193,134 @@ export const SpeedMotionBlurShader = {
       return fract(magic.z * fract(dot(p, magic.xy)));
     }
 
+    float getLinearDepth(float depthSample, float nearZ, float farZ) {
+      float zNdc = depthSample * 2.0 - 1.0;
+      return (2.0 * nearZ * farZ) / max(0.0001, (farZ + nearZ - zNdc * (farZ - nearZ)));
+    }
+
+    float computeBikeMask(float linearDepth, vec2 uv, float modeId) {
+      if (modeId < 0.5) {
+        // First-person Rider view: bike frame, handlebars, computer, and translucent arms sit within 0.1..1.45m
+        return 1.0 - smoothstep(1.32, 1.68, linearDepth);
+      } else if (modeId < 1.5) {
+        // Over-the-shoulder view: bike & rider sit within ~2.6m of camera
+        float lateralBand = smoothstep(0.46, 0.24, abs(uv.x - 0.5));
+        return (1.0 - smoothstep(2.25, 2.75, linearDepth)) * lateralBand;
+      } else {
+        // Chase cam: cyclist + bike sit ~3.1..4.7m ahead in center-lower silhouette (keep outer tarmac at 100%)
+        float centerBand = smoothstep(0.24, 0.13, abs(uv.x - 0.5)) * smoothstep(0.68, 0.48, uv.y);
+        return (1.0 - smoothstep(4.35, 4.95, linearDepth)) * centerBand;
+      }
+    }
+
     void main() {
       vec4 baseColor = texture2D(tDiffuse, vUv);
-      if (uStrength <= 0.001) {
-        gl_FragColor = baseColor;
-        return;
+      vec3 finalCol = baseColor.rgb;
+
+      if (uStrength > 0.001) {
+        vec2 delta = vUv - uCenter;
+        // Aspect-corrected radial distance so focal clear zone is a smooth natural oval
+        vec2 aspectDelta = vec2(delta.x * uAspect * 0.62, delta.y);
+        float radialDist = length(aspectDelta);
+
+        // Tight clear central focus protects vanishing point while trees, signs & overhead arches blur crisply
+        float edgeMask = smoothstep(0.06, 0.36, radialDist);
+
+        // Depth-aware masks: keep open sky & far hills crystal-clear while allowing close trees,
+        // road signs, and overhead arches above the horizon to receive full motion blur!
+        float linearDepth = 60.0;
+        float skyClarityMask = 1.0 - smoothstep(uCenter.y + 0.015, uCenter.y + 0.18, vUv.y);
+        float bikeMask = 0.0;
+        float nearObjectBoost = 1.0;
+
+        if (uUseDepth > 0.5) {
+          float rawDepth = texture2D(tDepth, vUv).x;
+          linearDepth = getLinearDepth(rawDepth, uCameraNear, uCameraFar);
+          // Sky dome & far background hills (>200m) stay razor sharp; close trees/signs/arches (<185m) get full blur
+          skyClarityMask = (rawDepth >= 0.9996) ? 0.0 : (1.0 - smoothstep(175.0, 290.0, linearDepth));
+          bikeMask = computeBikeMask(linearDepth, vUv, uCameraModeId);
+          // Close roadside objects (signs, trees, arches, walls within ~45m) move faster across view
+          nearObjectBoost = 1.0 + (1.0 - smoothstep(6.0, 46.0, linearDepth)) * (1.0 - bikeMask) * 0.72;
+        }
+
+        // Emphasize ground-rush along lower peripheral road shoulders, dry-stone walls, and verges
+        float groundRush = 1.0 + smoothstep(uCenter.y, 0.0, vUv.y) * 0.62;
+
+        // Scale blur on bike, handlebars, and arms to 40% of surrounding world objects
+        float protectFactor = 1.0;
+        if (uUseDepth > 0.5) {
+          protectFactor = mix(1.0, uBikeBlurScale, bikeMask);
+        } else {
+          float cockpitZone =
+            smoothstep(0.24, 0.08, abs(vUv.x - 0.5)) *
+            smoothstep(0.32, 0.08, vUv.y);
+          protectFactor = mix(1.0, uBikeBlurScale, cockpitZone * uCockpitProtect);
+        }
+
+        // Ensure close overhead arches & signs still get strong radial blur even near upper center
+        float upperObjectBoost =
+          (uUseDepth > 0.5 && vUv.y > uCenter.y)
+            ? (1.0 + (1.0 - smoothstep(8.0, 55.0, linearDepth)) * 0.55)
+            : 1.0;
+
+        float blurMask = edgeMask * groundRush * nearObjectBoost * upperObjectBoost * protectFactor * skyClarityMask;
+        vec2 radialDir = delta;
+        vec2 tangentDir = vec2(-delta.y, delta.x) * uTurnShear;
+        vec2 velocity = (radialDir + tangentDir) * (uStrength * 0.22 * blurMask);
+
+        // Skip multi-tap loop completely for open sky & central vanishing point
+        if (dot(velocity, velocity) > 0.00000016) {
+          float jitter = ign(gl_FragCoord.xy + vec2(fract(uTime * 1.37) * 59.0, fract(uTime * 2.11) * 43.0)) - 0.5;
+
+          // Seed accumulator with already-fetched baseColor (t = 0) so we do 1 fewer texture lookup
+          vec3 accum = baseColor.rgb;
+          float totalWeight = 1.0;
+
+          const int SAMPLES = BLUR_SAMPLES;
+          float fSamples = float(SAMPLES);
+
+          for (int i = 1; i < SAMPLES; i++) {
+            // Sample inward toward the vanishing point for unmistakable forward radial speed streaking
+            float t = (float(i) + 0.30 + jitter * 0.75) / fSamples;
+            float w = 1.0 - t * 0.36;
+            vec2 sampleUv = clamp(vUv - velocity * t, vec2(0.001), vec2(0.999));
+
+            if (uUseDepth > 0.5) {
+              float sRawDepth = texture2D(tDepth, sampleUv).x;
+              float sLinearDepth = getLinearDepth(sRawDepth, uCameraNear, uCameraFar);
+              float sBikeMask = computeBikeMask(sLinearDepth, sampleUv, uCameraModeId);
+              // Prevent near-camera bike/bars from smearing dark halos over background world & vice versa
+              if (bikeMask < 0.5 && sBikeMask > 0.5) {
+                w *= 0.15;
+              } else if (bikeMask > 0.5 && sBikeMask < 0.5) {
+                w *= 0.35;
+              }
+            }
+
+            accum += texture2D(tDiffuse, sampleUv).rgb * w;
+            totalWeight += w;
+          }
+
+          finalCol = accum / totalWeight;
+
+          // Subtle peripheral chromatic dispersion along world speed zone (reduced on bike, zero over sky)
+          if (uChromatic > 0.0001 && skyClarityMask > 0.01) {
+            vec2 caOffset = delta * uChromatic * edgeMask * protectFactor * skyClarityMask;
+            float rChan = texture2D(tDiffuse, clamp(vUv + caOffset, vec2(0.001), vec2(0.999))).r;
+            float bChan = texture2D(tDiffuse, clamp(vUv - caOffset, vec2(0.001), vec2(0.999))).b;
+            finalCol.r = mix(finalCol.r, rChan, 0.42);
+            finalCol.b = mix(finalCol.b, bChan, 0.42);
+          }
+        }
+
+        // Subtle peripheral tunnel vignette to heighten sprint focus while keeping sky vivid and clear
+        float vig = 1.0 - smoothstep(0.42, 1.05, radialDist) * uVignette * skyClarityMask;
+        finalCol *= vig;
       }
 
-      vec2 delta = vUv - uCenter;
-      // Aspect-corrected radial distance so focal clear zone is a smooth natural oval
-      vec2 aspectDelta = vec2(delta.x * uAspect * 0.62, delta.y);
-      float radialDist = length(aspectDelta);
-
-      // Sharp central focal ellipse protects road ahead & upcoming signage, ramping into peripheral blur
-      float edgeMask = smoothstep(0.16, 0.68, radialDist);
-
-      // Protect the open sky & clouds above the horizon so moving >14 km/h stays as crisp as stationary view
-      float skyClarityMask = 1.0 - smoothstep(uCenter.y + 0.015, uCenter.y + 0.18, vUv.y);
-
-      // Emphasize ground-rush along lower peripheral road shoulders, dry-stone walls, and verges
-      float groundRush = 1.0 + smoothstep(uCenter.y, 0.0, vUv.y) * 0.42;
-
-      // Gently preserve the bottom-center bike computer & handlebar stem in first-person Rider view
-      float cockpitZone =
-        smoothstep(0.24, 0.07, abs(vUv.x - 0.5)) *
-        smoothstep(0.32, 0.08, vUv.y);
-      float protectFactor = 1.0 - cockpitZone * uCockpitProtect * 0.72;
-
-      float blurMask = edgeMask * groundRush * protectFactor * skyClarityMask;
-
-      // Combine outward radial zoom vector with subtle tangential cornering shear
-      vec2 radialDir = delta;
-      vec2 tangentDir = vec2(-delta.y, delta.x) * uTurnShear;
-      vec2 velocity = (radialDir + tangentDir) * (uStrength * 0.095 * blurMask);
-
-      float jitter = ign(gl_FragCoord.xy + vec2(fract(uTime * 1.37) * 59.0, fract(uTime * 2.11) * 43.0)) - 0.5;
-
-      vec3 accum = vec3(0.0);
-      float totalWeight = 0.0;
-
-      const int SAMPLES = BLUR_SAMPLES;
-      float fSamples = float(SAMPLES);
-
-      for (int i = 0; i < SAMPLES; i++) {
-        // Sample predominantly inward toward the vanishing point for authentic forward motion streaking
-        float t = (float(i) + 0.5 + jitter * 0.85) / fSamples;
-        float w = 1.0 - t * 0.68; // Tapered streak weight (crisp leading edge, soft trailing streak)
-        vec2 sampleUv = clamp(vUv - velocity * t, vec2(0.001), vec2(0.999));
-        accum += texture2D(tDiffuse, sampleUv).rgb * w;
-        totalWeight += w;
-      }
-
-      vec3 blurred = accum / max(totalWeight, 1e-4);
-
-      // Subtle peripheral chromatic dispersion along lower peripheral speed zone (never over sky)
-      if (uChromatic > 0.0001 && skyClarityMask > 0.01) {
-        vec2 caOffset = delta * uChromatic * edgeMask * protectFactor * skyClarityMask;
-        float rChan = texture2D(tDiffuse, clamp(vUv + caOffset, vec2(0.001), vec2(0.999))).r;
-        float bChan = texture2D(tDiffuse, clamp(vUv - caOffset, vec2(0.001), vec2(0.999))).b;
-        blurred.r = mix(blurred.r, rChan, 0.42);
-        blurred.b = mix(blurred.b, bChan, 0.42);
-      }
-
-      // Subtle lower-peripheral tunnel vignette to heighten sprint focus while keeping sky vivid and clear
-      float vig = 1.0 - smoothstep(0.42, 1.05, radialDist) * uVignette * skyClarityMask;
-      blurred *= vig;
-
-      gl_FragColor = vec4(blurred, baseColor.a);
+      gl_FragColor = vec4(finalCol, baseColor.a);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
     }
   `,
 };
@@ -269,6 +346,19 @@ export interface MotionBlurPostProcessor {
   dispose: () => void;
 }
 
+function createSceneDepthTexture(width: number, height: number): THREE.DepthTexture {
+  const depthTex = new THREE.DepthTexture(
+    Math.max(1, width),
+    Math.max(1, height),
+    THREE.UnsignedIntType
+  );
+  depthTex.format = THREE.DepthFormat;
+  depthTex.minFilter = THREE.NearestFilter;
+  depthTex.magFilter = THREE.NearestFilter;
+  depthTex.generateMipmaps = false;
+  return depthTex;
+}
+
 export function createMotionBlurPostProcessor(
   renderer: THREE.WebGLRenderer,
   scene: THREE.Scene,
@@ -279,29 +369,33 @@ export function createMotionBlurPostProcessor(
   initialQuality: GraphicsQuality
 ): MotionBlurPostProcessor {
   const pixelRatio = renderer.getPixelRatio();
-  const initialSamples =
-    isSoftwareGl || initialQuality === 'low' ? 0 : initialQuality === 'medium' ? 2 : 4;
+  const rtW = Math.max(1, Math.floor(width * pixelRatio));
+  const rtH = Math.max(1, Math.floor(height * pixelRatio));
 
-  const renderTarget = new THREE.WebGLRenderTarget(
-    Math.max(1, Math.floor(width * pixelRatio)),
-    Math.max(1, Math.floor(height * pixelRatio)),
-    {
-      type: THREE.HalfFloatType,
-      samples: initialSamples,
-    }
-  );
+  // Zero-MSAA HalfFloat render target eliminates costly 4x MSAA full-screen HDR buffer resolves
+  const renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
+    type: THREE.HalfFloatType,
+    samples: 0,
+  });
 
   const composer = new EffectComposer(renderer, renderTarget);
+  // Attach independent WebGL2 DepthTextures to both ping-pong buffers so RenderPass always writes
+  // scene depth into readBuffer.depthTexture regardless of frame parity!
+  const depthTex1 = createSceneDepthTexture(rtW, rtH);
+  const depthTex2 = createSceneDepthTexture(rtW, rtH);
+  composer.renderTarget1.depthTexture = depthTex1;
+  composer.renderTarget2.depthTexture = depthTex2;
+
   composer.setPixelRatio(pixelRatio);
   composer.setSize(Math.max(1, width), Math.max(1, height));
 
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
 
-  // Half-resolution linear-HDR UnrealBloomPass for low GPU overhead and clean sun/light glow
+  // Compact 0.35x-resolution linear-HDR UnrealBloomPass for ultra-low GPU fillrate overhead
   const initialBloom = computeBloomParams(DEFAULT_BLOOM_INTENSITY);
   const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+    new THREE.Vector2(Math.max(1, Math.floor(width * 0.35)), Math.max(1, Math.floor(height * 0.35))),
     initialBloom.strength,
     initialBloom.radius,
     initialBloom.threshold
@@ -310,9 +404,10 @@ export function createMotionBlurPostProcessor(
   composer.addPass(bloomPass);
 
   const blurPass = new ShaderPass(SpeedMotionBlurShader);
+  blurPass.material.toneMapped = true;
   blurPass.material.defines = {
     BLUR_SAMPLES:
-      isSoftwareGl || initialQuality === 'low' ? 6 : initialQuality === 'medium' ? 8 : 10,
+      isSoftwareGl || initialQuality === 'low' ? 7 : initialQuality === 'medium' ? 10 : 12,
   };
   blurPass.material.needsUpdate = true;
   composer.addPass(blurPass);
@@ -331,6 +426,7 @@ export function createMotionBlurPostProcessor(
   let curChromatic = 0;
   let curVignette = 0;
   let curCockpitProtect = 1.0;
+  let curCameraModeId = 0.0;
 
   function syncBloomPass() {
     const active = !isSoftwareGl && bloomParams.enabled && bloomParams.strength > 0.001;
@@ -350,6 +446,10 @@ export function createMotionBlurPostProcessor(
     u.uChromatic.value = curChromatic;
     u.uVignette.value = curVignette;
     u.uCockpitProtect.value = curCockpitProtect;
+    u.uCameraModeId.value = curCameraModeId;
+    u.uBikeBlurScale.value = BIKE_MOTION_BLUR_SCALE;
+    u.uCameraNear.value = camera.near;
+    u.uCameraFar.value = camera.far;
     u.uTime.value = elapsedSeconds;
   }
 
@@ -363,6 +463,8 @@ export function createMotionBlurPostProcessor(
       elapsedSeconds: number,
       aspect: number
     ) => {
+      curCameraModeId = cameraMode === 'cockpit' ? 0.0 : cameraMode === 'hood' ? 1.0 : 2.0;
+
       if (!enabled || motionBlurIntensity <= 0) {
         curStrength = 0;
         curTurnShear = 0;
@@ -407,12 +509,20 @@ export function createMotionBlurPostProcessor(
       const blurActive = enabled && motionBlurIntensity > 0 && curStrength > 0.003;
       const bloomActive = bloomPass.enabled && bloomPass.strength > 0.001;
       blurPass.enabled = blurActive;
+      // When motion blur is active, blurPass outputs directly to screen with fused ACES + sRGB,
+      // skipping the separate full-screen OutputPass completely!
+      outputPass.enabled = !blurActive && bloomActive;
 
-      // Bypass offscreen render target + MSAA resolve + OutputPass whenever both Bloom and
-      // Motion Blur are inactive for maximum FPS (visual output matches identically via sky tonemapping).
+      // Bypass offscreen render target whenever both Bloom and Motion Blur are inactive
       if (!blurActive && !bloomActive) {
         renderer.render(scene, camera);
       } else {
+        // Bind the exact depth texture RenderPass will write into on this frame
+        const activeDepthTex = composer.readBuffer.depthTexture ?? null;
+        blurPass.uniforms.tDepth.value = activeDepthTex;
+        blurPass.uniforms.uUseDepth.value = activeDepthTex ? 1.0 : 0.0;
+        blurPass.uniforms.uCameraNear.value = camera.near;
+        blurPass.uniforms.uCameraFar.value = camera.far;
         composer.render();
       }
     },
@@ -421,26 +531,17 @@ export function createMotionBlurPostProcessor(
       composer.setPixelRatio(nextPixelRatio);
       composer.setSize(Math.max(1, nextW), Math.max(1, nextH));
       bloomPass.setSize(
-        Math.max(1, Math.floor(nextW * 0.5)),
-        Math.max(1, Math.floor(nextH * 0.5))
+        Math.max(1, Math.floor(nextW * 0.35)),
+        Math.max(1, Math.floor(nextH * 0.35))
       );
     },
 
     setQuality: (quality: GraphicsQuality) => {
       const nextBlurSamples =
-        isSoftwareGl || quality === 'low' ? 6 : quality === 'medium' ? 8 : 10;
+        isSoftwareGl || quality === 'low' ? 7 : quality === 'medium' ? 10 : 12;
       if (blurPass.material.defines?.BLUR_SAMPLES !== nextBlurSamples) {
         blurPass.material.defines = { BLUR_SAMPLES: nextBlurSamples };
         blurPass.material.needsUpdate = true;
-      }
-      const nextMsaa = isSoftwareGl || quality === 'low' ? 0 : quality === 'medium' ? 2 : 4;
-      if (renderTarget.samples !== nextMsaa) {
-        renderTarget.samples = nextMsaa;
-        renderTarget.dispose();
-        if (composer.renderTarget2 && composer.renderTarget2 !== renderTarget) {
-          composer.renderTarget2.samples = nextMsaa;
-          composer.renderTarget2.dispose();
-        }
       }
     },
 
@@ -474,8 +575,11 @@ export function createMotionBlurPostProcessor(
       blurPass.dispose();
       outputPass.dispose();
       renderPass.dispose();
+      depthTex1.dispose();
+      depthTex2.dispose();
       renderTarget.dispose();
       composer.dispose();
     },
   };
 }
+

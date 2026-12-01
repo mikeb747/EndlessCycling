@@ -254,16 +254,16 @@ function buildAutumnLeafGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/** Slender crooked snapped twig geometry (~12 triangles) lying along local Z. */
+/** Slender crooked snapped twig geometry (6 triangles) lying along local Z. */
 function buildSnappedTwigGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.CylinderGeometry(0.008, 0.013, 0.34, 4, 2);
+  const geo = new THREE.CylinderGeometry(0.008, 0.013, 0.34, 3, 1, true);
   geo.rotateX(Math.PI / 2);
   const pos = geo.getAttribute('position') as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const z = pos.getZ(i);
     // Gentle organic bend along length so it reads like a natural fallen branchlet
-    const bendX = Math.sin(z * 11.5) * 0.022;
-    const bendY = Math.cos(z * 9.0) * 0.008;
+    const bendX = Math.sin(z * 11.5) * 0.018;
+    const bendY = Math.cos(z * 9.0) * 0.006;
     pos.setX(i, pos.getX(i) + bendX);
     pos.setY(i, pos.getY(i) + bendY);
   }

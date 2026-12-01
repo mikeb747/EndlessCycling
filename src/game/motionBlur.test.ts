@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BIKE_MOTION_BLUR_SCALE,
   computeBloomParams,
   computeMotionBlurParams,
   MOTION_BLUR_MAX_SPEED_MS,
   MOTION_BLUR_MIN_SPEED_MS,
   SpeedMotionBlurShader,
 } from './motionBlur';
+import { computeTitleAutopilotInput, createInitialVehicleState, stepVehicle } from './physics';
+import { createTrackData } from './track';
 
 test('motion blur stays completely disabled on title screen and below activation speed', () => {
   const title = computeMotionBlurParams(18, 0.2, 'cockpit', 'title');
@@ -76,9 +79,36 @@ test('motion blur intensity slider scales speed perception cleanly across cockpi
     SpeedMotionBlurShader.fragmentShader.includes('skyClarityMask'),
     'expected motion blur shader to preserve upper-sky clarity while moving'
   );
+  assert.equal(BIKE_MOTION_BLUR_SCALE, 0.4);
+  assert.equal(SpeedMotionBlurShader.uniforms.uBikeBlurScale.value, 0.4);
+  assert.ok(
+    SpeedMotionBlurShader.fragmentShader.includes('computeBikeMask') &&
+      SpeedMotionBlurShader.fragmentShader.includes('tDepth'),
+    'expected depth-aware motion blur shader separating bike/arms from world signs, trees, and arches'
+  );
 });
 
-test('computeBloomParams disables bloom at 0% and scales glow strength smoothly up to 100%', () => {
+test('title screen autopilot rides cleanly around the entire valley loop without hitting walls', () => {
+  const track = createTrackData();
+  let state = createInitialVehicleState(track);
+  let wallHits = 0;
+  let offRoadSteps = 0;
+  const dt = 1 / 30;
+  // Simulate 210 seconds (~1,600+ meters = full closed loop)
+  for (let i = 0; i < 210 * 30; i++) {
+    const input = computeTitleAutopilotInput(state, track);
+    const res = stepVehicle(state, input, track, 'clear', dt);
+    state = res.state;
+    if (res.hitWall) wallHits++;
+    if (!state.onRoad) offRoadSteps++;
+  }
+  assert.equal(wallHits, 0, `expected 0 wall hits on title autopilot loop, got ${wallHits}`);
+  assert.equal(offRoadSteps, 0, `expected cyclist to remain strictly on tarmac, got ${offRoadSteps} off-road steps`);
+  assert.ok(state.distanceMeters > 1400, `expected >1400m ridden around course, got ${state.distanceMeters.toFixed(1)}m`);
+  assert.ok(state.speed >= 5.5 && state.speed <= 9.5, `expected smooth touring speed, got ${state.speed.toFixed(2)} m/s`);
+});
+
+test('computeBloomParams disables bloom at 0% and keeps glow restrained with high selective threshold', () => {
   const off = computeBloomParams(0);
   assert.equal(off.enabled, false);
   assert.equal(off.strength, 0);
@@ -89,7 +119,9 @@ test('computeBloomParams disables bloom at 0% and scales glow strength smoothly 
 
   assert.equal(low.enabled, true);
   assert.ok(low.strength > 0 && low.strength < mid.strength && mid.strength < high.strength);
+  assert.ok(high.strength <= 0.4, `expected restrained max bloom strength, got ${high.strength}`);
   assert.ok(low.radius < high.radius);
-  // Threshold stays cleanly above blue daylight sky luminance (~0.24..0.63) to avoid sky fogging
-  assert.ok(high.threshold >= 0.78 && low.threshold >= 0.85);
+  // Threshold stays cleanly above standard lit surfaces (> 1.15 linear HDR) so daylight world never glows
+  assert.ok(high.threshold >= 1.15 && low.threshold >= 1.25);
 });
+

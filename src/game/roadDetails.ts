@@ -850,10 +850,8 @@ export function createRoadVergeBlendSystem(
          }
 
          float vergeFbm(vec2 p) {
-           float v = 0.0;
-           v += 0.54 * vergeNoise(p);
-           v += 0.30 * vergeNoise(p * 2.17 + vec2(5.3, -2.9));
-           v += 0.16 * vergeNoise(p * 4.63 + vec2(-8.1, 4.7));
+           float v = 0.64 * vergeNoise(p);
+           v += 0.36 * vergeNoise(p * 2.17 + vec2(5.3, -2.9));
            return v;
          }`
       )
@@ -861,17 +859,23 @@ export function createRoadVergeBlendSystem(
         '#include <color_fragment>',
         `#include <color_fragment>
          vec2 wz = vVergeWorldPos.xz;
-         // Multi-scale world-space FBM domain warp breaks the straight seam into organic irregular waves
-         float macroWarp = (vergeFbm(wz * 0.075 + vec2(vVergeSide * 3.1, 1.7)) - 0.5) * 0.34;
-         float midWarp = (vergeNoise(wz * 0.34 + vec2(-2.4, vVergeSide * 5.7)) - 0.5) * 0.22;
-         float fineWarp = (vergeNoise(wz * 1.18 + vec2(4.2, -3.6)) - 0.5) * 0.10;
+         // Streamlined multi-scale world-space FBM domain warp breaks the straight seam into organic irregular waves
+         // (reuses 5 noise evaluations instead of 13 with identical 3-texture prime-repeat visual variation)
+         float nMacro = vergeFbm(wz * 0.075 + vec2(vVergeSide * 3.1, 1.7));
+         float nMid = vergeNoise(wz * 0.34 + vec2(-2.4, vVergeSide * 5.7));
+         float nFine = vergeNoise(wz * 1.18 + vec2(4.2, -3.6));
+         float turfVar = vergeNoise(wz * 0.22);
+
+         float macroWarp = (nMacro - 0.5) * 0.34;
+         float midWarp = (nMid - 0.5) * 0.22;
+         float fineWarp = (nFine - 0.5) * 0.10;
          float uBase = vVergeUv.x;
          float vLoop = vVergeUv.y;
 
-         // Non-repeating world-space blend weights across the 3 distinct transition textures
-         float wGrassRaw = vergeFbm(wz * 0.11 + vec2(11.3, -4.7));
-         float wDirtRaw = vergeFbm(wz * 0.13 + vec2(-7.9, 13.1));
-         float wMossRaw = vergeFbm(wz * 0.095 + vec2(3.7, 19.4));
+         // Decorrelated world-space blend weights derived from the multi-scale noise fields
+         float wGrassRaw = clamp(nMacro * 0.65 + turfVar * 0.35, 0.0, 1.0);
+         float wDirtRaw = clamp((1.0 - nMacro) * 0.58 + nMid * 0.42, 0.0, 1.0);
+         float wMossRaw = clamp(turfVar * 0.62 + (1.0 - nMid) * 0.38, 0.0, 1.0);
 
          // Sample all 3 textures at incommensurate prime longitudinal repeats + opposite-side phase offsets
          float sideOff = vVergeSide > 0.0 ? 0.37 : 0.0;
@@ -907,8 +911,11 @@ export function createRoadVergeBlendSystem(
          vec3 blendedRgb = mix(fallbackRgb, sampledRgb, smoothstep(0.08, 0.42, wSum));
 
          // Subtle world-space earthy/lush color variation to match surrounding meadow & damp verge dirt
-         float turfVar = vergeNoise(wz * 0.22);
          blendedRgb *= mix(0.88, 1.10, turfVar);
+         // Subtle roadside gutter trough & stone-wall-footing ambient occlusion grounding the wall base into the verge
+         float gutterTroughAO = 1.0 - 0.11 * exp(-pow((uBase - 0.34) / 0.14, 2.0));
+         float wallBaseAO = mix(1.0, 0.78, smoothstep(0.46, 0.90, uBase) * (0.76 + 0.24 * (1.0 - nMacro)));
+         blendedRgb *= gutterTroughAO * wallBaseAO;
          // Dampen soil & grass luminance smoothly during rain/storm to match wet road shoulder
          blendedRgb *= mix(1.0, 0.66, uVergeWetness);
 

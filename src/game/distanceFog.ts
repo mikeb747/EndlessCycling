@@ -251,7 +251,7 @@ export function attachDistanceFogShader(
       : null;
 
   material.customProgramCacheKey = () =>
-    `${prevCacheKey ? prevCacheKey() : 'std'}-distfog-v1`;
+    `${prevCacheKey ? prevCacheKey() : 'std'}-distfog-v2`;
 
   material.onBeforeCompile = (shader, renderer) => {
     if (prevCompile) {
@@ -289,25 +289,11 @@ export function attachDistanceFogShader(
          #endif`
       );
 
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <fog_pars_fragment>',
-        `#include <fog_pars_fragment>
-         #ifdef USE_FOG
-           varying float vAtmoDist;
-           varying vec3 vAtmoWorldPos;
-           uniform vec3 uAtmoFogColor;
-           uniform vec3 uAtmoFogHorizonColor;
-           uniform vec3 uAtmoFogSunColor;
-           uniform vec3 uAtmoFogSunDir;
-           uniform vec4 uAtmoFogParams;
-           uniform float uAtmoFogScatterStrength;
-           uniform float uAtmoFogCameraY;
-         #endif`
-      )
-      .replace(
-        '#include <fog_fragment>',
-        `#ifdef USE_FOG
+    // Apply atmospheric distance fog in calibrated scene-linear HDR right after <opaque_fragment>
+    // (before <tonemapping_fragment> and <colorspace_fragment>) so direct rendering (stationary)
+    // and EffectComposer post-processing (moving >14 km/h) apply ACES tone mapping + sRGB encoding
+    // identically and distant hills never wash out to white while moving.
+    const linearAtmoFogBlock = `#ifdef USE_FOG
            float atmoDist = vAtmoDist;
            float atmoDensity = uAtmoFogParams.x;
            float atmoEdgeStart = uAtmoFogParams.y;
@@ -333,15 +319,57 @@ export function attachDistanceFogShader(
              clamp( edgeFade * 0.88 + aerialFactor * 0.34, 0.0, 1.0 )
            );
 
-           // Subtle directional morning-orange / dusk-pink / sunlight in-scattering
+           // Dual-lobe Mie directional morning-orange / dusk-pink / sunlight in-scattering:
+           // combines a broad warm atmospheric forward-scatter aura with a focused solar-horizon rim
            vec3 atmoViewRay = normalize( vAtmoWorldPos - cameraPosition );
            float sunAlign = max( dot( atmoViewRay, normalize( uAtmoFogSunDir ) ), 0.0 );
-           float sunScatter = pow( sunAlign, 5.0 ) * uAtmoFogScatterStrength * smoothstep( 32.0, 250.0, atmoDist );
-           finalFogCol += uAtmoFogSunColor * sunScatter;
+           float horizonBand = 1.0 - smoothstep( 0.0, 0.58, abs( atmoViewRay.y ) );
+           float mieBroadLobe = pow( sunAlign, 3.0 ) * 0.42;
+           float mieRimLobe = pow( sunAlign, 14.0 ) * 0.78;
+           float mieScatter = ( mieBroadLobe + mieRimLobe * ( 0.65 + 0.35 * horizonBand ) )
+             * uAtmoFogScatterStrength
+             * mix( 0.85, 1.18, heightAtten )
+             * smoothstep( 24.0, 235.0, atmoDist );
+           finalFogCol += uAtmoFogSunColor * mieScatter;
 
-           gl_FragColor.rgb = mix( gl_FragColor.rgb, finalFogCol, totalFog );
+           // Match SKY_FRAG's exact sRGB -> calibrated scene-linear HDR transform so hills match sky & never whiten
+           vec3 linearFogCol = pow( max( finalFogCol, vec3( 0.0 ) ), vec3( 2.2 ) ) * 0.88;
+           gl_FragColor.rgb = mix( gl_FragColor.rgb, linearFogCol, totalFog );
+         #endif`;
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <fog_pars_fragment>',
+      `#include <fog_pars_fragment>
+         #ifdef USE_FOG
+           varying float vAtmoDist;
+           varying vec3 vAtmoWorldPos;
+           uniform vec3 uAtmoFogColor;
+           uniform vec3 uAtmoFogHorizonColor;
+           uniform vec3 uAtmoFogSunColor;
+           uniform vec3 uAtmoFogSunDir;
+           uniform vec4 uAtmoFogParams;
+           uniform float uAtmoFogScatterStrength;
+           uniform float uAtmoFogCameraY;
          #endif`
+    );
+
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <opaque_fragment>',
+          `#include <opaque_fragment>
+           ${linearAtmoFogBlock}`
+        )
+        .replace(
+          '#include <fog_fragment>',
+          `/* atmospheric distance fog applied in scene-linear HDR before tone mapping */`
+        );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <fog_fragment>',
+        linearAtmoFogBlock
       );
+    }
   };
 
   material.needsUpdate = true;

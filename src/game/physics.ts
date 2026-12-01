@@ -283,3 +283,48 @@ export function stepVehicle(
 
   return { state: next, passedCheckpoint, completedLap, hitWall };
 }
+
+/**
+ * Smooth centerline pure-pursuit autopilot used on the live Title screen
+ * so the cyclist rides naturally around the entire valley loop without hitting walls.
+ */
+export function computeTitleAutopilotInput(
+  state: VehicleState,
+  track: TrackData
+): DrivingInput {
+  const road = track.queryRoad(state.x, state.z);
+  const totalPts = track.points.length;
+  const spacing = track.totalLength / Math.max(1, totalPts);
+  const lookAheadMeters = 13 + Math.min(7, Math.max(0, state.speed) * 0.45);
+  const lookAheadSteps = Math.max(2, Math.round(lookAheadMeters / Math.max(0.1, spacing)));
+  const lookIdx = (road.sampleIndex + lookAheadSteps) % totalPts;
+  const farLookIdx = (road.sampleIndex + Math.round(lookAheadSteps * 1.8)) % totalPts;
+  const lookPt = track.points[lookIdx];
+  const farPt = track.points[farLookIdx];
+
+  const desiredHeading = Math.atan2(lookPt.x - state.x, lookPt.z - state.z);
+  const headingErr = Math.atan2(
+    Math.sin(desiredHeading - state.heading),
+    Math.cos(desiredHeading - state.heading)
+  );
+  const steer = Math.max(-1, Math.min(1, headingErr * 2.25));
+
+  // Ease cruising speed gently through sharper valley bends (~24-31 km/h scenic touring pace)
+  const upcomingCurve = Math.max(Math.abs(lookPt.curvature), Math.abs(farPt.curvature));
+  const targetSpeedMs = Math.max(6.2, 8.6 - upcomingCurve * 95);
+  const speedErr = targetSpeedMs - state.speed;
+
+  const throttle =
+    speedErr > -0.35
+      ? Math.max(0.28, Math.min(0.82, 0.36 + speedErr * 0.24))
+      : 0.2;
+  const brake = speedErr < -1.6 ? Math.min(0.35, (-speedErr - 1.6) * 0.2) : 0;
+
+  return {
+    throttle,
+    brake,
+    steer,
+    handbrake: false,
+  };
+}
+

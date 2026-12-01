@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { Settings } from 'lucide-react';
 import { GRAPHICS_PRESETS } from '../game/graphics';
 import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot } from '../game/types';
 import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
@@ -45,6 +46,8 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onRestart,
   onBackToTitle,
 }) => {
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
   return (
     <div
       className="fixed inset-0 z-30 flex items-center justify-center bg-[rgba(12,20,16,0.58)] p-4"
@@ -52,107 +55,134 @@ export const PauseModal: React.FC<PauseModalProps> = ({
       aria-modal="true"
       aria-labelledby="pause-modal-title"
     >
-      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-2xl bg-[#18241d] border border-[rgba(246,243,232,0.22)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] p-5 sm:p-6 text-[#f6f3e8]">
-        <h2
-          id="pause-modal-title"
-          className="font-display text-2xl font-bold text-center text-[#f6f3e8]"
-        >
-          Ride Paused
-        </h2>
-        <p className="mt-0.5 text-center text-xs text-[#b7c5ba]">
-          {hud.zoneName}
-        </p>
-
-        {/* 3 crisp tabular-nums run stats */}
-        <div className="mt-3.5 grid grid-cols-3 gap-2 border-y border-[rgba(246,243,232,0.12)] py-3 text-center">
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
-              LAP
-            </div>
-            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
-              {hud.lap}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
-              TIME
-            </div>
-            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#e9b44c]">
-              {formatClock(hud.lapTime)}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
-              DIST
-            </div>
-            <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
-              {hud.distanceKm.toFixed(1)} km
-            </div>
-          </div>
-        </div>
-
-        {/* Graphics Quality Preset */}
-        <div className="mt-3.5 pb-3.5 border-b border-[rgba(246,243,232,0.12)]">
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
-              GRAPHICS QUALITY
-            </span>
-            <span className="text-[11px] font-semibold text-[#e9b44c]">
-              {QUALITY_LABELS[graphicsQuality]}
-            </span>
-          </div>
-          <div
-            className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
-            role="group"
-            aria-label="Graphics Quality"
+      <div className="w-full max-w-md max-h-[92vh] flex flex-col rounded-2xl bg-[#18241d] border border-[rgba(246,243,232,0.22)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] p-4 sm:p-5 text-[#f6f3e8]">
+        <div className="shrink-0">
+          <h2
+            id="pause-modal-title"
+            className="font-display text-2xl font-bold text-center text-[#f6f3e8]"
           >
-            {GRAPHICS_PRESETS.map((preset) => {
-              const active = graphicsQuality === preset;
-              return (
-                <button
-                  key={preset}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onChangeGraphics(preset);
-                  }}
-                  className={`py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[#e9b44c] text-[#16221b]'
-                      : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
-                  }`}
-                >
-                  {QUALITY_LABELS[preset]}
-                </button>
-              );
-            })}
-          </div>
-          <p className="mt-1.5 text-center text-[11px] text-[#9db0a2]">
-            {QUALITY_HINTS[graphicsQuality]}
+            Ride Paused
+          </h2>
+          <p className="mt-0.5 text-center text-xs text-[#b7c5ba]">
+            {hud.zoneName}
           </p>
+
+          {/* 3 crisp tabular-nums run stats */}
+          <div className="mt-2.5 grid grid-cols-3 gap-2 border-y border-[rgba(246,243,232,0.12)] py-2.5 text-center">
+            <div>
+              <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                LAP
+              </div>
+              <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
+                {hud.lap}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                TIME
+              </div>
+              <div className="mt-0.5 font-mono-num text-lg font-bold text-[#e9b44c]">
+                {formatClock(hud.lapTime)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                DIST
+              </div>
+              <div className="mt-0.5 font-mono-num text-lg font-bold text-[#f6f3e8]">
+                {hud.distanceKm.toFixed(1)} km
+              </div>
+            </div>
+          </div>
         </div>
 
-        {/* Advanced Graphics Settings (FoV, Motion Blur Toggle & Intensity, Bloom, Particles, FPS) */}
-        <div
-          className="mt-3.5 pb-3.5 border-b border-[rgba(246,243,232,0.12)]"
-          role="region"
-          aria-label="Advanced Graphics Settings"
-        >
-          <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2] mb-2">
-            ADVANCED GRAPHICS SETTINGS
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+          {/* Graphics Quality Preset + Square Cog for Advanced Graphics Settings */}
+          <div className={`mt-3 ${showAdvanced ? 'pb-3 border-b border-[rgba(246,243,232,0.12)]' : 'pb-1'}`}>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                GRAPHICS QUALITY
+              </span>
+              <span className="text-[11px] font-semibold text-[#e9b44c]">
+                {QUALITY_LABELS[graphicsQuality]}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]">
+              <div
+                className="grid flex-1 grid-cols-3 gap-1.5"
+                role="group"
+                aria-label="Graphics Quality"
+              >
+                {GRAPHICS_PRESETS.map((preset) => {
+                  const active = graphicsQuality === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onChangeGraphics(preset);
+                      }}
+                      className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#e9b44c] text-[#16221b]'
+                          : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
+                      }`}
+                    >
+                      {QUALITY_LABELS[preset]}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                aria-label="Advanced Graphics Settings"
+                aria-expanded={showAdvanced}
+                aria-controls="pause-advanced-graphics-panel"
+                title="Advanced Graphics Settings"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setShowAdvanced((prev) => !prev);
+                }}
+                className={`h-8 w-8 shrink-0 rounded-lg flex items-center justify-center transition-colors cursor-pointer border ${
+                  showAdvanced
+                    ? 'bg-[#e9b44c] text-[#16221b] border-[#e9b44c]'
+                    : 'bg-[rgba(246,243,232,0.06)] text-[#c9d6cc] border-[rgba(246,243,232,0.12)] hover:bg-[rgba(246,243,232,0.12)] hover:text-[#f6f3e8]'
+                }`}
+              >
+                <Settings className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <p className="mt-1.5 text-center text-[11px] text-[#9db0a2]">
+              {QUALITY_HINTS[graphicsQuality]}
+            </p>
           </div>
-          <div className="rounded-xl bg-[#111b15] border border-[rgba(246,243,232,0.1)] px-3.5 py-3">
-            <AdvancedGraphicsPanel
-              idPrefix="pause"
-              advancedGraphics={advancedGraphics}
-              onChangeAdvancedGraphics={onChangeAdvancedGraphics}
-              compact
-            />
-          </div>
+
+          {/* Expandable Advanced Graphics Settings (toggled via square cog button) */}
+          {showAdvanced && (
+            <div
+              id="pause-advanced-graphics-panel"
+              className="mt-3 pb-1"
+              role="region"
+              aria-label="Advanced Graphics Settings"
+            >
+              <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2] mb-1.5">
+                ADVANCED GRAPHICS SETTINGS
+              </div>
+              <div className="rounded-xl bg-[#111b15] border border-[rgba(246,243,232,0.1)] px-3.5 py-2.5">
+                <AdvancedGraphicsPanel
+                  idPrefix="pause"
+                  advancedGraphics={advancedGraphics}
+                  onChangeAdvancedGraphics={onChangeAdvancedGraphics}
+                  compact
+                />
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="mt-4 flex flex-col gap-2">
+        <div className="shrink-0 mt-3 pt-3 border-t border-[rgba(246,243,232,0.12)] flex flex-col gap-1.5">
           <button
             type="button"
             onClick={(e) => {
@@ -170,7 +200,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                 e.currentTarget.blur();
                 onOpenPerfAnalyzer();
               }}
-              className="w-full py-2 rounded-xl bg-[#203229] hover:bg-[#2a4236] text-[#d8e6dc] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
+              className="w-full py-1.5 rounded-xl bg-[#203229] hover:bg-[#2a4236] text-[#d8e6dc] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
             >
               Perf Analyzer (F3)
             </button>
@@ -180,7 +210,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                 e.currentTarget.blur();
                 onRestart();
               }}
-              className="w-full py-2 rounded-xl bg-[#24362c] hover:bg-[#2d4437] text-[#f6f3e8] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
+              className="w-full py-1.5 rounded-xl bg-[#24362c] hover:bg-[#2d4437] text-[#f6f3e8] font-medium text-xs sm:text-sm border border-[rgba(246,243,232,0.14)] cursor-pointer transition-colors"
             >
               Restart Circuit
             </button>
@@ -191,7 +221,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               e.currentTarget.blur();
               onBackToTitle();
             }}
-            className="w-full py-2 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-xs sm:text-sm cursor-pointer transition-colors"
+            className="w-full py-1.5 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-xs sm:text-sm cursor-pointer transition-colors"
           >
             Return to Title
           </button>

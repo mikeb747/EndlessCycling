@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { hash2D, ROAD_HALF_WIDTH, type TrackData } from './track';
+import { hash2D, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET, type TrackData } from './track';
 import type { AtmosphereState, WeatherMode } from './types';
 
 export interface PuddleSimulationState {
@@ -475,22 +475,29 @@ export function attachRoadWetnessAndPuddleShader(
          float centerBasin = exp(-pow((latU - 0.50) / 0.24, 2.0)) * 0.55;
          float rutProfile = clamp(max(leftRut, rightRut) + centerBasin * 0.4, 0.0, 1.0);
 
-         // Seamless continuous world-space organic puddle basins along wheel tracks & hollows (zero quad seams)
+         // Organic multi-scale puddle basins along wheel tracks & hollows with feathered shorelines (zero straight lines)
          float basinMacro = roadFbm(vRoadWorldPos.xz * vec2(0.16, 0.13));
          float basinDetail = roadNoise2D(vRoadWorldPos.xz * 0.52 + vec2(2.4, -5.1));
-         float puddlePotential = (basinMacro * 0.78 + basinDetail * 0.22) * (0.58 + 0.42 * rutProfile) * tarmacCore;
+         float edgeWarp = (basinDetail - 0.5) * 0.08;
+         float organicTarmacCore = smoothstep(0.10, 0.24, latU + edgeWarp) * (1.0 - smoothstep(0.76, 0.90, latU + edgeWarp));
+         float puddlePotential = (basinMacro * 0.76 + basinDetail * 0.24) * (0.58 + 0.42 * rutProfile) * organicTarmacCore;
 
-         // Puddles appear dynamically as uPuddleLevel rises above 0 with soft feathered shorelines
-         float puddleThreshold = mix(0.86, 0.37, clamp(uPuddleLevel, 0.0, 1.0));
+         // Puddles appear dynamically as uPuddleLevel rises above 0 with wide feathered shorelines
+         float puddleThreshold = mix(0.86, 0.36, clamp(uPuddleLevel, 0.0, 1.0));
          float roadPuddleMask = uPuddleLevel > 0.005
-           ? smoothstep(puddleThreshold, puddleThreshold + 0.17, puddlePotential) * clamp(uPuddleLevel * 1.12, 0.0, 1.0)
+           ? smoothstep(puddleThreshold - 0.03, puddleThreshold + 0.22, puddlePotential) * clamp(uPuddleLevel * 1.12, 0.0, 1.0)
            : 0.0;
          float roadWetRim = uPuddleLevel > 0.005
-           ? smoothstep(puddleThreshold - 0.12, puddleThreshold + 0.06, puddlePotential) * clamp(uPuddleLevel, 0.0, 1.0)
+           ? smoothstep(puddleThreshold - 0.16, puddleThreshold + 0.08, puddlePotential) * clamp(uPuddleLevel, 0.0, 1.0)
            : 0.0;
 
+         // Subtle lateral road-crown & gutter-trough ambient occlusion toward the stone wall base
+         float latFromCenter = abs(latU - 0.5) * 2.0;
+         float roadCrownAO = mix(1.0, 0.82, smoothstep(0.54, 0.98, latFromCenter));
+         diffuseColor.rgb *= roadCrownAO;
+
          // Deep soaked-charcoal asphalt darkening when wet + darker damp shore ring around puddles
-         float porousDarken = mix(1.0, 0.56, uRoadWetness) * mix(1.0, 0.72, roadWetRim);
+         float porousDarken = mix(1.0, 0.56, uRoadWetness) * mix(1.0, 0.76, roadWetRim);
          diffuseColor.rgb *= porousDarken;
          // Subtle non-repeating mossy/grassy breakup along the outermost dirt edges to erase straight seams
          float outerDirtEdge = 1.0 - smoothstep(0.0, 0.075, min(latU, 1.0 - latU));
@@ -507,9 +514,16 @@ export function attachRoadWetnessAndPuddleShader(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
          // Wet asphalt develops a controlled dark sheen; standing puddles are smoother water film
+         // Dampen asphalt wear roughness delta when wet/submerged so patches never cut straight lines across puddles
          float wetPatchVar = roadNoise2D(vRoadWorldPos.xz * 0.28);
-         float wetRough = clamp(mix(0.84, mix(0.28, 0.42, wetPatchVar), uRoadWetness) + wearRoughDelta, 0.16, 0.96);
-         roughnessFactor = mix(wetRough, 0.06, roadPuddleMask);`
+         float wetWearDamp = (1.0 - roadPuddleMask) * (1.0 - uRoadWetness * 0.78);
+         float wetRough = clamp(mix(0.84, mix(0.28, 0.42, wetPatchVar), uRoadWetness) + wearRoughDelta * wetWearDamp, 0.16, 0.96);
+         float baseRoadRough = mix(wetRough, 0.06, roadPuddleMask);
+         // Screen-space derivative (Toksvig) specular anti-aliasing widens roughness at grazing distances to prevent shimmer
+         vec2 roadPosDx = dFdx(vRoadWorldPos.xz);
+         vec2 roadPosDy = dFdy(vRoadWorldPos.xz);
+         float footprintVar = clamp((dot(roadPosDx, roadPosDx) + dot(roadPosDy, roadPosDy)) * 0.042, 0.0, 0.14);
+         roughnessFactor = clamp(sqrt(baseRoadRough * baseRoadRough + footprintVar), 0.05, 0.98);`
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -529,12 +543,16 @@ export function attachRoadWetnessAndPuddleShader(
            float paintRetro = (uNightGlow * 0.22 + uHeadlightActive * (0.18 + uNightGlow * 0.34)) * paintBeam * lanePaintMask;
            outgoingLight += vec3(0.95, 0.96, 0.92) * paintRetro;
          }
-         // Controlled wet-asphalt & puddle reflection (50% softer reflectivity; zero flat-decal seams)
+         // Controlled wet-asphalt & puddle reflection (50% softer reflectivity; zero flat-decal seams + Toksvig Specular AA)
          if (uWetReflection > 0.005 || roadPuddleMask > 0.005) {
            float roadCamDist = length(cameraPosition - vRoadWorldPos);
            float reflDistFade = 1.0 - smoothstep(45.0, 195.0, roadCamDist);
            vec3 viewDirW = normalize(cameraPosition - vRoadWorldPos);
            vec3 worldN = normalize(vRoadWorldNormal + vec3(roadRipple.x * 0.09, 0.0, roadRipple.y * 0.09));
+           vec3 dndu = dFdx(worldN);
+           vec3 dndv = dFdy(worldN);
+           float normalVar = clamp(dot(dndu, dndu) + dot(dndv, dndv), 0.0, 0.35);
+           float specAaScale = 1.0 / (1.0 + normalVar * 18.0 + footprintVar * 14.0);
            float ndotv = clamp(dot(worldN, viewDirW), 0.0, 1.0);
            // Schlick Fresnel for water/wet asphalt (F0 = 0.02..0.04)
            float fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 4.2);
@@ -551,8 +569,9 @@ export function attachRoadWetnessAndPuddleShader(
            vec3 treeReflCol = mix(vec3(0.05, 0.10, 0.06), uSkyHorizonColor * 0.35, 0.35);
            envSky = mix(envSky, treeReflCol, edgeCanopy * 0.52);
 
-           // Reflected sun/moon/headlight glints (softened 50% for natural wet country tarmac)
-           float sunSpec = pow(max(0.0, dot(reflDir, normalize(uSunDirection))), mix(36.0, 160.0, roadPuddleMask));
+           // Reflected sun/moon/headlight glints with screen-space normal variance Specular AA
+           float specExp = max(12.0, mix(36.0, 160.0, roadPuddleMask) * specAaScale);
+           float sunSpec = pow(max(0.0, dot(reflDir, normalize(uSunDirection))), specExp) * sqrt(specAaScale);
            vec3 specGlint = uSunColor * sunSpec * (0.14 + 0.48 * roadPuddleMask);
 
            // Warm lantern / bike headlight reflection streak on wet road at dusk, night, or fog
@@ -712,12 +731,14 @@ export function buildRoadPuddlesMesh(
         '#include <map_fragment>',
         `#include <map_fragment>
          // Alpha channel of puddleMap encodes normalized basin depth (1 at center, 0 at outer edge).
-         // As uPuddleLevel rises in rain, each puddle organically expands from its center outward!
-         float basinDepth = sampledDiffuseColor.a;
+         // Strict radial UV border fade guarantees zero straight quad edges at any puddle level.
+         vec2 uvCentered = vPuddleUv * 2.0 - 1.0;
+         float borderFade = 1.0 - smoothstep(0.62, 0.94, length(uvCentered));
+         float basinDepth = sampledDiffuseColor.a * borderFade;
          float localLevel = clamp(uPuddleLevel * (1.08 - vPuddleSeed * 0.16), 0.0, 1.0);
          float edgeCutoff = 1.0 - localLevel * 0.92;
-         float waterCore = smoothstep(edgeCutoff, edgeCutoff + 0.24, basinDepth);
-         float dampRing = smoothstep(max(0.02, edgeCutoff - 0.14), edgeCutoff + 0.08, basinDepth);
+         float waterCore = smoothstep(edgeCutoff, edgeCutoff + 0.26, basinDepth);
+         float dampRing = smoothstep(max(0.02, edgeCutoff - 0.14), edgeCutoff + 0.10, basinDepth);
          if (dampRing < 0.01 || uPuddleLevel < 0.005) discard;`
       )
       .replace(
@@ -725,6 +746,10 @@ export function buildRoadPuddlesMesh(
         `vec2 decalRipple = puddleDecalRipples(vPuddleWorldPos.xz, uPuddleTime, uRainIntensity);
          vec3 pViewDir = normalize(cameraPosition - vPuddleWorldPos);
          vec3 pNormal = normalize(vPuddleWorldNormal + vec3(decalRipple.x * 0.11, 0.0, decalRipple.y * 0.11));
+         vec3 pDndu = dFdx(pNormal);
+         vec3 pDndv = dFdy(pNormal);
+         float pNormVar = clamp(dot(pDndu, pDndu) + dot(pDndv, pDndv), 0.0, 0.35);
+         float pSpecAa = 1.0 / (1.0 + pNormVar * 18.0);
          float pNdotV = clamp(dot(pNormal, pViewDir), 0.0, 1.0);
          float pFresnel = 0.04 + 0.96 * pow(1.0 - pNdotV, 3.8);
 
@@ -742,8 +767,8 @@ export function buildRoadPuddlesMesh(
          float rippleCrest = clamp(length(decalRipple) * 1.45, 0.0, 1.0);
          vec3 rippleHighlight = mix(uSkyHorizonColor, vec3(0.92, 0.96, 1.0), 0.5) * rippleCrest * 0.32;
 
-         // Direct sun / moon / bike light specular reflection on puddle water
-         float pSunSpec = pow(max(0.0, dot(pReflDir, normalize(uSunDirection))), 140.0);
+         // Direct sun / moon / bike light specular reflection on puddle water with Toksvig Specular AA
+         float pSunSpec = pow(max(0.0, dot(pReflDir, normalize(uSunDirection))), max(16.0, 140.0 * pSpecAa)) * sqrt(pSpecAa);
          vec3 pSpecCol = uSunColor * pSunSpec * 1.15 + vec3(1.0, 0.84, 0.52) * uNightGlow * pow(1.0 - pNdotV, 3.0) * 0.35;
 
          // Darkened wet asphalt rim around the puddle transitioning into reflective water core
@@ -787,8 +812,8 @@ export function buildRoadPuddlesMesh(
     scale.makeScale(p.width, 1, p.length);
 
     mat.multiplyMatrices(basis, rotY).multiply(scale);
-    // Offset slightly above road surface (y + 0.088) so puddle decals never Z-fight with tarmac (y + 0.08)
-    mat.setPosition(p.x, p.y + 0.088, p.z);
+    // Offset slightly above road surface (y + ROAD_SURFACE_OFFSET + 0.008) so decals never clip tarmac
+    mat.setPosition(p.x, p.y + ROAD_SURFACE_OFFSET + 0.008, p.z);
     mesh.setMatrixAt(i, mat);
   }
   mesh.instanceMatrix.needsUpdate = true;
