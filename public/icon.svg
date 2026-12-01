@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1d3228" />
+      <stop offset="62%" stop-color="#18241d" />
+      <stop offset="100%" stop-color="#111b15" />
+    </linearGradient>
+    <linearGradient id="skyArc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c5947" />
+      <stop offset="100%" stop-color="#1b3428" />
+    </linearGradient>
+    <linearGradient id="hillBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3c8a42" />
+      <stop offset="100%" stop-color="#286032" />
+    </linearGradient>
+    <linearGradient id="hillFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#58b44c" />
+      <stop offset="100%" stop-color="#347a38" />
+    </linearGradient>
+    <linearGradient id="sunGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7d57c" />
+      <stop offset="100%" stop-color="#e9b44c" />
+    </linearGradient>
+    <clipPath id="badgeClip">
+      <rect x="24" y="24" width="464" height="464" rx="108" />
+    </clipPath>
+  </defs>
+
+  <!-- Outer rounded square badge -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGrad)" />
+
+  <g clip-path="url(#badgeClip)">
+    <!-- Subtle twilight/dawn sky dome -->
+    <circle cx="256" cy="210" r="220" fill="url(#skyArc)" opacity="0.72" />
+
+    <!-- Golden touring crest arc -->
+    <path
+      d="M 118 136 Q 256 64 394 136"
+      fill="none"
+      stroke="#e9b44c"
+      stroke-width="10"
+      stroke-linecap="round"
+      opacity="0.92"
+    />
+
+    <!-- Warm dawn sun -->
+    <circle cx="256" cy="196" r="56" fill="url(#sunGrad)" />
+
+    <!-- Far Yorkshire Dales ridge -->
+    <path
+      d="M 16 324 Q 124 214 236 276 Q 344 198 496 296 L 496 496 L 16 496 Z"
+      fill="url(#hillBack)"
+    />
+
+    <!-- Near rolling meadow hills -->
+    <path
+      d="M 16 348 Q 148 264 268 320 Q 378 272 496 346 L 496 496 L 16 496 Z"
+      fill="url(#hillFront)"
+    />
+
+    <!-- Winding sunlit country lane -->
+    <path
+      d="M 274 282 C 232 308, 314 344, 240 400 C 204 428, 174 456, 152 496 L 344 496 C 314 452, 294 420, 286 392 C 276 352, 302 316, 284 282 Z"
+      fill="#1e2d24"
+    />
+    <!-- Crisp cream road edges & center dash -->
+    <path
+      d="M 278 286 C 244 316, 304 348, 256 404 C 236 428, 224 458, 218 492"
+      fill="none"
+      stroke="#f6f3e8"
+      stroke-width="10"
+      stroke-linecap="round"
+      stroke-dasharray="22 20"
+    />
+
+    <!-- Subtle golden crest diamond -->
+    <circle cx="256" cy="100" r="10" fill="#f6f3e8" stroke="#18241d" stroke-width="5" />
+  </g>
+
+  <!-- Crisp golden touring border -->
+  <rect
+    x="28"
+    y="28"
+    width="456"
+    height="456"
+    rx="104"
+    fill="none"
+    stroke="#e9b44c"
+    stroke-width="12"
+  />
+</svg>

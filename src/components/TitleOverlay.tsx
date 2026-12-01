@@ -1,6 +1,7 @@
 import React from 'react';
 import { GRAPHICS_PRESETS } from '../game/graphics';
 import type { GraphicsQuality } from '../game/types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface TitleOverlayProps {
   graphicsQuality: GraphicsQuality;
@@ -148,6 +149,8 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
               })}
             </div>
           </div>
+
+          <PWAInstallButton variant="title" />
         </div>
       </div>
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DrivingHud } from './components/DrivingHud';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PauseModal } from './components/PauseModal';
 import { PerformanceAnalyzer } from './components/PerformanceAnalyzer';
 import type { TelemetrySample } from './components/TelemetryGraph';
@@ -502,6 +503,7 @@ export default function App() {
           onClose={() => handleTogglePerfAnalyzer(false)}
         />
       )}
+      <OfflineIndicator />
     </main>
   );
 }

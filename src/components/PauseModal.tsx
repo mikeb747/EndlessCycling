@@ -3,6 +3,7 @@ import { Settings } from 'lucide-react';
 import { GRAPHICS_PRESETS } from '../game/graphics';
 import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot } from '../game/types';
 import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface PauseModalProps {
   hud: HudSnapshot;
@@ -215,6 +216,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               Restart Circuit
             </button>
           </div>
+          <PWAInstallButton variant="pause" />
           <button
             type="button"
             onClick={(e) => {
