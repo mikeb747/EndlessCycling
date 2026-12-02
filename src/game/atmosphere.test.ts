@@ -109,7 +109,10 @@ test('distance fog shader params adapt density, horizon edge hide, and tint acro
   const storm = computeDistanceFogParams(computeAtmosphere(12.5, 'storm'), 'storm', 12.5);
 
   assert.ok(sunnyDay.edgeStart > 0 && sunnyDay.edgeStart < sunnyDay.edgeEnd);
-  assert.ok(sunnyDay.edgeEnd <= 660, 'horizon edge fade completes before outer terrain/fell edge');
+  assert.ok(
+    sunnyDay.edgeStart >= 780 && sunnyDay.maxFogOpacity <= 0.4,
+    'sunny fair weather keeps distant hills crisp and colorful instead of washing them out to white'
+  );
   assert.ok(
     clearDay.density < 0.001 && clearDay.density < cloudyDay.density * 0.5,
     'clear weather should have noticeably lighter distant fog than cloudy'
@@ -118,9 +121,9 @@ test('distance fog shader params adapt density, horizon edge hide, and tint acro
   assert.ok(denseFog.edgeEnd < storm.edgeEnd && storm.edgeEnd < sunnyDay.edgeEnd);
   assert.ok(clearNight.edgeEnd < sunnyDay.edgeEnd, 'night fog pulls terrain-edge hide closer');
 
-  // Morning orange & dusk pink tint reflected in fog aerial/scatter colors
+  // Morning orange & dusk twilight scatter tints reflected cleanly in sun scatter
   assert.ok(clearMorning.sunScatterColor.r > clearMorning.sunScatterColor.b + 0.35);
-  assert.ok(clearDusk.aerialColor.r > clearDusk.aerialColor.g && clearDusk.aerialColor.b > clearDusk.aerialColor.g);
+  assert.ok(clearDusk.sunScatterColor.r > clearDusk.sunScatterColor.g);
 
   // Verify shader attachment chains safely without breaking existing onBeforeCompile hooks
   let priorHookCalled = false;

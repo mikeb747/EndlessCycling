@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CinemaLetterbox } from './components/CinemaLetterbox';
 import { DrivingHud } from './components/DrivingHud';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PauseModal } from './components/PauseModal';
@@ -12,6 +13,7 @@ import {
 } from './game/biomes';
 import { CAMERA_SEQUENCE } from './game/cameraModel';
 import { createDrivingGameEngine, type DrivingGameEngine } from './game/engine';
+import type { ExportTargetId } from './game/exporter';
 import type { PerfFeatureKey, PerfSnapshot } from './game/perfProfiler';
 import {
   DEFAULT_ADVANCED_GRAPHICS,
@@ -425,6 +427,11 @@ export default function App() {
     engineRef.current?.runPerfBenchmark();
   }, []);
 
+  const handleExportGlb = useCallback(async (target: ExportTargetId) => {
+    if (!engineRef.current) return null;
+    return engineRef.current.exportGlb(target);
+  }, []);
+
   // Global keyboard shortcuts (Title Enter/Space, Main Menu/Pause 1/P, Camera C, Light L, Reset R, Mute M, Hide Dock H, Perf Analyzer F3)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -496,6 +503,8 @@ export default function App() {
         className="fixed inset-0 w-full h-full"
       />
 
+      <CinemaLetterbox phase={phase} />
+
       {phase === 'title' && (
         <TitleOverlay
           routeId={routeId}
@@ -532,7 +541,7 @@ export default function App() {
           aria-label={`Frames per second: ${fps}`}
           className={`fixed pointer-events-none select-none rounded-lg bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] px-2.5 py-1 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1.5 ${
             phase === 'title'
-              ? 'top-8 right-8 sm:top-10 sm:right-10 z-30'
+              ? 'top-[66px] right-4 sm:top-[84px] sm:right-5 z-20'
               : 'top-4 right-4 sm:top-5 sm:right-5 z-20 hud-enter-top-right'
           }`}
         >
@@ -562,6 +571,7 @@ export default function App() {
           onChangeRoute={handleChangeRoute}
           onChangeGraphics={handleChangeGraphics}
           onChangeAdvancedGraphics={handleChangeAdvancedGraphics}
+          onExportGlb={handleExportGlb}
           onOpenPerfAnalyzer={handleOpenPerfFromPause}
           onResume={handleResume}
           onRestart={handleRestart}

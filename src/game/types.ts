@@ -70,6 +70,40 @@ export interface DrivingInput {
   handbrake: boolean;
 }
 
+export type RoadAgingVariant =
+  | 'fresh'
+  | 'weathered'
+  | 'cracked'
+  | 'mossy_verge'
+  | 'faded_lane'
+  | 'ancient_country';
+
+export interface RoadAgingProfile {
+  /** Dominant procedural aging variant for this stretch of road */
+  variant: RoadAgingVariant;
+  /** Branching & alligator asphalt crack intensity in [0, 1] */
+  crackIntensity: number;
+  /** Moss & lichen encroachment along outer tarmac edges in [0, 1] */
+  edgeMoss: number;
+  /** Center & edge lane marking paint fade/scuffing in [0, 1] (0 = crisp, 1 = heavily worn) */
+  markingFade: number;
+  /** Overall asphalt surface oxidation/patina age in [0, 1] (0 = fresh dark tarmac, 1 = sun-bleached weathered tarmac) */
+  surfaceAge: number;
+}
+
+export interface RoadAgingSegment {
+  index: number;
+  startSample: number;
+  endSample: number;
+  startS: number;
+  endS: number;
+  variant: RoadAgingVariant;
+  avgCrack: number;
+  avgMoss: number;
+  avgMarkingFade: number;
+  avgSurfaceAge: number;
+}
+
 export interface TrackPoint {
   x: number;
   y: number;
@@ -85,6 +119,7 @@ export interface TrackPoint {
   hasStoneWallRight: boolean;
   hasFarmGateRight: boolean;
   zoneName: string;
+  roadAging: RoadAgingProfile;
 }
 
 export interface CheckpointDef {
@@ -140,6 +175,7 @@ export interface RoadQueryResult {
   hasStoneWallLeft: boolean;
   hasStoneWallRight: boolean;
   zoneName: string;
+  roadAging: RoadAgingProfile;
 }
 
 export interface VehicleState {

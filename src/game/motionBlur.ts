@@ -203,24 +203,36 @@ export const SpeedMotionBlurShader = {
       return (2.0 * nearZ * farZ) / max(0.0001, (farZ + nearZ - zNdc * (farZ - nearZ)));
     }
 
+    // Guard against any non-finite HalfFloat texel poisoning the blur kernel or output
+    vec3 sanitizeHdr(vec3 c) {
+      vec3 safe = vec3(
+        (c.r == c.r) ? c.r : 0.0,
+        (c.g == c.g) ? c.g : 0.0,
+        (c.b == c.b) ? c.b : 0.0
+      );
+      return clamp(safe, vec3(0.0), vec3(64.0));
+    }
+
     float computeBikeMask(float linearDepth, vec2 uv, float modeId) {
       if (modeId < 0.5) {
         // First-person Rider view: bike frame, handlebars, computer, and translucent arms sit within 0.1..1.45m
         return 1.0 - smoothstep(1.32, 1.68, linearDepth);
       } else if (modeId < 1.5) {
         // Over-the-shoulder view: bike & rider sit within ~2.6m of camera
-        float lateralBand = smoothstep(0.46, 0.24, abs(uv.x - 0.5));
+        float lateralBand = 1.0 - smoothstep(0.24, 0.46, abs(uv.x - 0.5));
         return (1.0 - smoothstep(2.25, 2.75, linearDepth)) * lateralBand;
       } else {
         // Chase cam: cyclist + bike sit ~3.1..4.7m ahead in center-lower silhouette (keep outer tarmac at 100%)
-        float centerBand = smoothstep(0.24, 0.13, abs(uv.x - 0.5)) * smoothstep(0.68, 0.48, uv.y);
+        float centerBand =
+          (1.0 - smoothstep(0.13, 0.24, abs(uv.x - 0.5))) *
+          (1.0 - smoothstep(0.48, 0.68, uv.y));
         return (1.0 - smoothstep(4.35, 4.95, linearDepth)) * centerBand;
       }
     }
 
     void main() {
       vec4 baseColor = texture2D(tDiffuse, vUv);
-      vec3 finalCol = baseColor.rgb;
+      vec3 finalCol = sanitizeHdr(baseColor.rgb);
 
       if (uStrength > 0.001) {
         vec2 delta = vUv - uCenter;
@@ -249,7 +261,7 @@ export const SpeedMotionBlurShader = {
         }
 
         // Emphasize ground-rush along lower peripheral road shoulders, dry-stone walls, and verges
-        float groundRush = 1.0 + smoothstep(uCenter.y, 0.0, vUv.y) * 0.62;
+        float groundRush = 1.0 + (1.0 - smoothstep(0.0, max(0.01, uCenter.y), vUv.y)) * 0.62;
 
         // Scale blur on bike, handlebars, and arms to 40% of surrounding world objects
         float protectFactor = 1.0;
@@ -257,8 +269,8 @@ export const SpeedMotionBlurShader = {
           protectFactor = mix(1.0, uBikeBlurScale, bikeMask);
         } else {
           float cockpitZone =
-            smoothstep(0.24, 0.08, abs(vUv.x - 0.5)) *
-            smoothstep(0.32, 0.08, vUv.y);
+            (1.0 - smoothstep(0.08, 0.24, abs(vUv.x - 0.5))) *
+            (1.0 - smoothstep(0.08, 0.32, vUv.y));
           protectFactor = mix(1.0, uBikeBlurScale, cockpitZone * uCockpitProtect);
         }
 
@@ -302,7 +314,7 @@ export const SpeedMotionBlurShader = {
               }
             }
 
-            accum += texture2D(tDiffuse, sampleUv).rgb * w;
+            accum += sanitizeHdr(texture2D(tDiffuse, sampleUv).rgb) * w;
             totalWeight += w;
           }
 
@@ -311,8 +323,8 @@ export const SpeedMotionBlurShader = {
           // Subtle peripheral chromatic dispersion along world speed zone (reduced on bike, zero over sky)
           if (uChromatic > 0.0001 && skyClarityMask > 0.01) {
             vec2 caOffset = delta * uChromatic * edgeMask * protectFactor * skyClarityMask;
-            float rChan = texture2D(tDiffuse, clamp(vUv + caOffset, vec2(0.001), vec2(0.999))).r;
-            float bChan = texture2D(tDiffuse, clamp(vUv - caOffset, vec2(0.001), vec2(0.999))).b;
+            float rChan = sanitizeHdr(texture2D(tDiffuse, clamp(vUv + caOffset, vec2(0.001), vec2(0.999))).rgb).r;
+            float bChan = sanitizeHdr(texture2D(tDiffuse, clamp(vUv - caOffset, vec2(0.001), vec2(0.999))).rgb).b;
             finalCol.r = mix(finalCol.r, rChan, 0.42);
             finalCol.b = mix(finalCol.b, bChan, 0.42);
           }
@@ -520,6 +532,7 @@ export function createMotionBlurPostProcessor(
 
       // Bypass offscreen render target whenever both Bloom and Motion Blur are inactive
       if (!blurActive && !bloomActive) {
+        renderer.setRenderTarget(null);
         renderer.render(scene, camera);
       } else {
         // Bind the exact depth texture RenderPass will write into on this frame
@@ -529,6 +542,7 @@ export function createMotionBlurPostProcessor(
         blurPass.uniforms.uCameraNear.value = camera.near;
         blurPass.uniforms.uCameraFar.value = camera.far;
         composer.render();
+        blurPass.uniforms.tDepth.value = null;
       }
     },
 

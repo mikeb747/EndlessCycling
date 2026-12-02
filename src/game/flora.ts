@@ -27,7 +27,7 @@ import { attachDistanceTextureLod } from './textureLod';
 import { computeProceduralWindState } from './rideFeel';
 import { createCatEyeStudsSystem, createRoadVergeBlendSystem } from './roadDetails';
 import { createRoadsideShoulderDebrisSystem } from './shoulderDebris';
-import type { AtmosphereState, GraphicsConfig, WeatherMode } from './types';
+import type { AtmosphereState, GraphicsConfig, RouteId, WeatherMode } from './types';
 
 export type WorldFloraFeatureLayer =
   | 'terrain'
@@ -42,6 +42,7 @@ export interface WorldFloraSystem {
   roadPuddlesMesh: THREE.InstancedMesh;
   lanternMaterials: THREE.MeshStandardMaterial[];
   treeAnchors: AmbientTreeAnchor[];
+  sampleTerrainMeshHeight: (x: number, z: number) => number;
   getPuddleState: () => PuddleSimulationState;
   setParticlesEnabled: (enabled: boolean) => void;
   setFeatureVisibility: (layer: WorldFloraFeatureLayer, visible: boolean) => void;
@@ -125,10 +126,13 @@ function attachWindSway(
 function attachGrassFieldShading(
   material: THREE.MeshStandardMaterial,
   uniforms: WindShaderUniforms,
-  shadingLevel: 1 | 2
+  shadingLevel: 1 | 2,
+  routeId: RouteId
 ) {
   const isHigh = shadingLevel === 2;
-  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}`;
+  const isCoastal = routeId === 'coastal';
+  const isHighland = routeId === 'highland';
+  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v2`;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = uniforms.uWindTime;
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
@@ -183,7 +187,25 @@ function attachGrassFieldShading(
          float midFade = 1.0 - smoothstep(55.0, 240.0, grassCamDist);
          float grassBlades = 0.5;
 
-         if (midFade > 0.001) {
+         // Slope & summit rock exposure (chalk cliffs on Coastal Chalk Downs, rugged granite on Highland/Dales)
+         float hillSlope = clamp(1.0 - vGrassWorldNormal.y, 0.0, 1.0);
+         float rockNoiseCoarse = grassNoise2D(vGrassWorldPos.xz * 0.065 + vec2(vGrassWorldPos.y * 0.14, 0.0));
+         float rockNoiseFine = grassNoise2D(vGrassWorldPos.xz * 0.24 - vec2(0.0, vGrassWorldPos.y * 0.36));
+         float rockStrata = sin(vGrassWorldPos.y * 1.45 + rockNoiseCoarse * 5.2) * 0.5 + 0.5;
+         float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine * 0.62 + rockStrata * 0.38);
+
+         float slopeRockThreshold = ${isCoastal ? '0.055' : isHighland ? '0.095' : '0.135'};
+         float slopeRockMask = smoothstep(slopeRockThreshold, slopeRockThreshold + 0.14, hillSlope + (rockNoiseCoarse - 0.5) * 0.035);
+         float summitRockMask = ${
+           isHighland
+             ? 'smoothstep(38.0, 68.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 10.0) * 0.85'
+             : isCoastal
+               ? '0.0'
+               : 'smoothstep(48.0, 78.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 8.0) * 0.52'
+         };
+         float rockBlend = clamp(max(slopeRockMask, summitRockMask), 0.0, 1.0);
+
+         if (midFade > 0.001 && rockBlend < 0.94) {
            // Rolling wind-swept meadow waves across open fields
            float windRate = 0.75 + uWindStrength * 1.15;
            vec2 windScroll = vec2(uWindTime * windRate * 1.8, uWindTime * windRate * 0.9);
@@ -217,25 +239,47 @@ function attachGrassFieldShading(
              grassFactor *= mix(1.0, bladeShade, nearFade * bladeStrength);
            }
 
-           diffuseColor.rgb *= grassFactor;
+           diffuseColor.rgb *= mix(grassFactor, 1.0, rockBlend);
 
            // Sunlit warm golden-lime tint on wind-bent blade crests & gentle emerald depth in troughs
-           float slopeMask = smoothstep(0.55, 0.96, vGrassWorldNormal.y);
+           float slopeMask = smoothstep(0.55, 0.96, vGrassWorldNormal.y) * (1.0 - rockBlend);
            float tipSun = smoothstep(0.56, 0.92, grassBlades) * nearFade * slopeMask;
            float waveGlow = (gustCrest * 0.5 + 0.5) * (0.35 + uWindStrength * 0.65) * midFade * slopeMask;
            diffuseColor.rgb += vec3(0.055, 0.075, 0.012) * (tipSun * ${isHigh ? '0.68' : '0.45'} + waveGlow * ${isHigh ? '0.34' : '0.22'});
          }
 
-         // Deepen steep fell hillsides with slightly darker mossy green contrast
-         float steepness = 1.0 - smoothstep(0.62, 0.92, vGrassWorldNormal.y);
-         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.76, 0.89, 0.76), steepness * 0.36);`
+         // Blend stratified coastal chalk or weathered dark mountain granite onto steep faces & high rocky summits (linear RGB)
+         if (rockBlend > 0.01) {
+           float microGrit = grassNoise2D(vGrassWorldPos.xz * 1.15 + vec2(vGrassWorldPos.y * 1.8, 0.0));
+           vec3 rockDark = ${
+             isCoastal
+               ? 'vec3(0.14, 0.145, 0.125)'
+               : isHighland
+                 ? 'vec3(0.042, 0.047, 0.054)'
+                 : 'vec3(0.062, 0.066, 0.060)'
+           };
+           vec3 rockLight = ${
+             isCoastal
+               ? 'vec3(0.36, 0.345, 0.295)'
+               : isHighland
+                 ? 'vec3(0.175, 0.185, 0.19)'
+                 : 'vec3(0.185, 0.19, 0.172)'
+           };
+           vec3 rockCol = mix(rockDark, rockLight, rockCracks);
+           rockCol *= mix(0.82, 1.14, microGrit);
+           // Sedimentary chalk/slate fracture seams
+           float seamDark = 1.0 - smoothstep(0.84, 0.96, abs(sin(vGrassWorldPos.y * 2.1 + rockNoiseCoarse * 3.8))) * 0.28;
+           rockCol *= seamDark;
+           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.88' : '0.86'});
+         }`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-         // Sunlit grass blade tips catch a subtle velvety grazing sheen vs matte deep thatch
-         float bladeSheen = smoothstep(0.45, 0.88, grassBlades) * nearFade;
-         roughnessFactor = clamp(mix(roughnessFactor, ${isHigh ? '0.72' : '0.78'}, bladeSheen * 0.55), 0.62, 0.98);`
+         // Sunlit grass blade tips catch a subtle velvety grazing sheen while exposed rock stays rugged matte
+         float bladeSheen = smoothstep(0.45, 0.88, grassBlades) * nearFade * (1.0 - rockBlend);
+         roughnessFactor = clamp(mix(roughnessFactor, ${isHigh ? '0.72' : '0.78'}, bladeSheen * 0.55), 0.62, 0.98);
+         roughnessFactor = mix(roughnessFactor, 0.95, rockBlend * 0.7);`
       );
   };
 }
@@ -505,7 +549,9 @@ export function buildConformedTerrainHeights(
   const z0 = TERRAIN_CENTER_Z - size * 0.5;
   const heights = new Float32Array(stride * stride);
 
-  // Pass 1: Sample natural blended terrain height & softly recess vertices strictly under tarmac
+  // Pass 1: Sample natural blended terrain height, recess vertices under tarmac, and carve
+  // the extended meandering brook gully strictly beneath the water plane so zero grass ever covers the brook
+  const bs = track.bridgeSite;
   for (let iz = 0; iz <= segs; iz++) {
     const z = z0 + iz * step;
     for (let ix = 0; ix <= segs; ix++) {
@@ -521,6 +567,23 @@ export function buildConformedTerrainHeights(
         const smoothInner = innerT * innerT * (3 - 2 * innerT);
         y = Math.min(y, road.centerY - 0.14 * smoothInner);
       }
+
+      // Guarantee coarse terrain grid vertices along the extended brook channel sit cleanly below water (bs.y - 2.05)
+      const bdx = x - bs.x;
+      const bdz = z - bs.z;
+      const signedAlong = bdx * bs.tx + bdz * bs.tz;
+      const signedAcross = bdx * bs.rx + bdz * bs.rz;
+      const acrossAbs = Math.abs(signedAcross);
+      const meander = Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
+      const streamCrossDist = Math.abs(signedAlong - meander);
+      if (streamCrossDist < 10.5 && acrossAbs > 2.4 && acrossAbs < 68) {
+        const clampMask =
+          (1 - THREE.MathUtils.smoothstep(streamCrossDist, 5.2, 10.5)) *
+          (1 - THREE.MathUtils.smoothstep(acrossAbs, 54, 68));
+        const brookBedY = bs.y - 3.35;
+        y = Math.min(y, y * (1 - clampMask) + brookBedY * clampMask);
+      }
+
       heights[iz * stride + ix] = y;
     }
   }
@@ -677,10 +740,21 @@ function buildTerrainMesh(
   const temp = new THREE.Color();
 
   for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const z = pos.getZ(i);
     const y = conformed.heights[i];
     pos.setY(i, y);
+  }
+  geo.computeVertexNormals();
+  const normAttr = geo.attributes.normal as THREE.BufferAttribute;
+
+  const colChalk = new THREE.Color('#9c9888');
+  const colGranite = new THREE.Color('#4f555b');
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const ny = normAttr.getY(i);
+    const steep = Math.max(0, 1 - ny);
 
     const patch = track.patchTypeAt(x, z);
     if (patch === 'wheat') temp.copy(colWheat);
@@ -696,9 +770,25 @@ function buildTerrainMesh(
       const tFell = Math.min(1, (y - 20) / 36);
       temp.lerp(colFell, tFell * 0.72);
     }
-    if (y > 46) {
-      const tRock = Math.min(1, (y - 46) / 32);
-      temp.lerp(colRock, tRock * 0.55);
+
+    // Exposed stony mountain tops (Highland & highest Dales peaks) and steep rock/chalk cliffs next to the road
+    const rockTarget =
+      track.routeId === 'coastal'
+        ? colChalk
+        : track.routeId === 'highland'
+          ? colGranite
+          : colRock;
+    const summitStart =
+      track.routeId === 'highland' ? 40 : track.routeId === 'coastal' ? 999 : 52;
+    if (y > summitStart) {
+      const tSummit = Math.min(1, (y - summitStart) / 28);
+      temp.lerp(rockTarget, tSummit * (track.routeId === 'highland' ? 0.82 : 0.5));
+    }
+    const steepStart =
+      track.routeId === 'coastal' ? 0.06 : track.routeId === 'highland' ? 0.1 : 0.14;
+    if (steep > steepStart) {
+      const tSteep = Math.min(1, (steep - steepStart) / 0.14);
+      temp.lerp(rockTarget, tSteep * (track.routeId === 'coastal' ? 0.82 : 0.68));
     }
 
     colors[i * 3] = temp.r;
@@ -707,7 +797,6 @@ function buildTerrainMesh(
   }
 
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
 
   const useDetailedGrass = graphics.foliageShadingLevel >= 1;
   const mat = new THREE.MeshStandardMaterial({
@@ -723,7 +812,7 @@ function buildTerrainMesh(
   });
 
   if (graphics.foliageShadingLevel !== 0) {
-    attachGrassFieldShading(mat, windUniforms, graphics.foliageShadingLevel);
+    attachGrassFieldShading(mat, windUniforms, graphics.foliageShadingLevel, track.routeId);
   }
   attachDistanceTextureLod(mat, graphics.quality, 'ground');
 
@@ -751,6 +840,7 @@ function buildRoadMesh(
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
+  const roadAgings: number[] = [];
   const indices: number[] = [];
 
   const vLoopRepeats = Math.max(1, Math.round(track.totalLength / 10.5));
@@ -791,6 +881,12 @@ function buildRoadMesh(
       positions.push(x, y, z);
       normals.push(nx / nLen, ny / nLen, nz / nLen);
       uvs.push(f, v);
+      roadAgings.push(
+        p.roadAging.crackIntensity,
+        p.roadAging.edgeMoss,
+        p.roadAging.markingFade,
+        p.roadAging.surfaceAge
+      );
     }
   }
 
@@ -844,6 +940,16 @@ function buildRoadMesh(
         normals.push(snx / snLen, sny / snLen, snz / snLen, snx / snLen, sny / snLen, snz / snLen);
         uvs.push(uEdge, v, uFoot, v);
       }
+      roadAgings.push(
+        p.roadAging.crackIntensity,
+        p.roadAging.edgeMoss,
+        p.roadAging.markingFade,
+        p.roadAging.surfaceAge,
+        p.roadAging.crackIntensity,
+        p.roadAging.edgeMoss,
+        p.roadAging.markingFade,
+        p.roadAging.surfaceAge
+      );
     }
 
     for (let i = 0; i < n; i++) {
@@ -857,6 +963,7 @@ function buildRoadMesh(
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aRoadAging', new THREE.Float32BufferAttribute(roadAgings, 4));
   geo.setIndex(indices);
 
   const material = new THREE.MeshStandardMaterial({
@@ -996,30 +1103,41 @@ function buildCotswoldWallSegmentGeometry(
     }
   }
 
-  // Solid closed end caps at -Z and +Z so wall ends at gates look completely solid
-  const addEndCap = (ringOffset: number, flip: boolean) => {
+  // Solid closed end caps at -Z and +Z with guaranteed outward CCW normals & stone masonry UVs
+  // Profile runs clockwise in XY (-X base -> top crest -> +X base), so:
+  //   -Z cap (ringOffset = 0, facing -Z) needs (center, j, j+1)
+  //   +Z cap (ringOffset = lenSegs * P, facing +Z) needs (center, j+1, j)
+  const addEndCap = (ringOffset: number, outwardPositiveZ: boolean) => {
     const baseIdx = positions.length / 3;
     const cz = positions[ringOffset * 3 + 2];
-    positions.push(0, height * 0.44, cz);
+    const centerY = (baseY + height) * 0.5;
+    positions.push(0, centerY, cz);
     uvs.push(0.5, 0.5);
-    colors.push(0.84, 0.83, 0.8);
+    colors.push(0.86, 0.85, 0.82);
 
     for (let j = 0; j < P; j++) {
       const src = (ringOffset + j) * 3;
-      positions.push(positions[src], positions[src + 1], positions[src + 2]);
-      uvs.push(0.5 + positions[src] * 0.6, Math.max(0, positions[src + 1] / height));
-      colors.push(colors[src] * 0.92, colors[src + 1] * 0.92, colors[src + 2] * 0.92);
+      const px = positions[src];
+      const py = positions[src + 1];
+      const pz = positions[src + 2];
+      positions.push(px, py, pz);
+      uvs.push(
+        0.5 + (px / (baseHalfW * 2)) * 0.9,
+        THREE.MathUtils.clamp((py - baseY) / (height - baseY), 0, 1)
+      );
+      colors.push(colors[src] * 0.94, colors[src + 1] * 0.94, colors[src + 2] * 0.94);
     }
-    for (let j = 0; j < P - 1; j++) {
-      if (flip) {
-        indices.push(baseIdx, baseIdx + 1 + j + 1, baseIdx + 1 + j);
+    for (let j = 0; j < P; j++) {
+      const nextJ = (j + 1) % P;
+      if (outwardPositiveZ) {
+        indices.push(baseIdx, baseIdx + 1 + nextJ, baseIdx + 1 + j);
       } else {
-        indices.push(baseIdx, baseIdx + 1 + j, baseIdx + 1 + j + 1);
+        indices.push(baseIdx, baseIdx + 1 + j, baseIdx + 1 + nextJ);
       }
     }
   };
-  addEndCap(0, true);
-  addEndCap(lenSegs * P, false);
+  addEndCap(0, false);
+  addEndCap(lenSegs * P, true);
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1245,7 +1363,7 @@ function createCheckpointArch(
     roughness: 0.55,
     metalness: 0.04,
   });
-  const signGeo = new THREE.BoxGeometry(3.4, 1.15, 0.14);
+  const signGeo = new THREE.BoxGeometry(4.2, 1.32, 0.14);
   disposables.push(signTex, signMat, signGeo);
 
   const sign = new THREE.Mesh(signGeo, signMat);
@@ -1303,9 +1421,13 @@ export function createWorldFloraSystem(
   roadMaterial.bumpScale = 0.06 * bumpMul;
   const roadWearIntensity =
     graphics.quality === 'low' ? 0.76 : graphics.quality === 'medium' ? 0.92 : 1.0;
+  const roadAgingIntensity =
+    graphics.quality === 'low' ? 0.85 : graphics.quality === 'medium' ? 0.95 : 1.0;
   const roadPuddleUniforms = createRoadPuddleShaderUniforms(
     textures.roadWearMap,
-    roadWearIntensity
+    roadWearIntensity,
+    textures.roadAgingMap,
+    roadAgingIntensity
   );
   let puddleState = createInitialPuddleSimulationState();
   attachRoadWetnessAndPuddleShader(roadMaterial, roadPuddleUniforms);
@@ -2308,8 +2430,8 @@ export function createWorldFloraSystem(
       const hz = -520 + hash2D(k, 709) * 960;
       const roadCheck = track.queryRoad(hx, hz);
       if (roadCheck.distance < 44) continue;
-      const hy = track.groundHeightAt(hx, hz);
-      if (hy < 13.5 || hy > 82) continue;
+      const hy = Math.min(track.groundHeightAt(hx, hz), sampleMeshHeight(hx, hz));
+      if (hy < Math.max(13.5, biomeWaterLevel + 4.0) || hy > 82) continue;
 
       // Natural woodland cluster modulation so trees group organically along hill slopes
       const cluster =
@@ -2319,7 +2441,7 @@ export function createWorldFloraSystem(
       const baseScale = 1.2 + hash2D(k, 727) * 1.15;
       placements.push({
         x: hx,
-        y: hy - 0.45,
+        y: hy - 0.65,
         z: hz,
         sx: baseScale * (0.9 + hash2D(k, 733) * 0.22),
         sy: baseScale * (0.95 + hash2D(k, 739) * 0.3),
@@ -2328,14 +2450,15 @@ export function createWorldFloraSystem(
       });
     }
 
-    // 4c-2: Lower & mid inner flanks of the encircling distant fell mountain ring
+    // 4c-2: Lower & mid inner flanks of the encircling distant mountain ring (exact biome height!)
     const isOceanWest = track.biome.waterBody?.kind === 'ocean';
     for (let k = 0; k < 1800 && placements.length < targetCount; k++) {
       const ang = hash2D(k, 809) * Math.PI * 2;
       const rt = 0.14 + hash2D(k, 811) * 0.34;
-      const sample = sampleMountainRingPoint(ang, rt);
-      if (isOceanWest && sample.x < 40) continue;
-      if (sample.peakH < 14 || sample.y < 8) continue;
+      const sample = sampleMountainRingPoint(ang, rt, track.routeId);
+      // Skip western ocean opening on Coastal and any low/submerged flanks so zero trees ever float in sky
+      if (isOceanWest && sample.x < 95) continue;
+      if (sample.peakH < 18 || sample.y < 10) continue;
 
       const groveWave = Math.sin(ang * 9.0 + rt * 7.5) * 0.5 + 0.5;
       if (hash2D(k, 821) > 0.32 + groveWave * 0.6) continue;
@@ -2343,7 +2466,7 @@ export function createWorldFloraSystem(
       const baseScale = 1.75 + hash2D(k, 827) * 1.45;
       placements.push({
         x: sample.x,
-        y: sample.y - 0.75,
+        y: sample.y - 1.1,
         z: sample.z,
         sx: baseScale * (0.88 + hash2D(k, 829) * 0.25),
         sy: baseScale * (0.96 + hash2D(k, 839) * 0.32),
@@ -2411,7 +2534,8 @@ export function createWorldFloraSystem(
     bushGeo.computeVertexNormals();
   }
   bushGeo.scale(1.25, 0.82, 1.05);
-  bushGeo.translate(0, 0.56, 0);
+  // Nest bush base lower into the earth so shrubs never float even on steep Highland slopes
+  bushGeo.translate(0, 0.36, 0);
   const bushMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: useLeafShading ? textures.leafMap : null,
@@ -2429,6 +2553,20 @@ export function createWorldFloraSystem(
   }
   disposables.push(bushGeo, bushMat);
 
+  const bridgeSiteRef = track.bridgeSite;
+  const isInBridgeOrBrookCorridor = (px: number, pz: number, alongPad = 10.5): boolean => {
+    const bdx = px - bridgeSiteRef.x;
+    const bdz = pz - bridgeSiteRef.z;
+    const signedAlong = bdx * bridgeSiteRef.tx + bdz * bridgeSiteRef.tz;
+    const signedAcross = bdx * bridgeSiteRef.rx + bdz * bridgeSiteRef.rz;
+    const acrossAbs = Math.abs(signedAcross);
+    const meander = Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
+    const streamCrossDist = Math.abs(signedAlong - meander);
+    if (Math.abs(signedAlong) < alongPad && acrossAbs < ROAD_HALF_WIDTH + 4.5) return true;
+    if (streamCrossDist < 8.5 && acrossAbs < 68) return true;
+    return false;
+  };
+
   const bushCount = Math.round(240 * graphics.floraDensity);
   const bushMatrices: THREE.Matrix4[] = [];
   const bushColors: THREE.Color[] = [];
@@ -2437,13 +2575,24 @@ export function createWorldFloraSystem(
   for (let i = 0; i < bushCount; i++) {
     const pt = track.points[Math.floor(hash2D(i, 401) * track.points.length)];
     const side = hash2D(i, 409) < 0.5 ? -1 : 1;
-    // Always keep bushes cleanly behind the dry-stone wall line and above water bodies
+    // Always keep bushes cleanly behind the dry-stone wall line, out of the brook, and above water bodies
     const dist = WALL_OFFSET + 1.45 + hash2D(i, 419) * 6.5;
     const bx = pt.x + pt.rx * side * dist;
     const bz = pt.z + pt.rz * side * dist;
-    const by = track.groundHeightAt(bx, bz);
-    if (by < biomeWaterLevel) continue;
-    dummy.position.set(bx, by - 0.1, bz);
+    if (isInBridgeOrBrookCorridor(bx, bz, 12.5)) continue;
+    const meshY = sampleMeshHeight(bx, bz);
+    const analyticY = track.groundHeightAt(bx, bz);
+    // Use the lowest of surrounding mesh corners so bushes stay firmly anchored on steep slopes
+    const meshSlopeMin = Math.min(
+      meshY,
+      sampleMeshHeight(bx + 1.1, bz),
+      sampleMeshHeight(bx - 1.1, bz),
+      sampleMeshHeight(bx, bz + 1.1),
+      sampleMeshHeight(bx, bz - 1.1)
+    );
+    const by = Math.min(analyticY, meshSlopeMin);
+    if (by < biomeWaterLevel + 0.6) continue;
+    dummy.position.set(bx, by - 0.14, bz);
     dummy.rotation.set(0, hash2D(i, 421) * Math.PI * 2, 0);
     const sc = 0.72 + hash2D(i, 431) * 0.9;
     dummy.scale.set(sc, sc * 0.88, sc);
@@ -2546,8 +2695,8 @@ export function createWorldFloraSystem(
   disposables.push(grassClumpGeo, grassTuftMat);
 
   const grassCount = Math.round(1900 * graphics.floraDensity);
-  const grassInst = new THREE.InstancedMesh(grassClumpGeo, grassTuftMat, grassCount);
-  const gCol = new THREE.Color();
+  const grassMatrices: THREE.Matrix4[] = [];
+  const grassColors: THREE.Color[] = [];
   for (let i = 0; i < grassCount; i++) {
     const pt = track.points[Math.floor((i / grassCount) * track.points.length)];
     const side = i % 2 === 0 ? -1 : 1;
@@ -2555,18 +2704,27 @@ export function createWorldFloraSystem(
     const jitterAlong = (hash2D(i, 509) - 0.5) * 4.4;
     const gx = pt.x + pt.rx * side * lat + pt.tx * jitterAlong;
     const gz = pt.z + pt.rz * side * lat + pt.tz * jitterAlong;
-    const gy = track.groundHeightAt(gx, gz);
+    if (isInBridgeOrBrookCorridor(gx, gz, 11.5)) continue;
+    const gy = Math.min(track.groundHeightAt(gx, gz), sampleMeshHeight(gx, gz));
+    if (gy < biomeWaterLevel + 0.2) continue;
 
-    dummy.position.set(gx, gy - 0.01, gz);
+    dummy.position.set(gx, gy - 0.02, gz);
     dummy.rotation.set(0, hash2D(i, 523) * Math.PI * 2, 0);
     const sc = 0.85 + hash2D(i, 547) * 0.85;
     dummy.scale.set(sc, sc * (0.85 + hash2D(i, 557) * 0.45), sc);
     dummy.updateMatrix();
-    grassInst.setMatrixAt(i, dummy.matrix);
+    grassMatrices.push(dummy.matrix.clone());
 
-    gCol.setHSL(0.26 + hash2D(i, 563) * 0.05, 0.54, 0.36 + hash2D(i, 569) * 0.14);
-    grassInst.setColorAt(i, gCol);
+    const c = new THREE.Color();
+    c.setHSL(0.26 + hash2D(i, 563) * 0.05, 0.54, 0.36 + hash2D(i, 569) * 0.14);
+    grassColors.push(c);
   }
+  const grassInst = new THREE.InstancedMesh(grassClumpGeo, grassTuftMat, Math.max(1, grassMatrices.length));
+  for (let i = 0; i < grassMatrices.length; i++) {
+    grassInst.setMatrixAt(i, grassMatrices[i]);
+    grassInst.setColorAt(i, grassColors[i]);
+  }
+  grassInst.count = grassMatrices.length;
   grassInst.instanceMatrix.needsUpdate = true;
   if (grassInst.instanceColor) grassInst.instanceColor.needsUpdate = true;
   grassInst.computeBoundingSphere();
@@ -2586,7 +2744,8 @@ export function createWorldFloraSystem(
   disposables.push(flowerGeo, flowerMat);
 
   const flowerCount = Math.round(960 * graphics.floraDensity);
-  const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+  const flowerMatrices: THREE.Matrix4[] = [];
+  const flowerColors: THREE.Color[] = [];
   const flowerPalette = biomePalette.flowerPalette.map((hex) => new THREE.Color(hex));
   for (let i = 0; i < flowerCount; i++) {
     const pt = track.points[Math.floor((i / flowerCount) * track.points.length)];
@@ -2595,18 +2754,25 @@ export function createWorldFloraSystem(
     const jitterAlong = (hash2D(i, 607) - 0.5) * 4.5;
     const fx = pt.x + pt.rx * side * lat + pt.tx * jitterAlong;
     const fz = pt.z + pt.rz * side * lat + pt.tz * jitterAlong;
-    const fy = track.groundHeightAt(fx, fz);
+    if (isInBridgeOrBrookCorridor(fx, fz, 11.5)) continue;
+    const fy = Math.min(track.groundHeightAt(fx, fz), sampleMeshHeight(fx, fz));
+    if (fy < biomeWaterLevel + 0.2) continue;
 
-    dummy.position.set(fx, fy - 0.01, fz);
+    dummy.position.set(fx, fy - 0.02, fz);
     dummy.rotation.set(0, hash2D(i, 613) * Math.PI * 2, 0);
     const sc = 0.85 + hash2D(i, 617) * 0.72;
     dummy.scale.setScalar(sc);
     dummy.updateMatrix();
-    flowerInst.setMatrixAt(i, dummy.matrix);
+    flowerMatrices.push(dummy.matrix.clone());
 
-    const col = flowerPalette[Math.floor(hash2D(i, 619) * flowerPalette.length)];
-    flowerInst.setColorAt(i, col);
+    flowerColors.push(flowerPalette[Math.floor(hash2D(i, 619) * flowerPalette.length)]);
   }
+  const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, Math.max(1, flowerMatrices.length));
+  for (let i = 0; i < flowerMatrices.length; i++) {
+    flowerInst.setMatrixAt(i, flowerMatrices[i]);
+    flowerInst.setColorAt(i, flowerColors[i]);
+  }
+  flowerInst.count = flowerMatrices.length;
   flowerInst.instanceMatrix.needsUpdate = true;
   if (flowerInst.instanceColor) flowerInst.instanceColor.needsUpdate = true;
   flowerInst.computeBoundingSphere();
@@ -2627,10 +2793,11 @@ export function createWorldFloraSystem(
       const bx = pt.x + pt.rx * side * dist;
       const bz = pt.z + pt.rz * side * dist;
       if (track.queryRoad(bx, bz).distance < WALL_OFFSET + 5) continue;
-      const by = track.groundHeightAt(bx, bz);
+      if (isInBridgeOrBrookCorridor(bx, bz, 14)) continue;
+      const by = Math.min(track.groundHeightAt(bx, bz), sampleMeshHeight(bx, bz));
       if (by < biomeWaterLevel) continue;
 
-      dummy.position.set(bx, by - 0.06, bz);
+      dummy.position.set(bx, by - 0.1, bz);
       dummy.rotation.set(0, hash2D(i, 727) * Math.PI * 2, 0);
       const sc = 0.9 + hash2D(i, 733) * 0.3;
       dummy.scale.setScalar(sc);
@@ -3177,6 +3344,7 @@ export function createWorldFloraSystem(
     roadPuddlesMesh,
     lanternMaterials,
     treeAnchors,
+    sampleTerrainMeshHeight: sampleMeshHeight,
     getPuddleState: () => puddleState,
     setParticlesEnabled,
     setFeatureVisibility,

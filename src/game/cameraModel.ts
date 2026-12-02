@@ -33,14 +33,15 @@ export interface CameraPose {
 /**
  * Pure deterministic scenic flyover camera used both on the Title Screen
  * and in-game when the player selects the "Showcase" camera mode.
- * Smoothly orbits around the cyclist while remaining strictly upright at every heading.
+ * Smoothly orbits around the cyclist while remaining strictly upright and safely above terrain.
  */
 export function computeShowcaseCameraPose(
   vehicleX: number,
   vehicleY: number,
   vehicleZ: number,
   heading: number,
-  elapsedSeconds: number
+  elapsedSeconds: number,
+  groundHeightAt?: (x: number, z: number) => number
 ): CameraPose {
   const fwdX = Math.sin(heading);
   const fwdZ = Math.cos(heading);
@@ -53,8 +54,15 @@ export function computeShowcaseCameraPose(
   const bobY = Math.sin(elapsedSeconds * 0.42) * 0.26;
 
   const posX = vehicleX + fwdX * alongRoad + rightX * acrossRoad;
-  const posY = vehicleY + 2.25 + bobY;
+  let posY = vehicleY + 2.25 + bobY;
   const posZ = vehicleZ + fwdZ * alongRoad + rightZ * acrossRoad;
+
+  if (groundHeightAt) {
+    const terrainFloor = groundHeightAt(posX, posZ) + 0.65;
+    if (Number.isFinite(terrainFloor) && posY < terrainFloor) {
+      posY = terrainFloor;
+    }
+  }
 
   const behindBlend = Math.max(0, Math.cos(orbitAngle));
   const lookAhead = 1.6 + behindBlend * behindBlend * 17.5;
@@ -68,6 +76,48 @@ export function computeShowcaseCameraPose(
     lookX: vehicleX + fwdX * lookAhead + rightX * lookSide,
     lookY: vehicleY + lookHeight,
     lookZ: vehicleZ + fwdZ * lookAhead + rightZ * lookSide,
+  };
+}
+
+/**
+ * Pure deterministic Chase camera pose directly behind the cyclist, clamped safely above terrain
+ * so steep crests or roadside banks can never clip into the viewport.
+ */
+export function computeChaseCameraPose(
+  vehicleX: number,
+  vehicleY: number,
+  vehicleZ: number,
+  heading: number,
+  shakeX = 0,
+  shakeY = 0,
+  groundHeightAt?: (x: number, z: number) => number
+): CameraPose {
+  const fwdX = Math.sin(heading);
+  const fwdZ = Math.cos(heading);
+  const rightX = -fwdZ;
+  const rightZ = fwdX;
+
+  const chaseDist = 3.85;
+  const chaseHeight = 1.95;
+
+  const posX = vehicleX - fwdX * chaseDist + rightX * shakeX;
+  let posY = vehicleY + chaseHeight + shakeY;
+  const posZ = vehicleZ - fwdZ * chaseDist + rightZ * shakeX;
+
+  if (groundHeightAt) {
+    const terrainFloor = groundHeightAt(posX, posZ) + 0.55;
+    if (Number.isFinite(terrainFloor) && posY < terrainFloor) {
+      posY = terrainFloor;
+    }
+  }
+
+  return {
+    posX,
+    posY,
+    posZ,
+    lookX: vehicleX + fwdX * 12,
+    lookY: vehicleY + 1.15,
+    lookZ: vehicleZ + fwdZ * 12,
   };
 }
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeSunFlareState } from './sunFlare';
+import { computeSunFlareState, computeSunTerrainVisibility } from './sunFlare';
+import { createTrackData } from './track';
 import type { WeatherMode } from './types';
 
 test('sun flare only activates in sunny weather', () => {
@@ -48,4 +49,22 @@ test('sun flare hides when sun is behind camera or off-screen and fades cleanly 
   assert.equal(centered.visible, true);
   assert.equal(nearEdge.visible, true);
   assert.ok(centered.intensity > nearEdge.intensity);
+});
+
+test('sun flare is occluded when hills or distant mountains block the line of sight to the sun', () => {
+  const track = createTrackData('highland');
+  const camPos = { x: track.spawnPoint.x, y: track.spawnPoint.y + 1.8, z: track.spawnPoint.z };
+
+  // Very low sun directed straight into the towering eastern Highland mountains must be occluded
+  const blockedVis = computeSunTerrainVisibility(camPos, { x: 0.996, y: 0.04, z: -0.08 }, track);
+  assert.ok(blockedVis < 0.15, `expected low sun behind Highland ridge to be occluded, got ${blockedVis}`);
+
+  // High sun clearing all surrounding peaks must remain unobstructed
+  const clearVis = computeSunTerrainVisibility(camPos, { x: 0.4, y: 0.72, z: -0.56 }, track);
+  assert.equal(clearVis, 1);
+
+  // Zero terrain visibility fully suppresses the sun flare state
+  const occludedState = computeSunFlareState('sunny', { x: 0.2, y: 0.18, z: -0.96 }, 1.0, 0, 0.1, true, 0);
+  assert.equal(occludedState.visible, false);
+  assert.equal(occludedState.intensity, 0);
 });

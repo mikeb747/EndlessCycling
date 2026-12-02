@@ -55,6 +55,8 @@ export interface RoadPuddleShaderUniforms {
   uHeadlightActive: { value: number };
   uWearIntensity: { value: number };
   uRoadWearMap: { value: THREE.Texture | null };
+  uAgingIntensity: { value: number };
+  uRoadAgingMap: { value: THREE.Texture | null };
   uSkyHorizonColor: { value: THREE.Color };
   uSkyZenithColor: { value: THREE.Color };
   uSunColor: { value: THREE.Color };
@@ -226,7 +228,9 @@ export function generateRoadPuddlePlacements(track: TrackData): RoadPuddlePlacem
 
 export function createRoadPuddleShaderUniforms(
   roadWearMap: THREE.Texture | null = null,
-  wearIntensity = 0
+  wearIntensity = 0,
+  roadAgingMap: THREE.Texture | null = null,
+  agingIntensity = roadAgingMap ? 1.0 : 0
 ): RoadPuddleShaderUniforms {
   return {
     uPuddleTime: { value: 0 },
@@ -240,6 +244,8 @@ export function createRoadPuddleShaderUniforms(
     uHeadlightActive: { value: 0 },
     uWearIntensity: { value: roadWearMap ? wearIntensity : 0 },
     uRoadWearMap: { value: roadWearMap },
+    uAgingIntensity: { value: roadAgingMap ? agingIntensity : 0 },
+    uRoadAgingMap: { value: roadAgingMap },
     uSkyHorizonColor: { value: new THREE.Color(0x88a2b8) },
     uSkyZenithColor: { value: new THREE.Color(0x4b657d) },
     uSunColor: { value: new THREE.Color(0xfff4dc) },
@@ -296,7 +302,7 @@ export function attachRoadWetnessAndPuddleShader(
   material: THREE.MeshStandardMaterial,
   uniforms: RoadPuddleShaderUniforms
 ): void {
-  material.customProgramCacheKey = () => 'road-wetness-and-puddles-v2';
+  material.customProgramCacheKey = () => 'road-wetness-puddles-aging-v3';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uPuddleTime = uniforms.uPuddleTime;
     shader.uniforms.uRoadWetness = uniforms.uRoadWetness;
@@ -309,6 +315,8 @@ export function attachRoadWetnessAndPuddleShader(
     shader.uniforms.uHeadlightActive = uniforms.uHeadlightActive;
     shader.uniforms.uWearIntensity = uniforms.uWearIntensity;
     shader.uniforms.uRoadWearMap = uniforms.uRoadWearMap;
+    shader.uniforms.uAgingIntensity = uniforms.uAgingIntensity;
+    shader.uniforms.uRoadAgingMap = uniforms.uRoadAgingMap;
     shader.uniforms.uSkyHorizonColor = uniforms.uSkyHorizonColor;
     shader.uniforms.uSkyZenithColor = uniforms.uSkyZenithColor;
     shader.uniforms.uSunColor = uniforms.uSunColor;
@@ -318,15 +326,18 @@ export function attachRoadWetnessAndPuddleShader(
       .replace(
         '#include <common>',
         `#include <common>
+         attribute vec4 aRoadAging;
          varying vec3 vRoadWorldPos;
          varying vec3 vRoadWorldNormal;
          varying vec3 vRoadViewNormal;
-         varying vec2 vRoadRibbonUv;`
+         varying vec2 vRoadRibbonUv;
+         varying vec4 vRoadAging;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-         vRoadRibbonUv = uv;`
+         vRoadRibbonUv = uv;
+         vRoadAging = aRoadAging;`
       )
       .replace(
         '#include <project_vertex>',
@@ -352,6 +363,8 @@ export function attachRoadWetnessAndPuddleShader(
          uniform float uHeadlightActive;
          uniform float uWearIntensity;
          uniform sampler2D uRoadWearMap;
+         uniform float uAgingIntensity;
+         uniform sampler2D uRoadAgingMap;
          uniform vec3 uSkyHorizonColor;
          uniform vec3 uSkyZenithColor;
          uniform vec3 uSunColor;
@@ -361,6 +374,7 @@ export function attachRoadWetnessAndPuddleShader(
          varying vec3 vRoadWorldNormal;
          varying vec3 vRoadViewNormal;
          varying vec2 vRoadRibbonUv;
+         varying vec4 vRoadAging;
 
          float roadHash21(vec2 p) {
            p = fract(p * vec2(127.1, 311.7));
@@ -470,6 +484,103 @@ export function attachRoadWetnessAndPuddleShader(
            }
          }
 
+          // Procedural track-driven road aging variants (surface patina, branching/alligator cracks,
+          // faded/chipped lane markings, and creeping moss growth along road edges)
+          float agingCrackLvl = clamp(vRoadAging.x * uAgingIntensity, 0.0, 1.0);
+          float agingMossLvl = clamp(vRoadAging.y * uAgingIntensity, 0.0, 1.0);
+          float agingFadeLvl = clamp(vRoadAging.z * uAgingIntensity, 0.0, 1.0);
+          float agingSurfaceLvl = clamp(vRoadAging.w * uAgingIntensity, 0.0, 1.0);
+          float agingDistFade = 1.0 - smoothstep(68.0, 126.0, wearCamDist);
+          float agingMacroNoise = roadFbm(vRoadWorldPos.xz * 0.045 + vec2(7.3, -4.1));
+          float agingMidNoise = roadNoise2D(vRoadWorldPos.xz * 0.24 + vec2(-3.9, 6.2));
+
+          float patinaMul = 1.0;
+          if (uAgingIntensity > 0.01) {
+            float freshFactor = 1.0 - smoothstep(0.08, 0.45, agingSurfaceLvl);
+            float bleachedFactor = smoothstep(0.45, 0.92, agingSurfaceLvl);
+            float asphaltNonPaint = tarmacCore * (1.0 - lanePaintMask * 0.92);
+            float macroMottle = (agingMacroNoise - 0.5) * 0.16 + (agingMidNoise - 0.5) * 0.08;
+            patinaMul = 1.0 - freshFactor * 0.14 + bleachedFactor * 0.10 + macroMottle * (0.45 + 0.55 * agingSurfaceLvl);
+            diffuseColor.rgb *= mix(1.0, clamp(patinaMul, 0.76, 1.18), asphaltNonPaint);
+            vec3 agedOxideTint = diffuseColor.rgb * vec3(1.04, 1.02, 0.97);
+            diffuseColor.rgb = mix(diffuseColor.rgb, agedOxideTint, bleachedFactor * asphaltNonPaint * 0.36);
+            wearRoughDelta += (bleachedFactor * 0.08 - freshFactor * 0.06) * asphaltNonPaint;
+          }
+
+          float agingCrackMask = 0.0;
+          float markingRetention = 1.0;
+          float roadEdgeMossMask = 0.0;
+          vec3 agingSampleA = vec3(0.0, 0.0, 1.0);
+          vec3 agingSampleB = vec3(0.0, 0.0, 1.0);
+
+          if (uAgingIntensity > 0.01 && agingDistFade > 0.005) {
+            vec2 agingWarp = vec2(agingMidNoise - 0.5, agingMacroNoise - 0.5) * 0.14;
+            vec2 agingUvA = vRoadWorldPos.xz * 0.115 + agingWarp;
+            vec2 agingUvB = vRoadWorldPos.xz * 0.215 * mat2(0.8, -0.6, 0.6, 0.8) + vec2(4.1, -2.7) - agingWarp * 0.6;
+            agingSampleA = texture2D(uRoadAgingMap, agingUvA).rgb;
+            agingSampleB = texture2D(uRoadAgingMap, agingUvB).rgb;
+
+            // 1) Branching & alligator asphalt cracks modulated by track-generated crackIntensity
+            if (agingCrackLvl > 0.04 && tarmacCore > 0.01) {
+              float crackCluster = smoothstep(0.16, 0.72, agingMacroNoise * 0.64 + agingMidNoise * 0.36 + agingCrackLvl * 0.42);
+              float rawCrack = max(agingSampleA.r, agingSampleB.r * 0.78);
+              float fissureThresh = mix(0.62, 0.16, agingCrackLvl);
+              agingCrackMask = smoothstep(fissureThresh, fissureThresh + 0.36, rawCrack)
+                * crackCluster * agingCrackLvl * tarmacCore * agingDistFade;
+              float agingCrackEdge = smoothstep(fissureThresh - 0.14, fissureThresh + 0.08, rawCrack)
+                * (1.0 - agingCrackMask) * crackCluster * agingCrackLvl * tarmacCore * agingDistFade;
+
+              diffuseColor.rgb *= mix(1.0, 1.06, agingCrackEdge * 0.46 * (1.0 - lanePaintMask * 0.7));
+              diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.24, 0.25, 0.27), agingCrackMask * 0.84);
+              wearRoughDelta += agingCrackMask * 0.16;
+            }
+
+            // 2) Faded, scuffed & chipped center and edge lane markings
+            if (lanePaintMask > 0.01 && agingFadeLvl > 0.03) {
+              float paintIntegrity = clamp(agingSampleA.b * 0.62 + agingSampleB.b * 0.38, 0.0, 1.0);
+              float wearWave = roadFbm(vRoadWorldPos.xz * 0.18 + vec2(-5.2, 8.4));
+              float erosionCutoff = agingFadeLvl * (0.62 + 0.56 * wearWave);
+              float chipErosion = 1.0 - smoothstep(erosionCutoff - 0.18, erosionCutoff + 0.22, paintIntegrity);
+              float effectiveFade = clamp(agingFadeLvl * 0.32 + chipErosion * 0.82, 0.0, 0.95) * agingDistFade;
+              markingRetention = 1.0 - effectiveFade;
+
+              float crownLum = mix(0.155, 0.195, exp(-pow((latU - 0.5) / 0.25, 2.0)));
+              vec3 underAsphalt = vec3(crownLum * 0.98, crownLum * 1.00, crownLum * 1.03) * clamp(patinaMul, 0.78, 1.15);
+              underAsphalt = mix(underAsphalt, underAsphalt * vec3(0.28, 0.29, 0.31), agingCrackMask * 0.85);
+              diffuseColor.rgb = mix(diffuseColor.rgb, underAsphalt, lanePaintMask * effectiveFade * 0.92);
+              wearRoughDelta += lanePaintMask * effectiveFade * 0.12;
+            }
+          }
+
+          // Compute screen-space crack relief gradient unconditionally outside branches for quad-safe derivatives
+          vec2 agingCrackGrad = vec2(dFdx(agingCrackMask), dFdy(agingCrackMask));
+
+          // 3) Organic creeping moss & lichen colonies encroaching from both road edges (plus damp crack wisps)
+          if (agingMossLvl > 0.04) {
+            float edgeDist = min(latU, 1.0 - latU);
+            float edgeMossWarp = (agingMacroNoise - 0.5) * 0.11 + (agingMidNoise - 0.5) * 0.065;
+            float maxReach = mix(0.085, 0.275, agingMossLvl);
+            float edgeReachMask = 1.0 - smoothstep(maxReach * 0.22, maxReach, edgeDist + edgeMossWarp);
+            float mossColonyTex = clamp(agingSampleA.g * 0.65 + agingSampleB.g * 0.55, 0.0, 1.0);
+            float mossNoise = roadFbm(vRoadWorldPos.xz * 0.48 + vec2(3.1, -7.4));
+            float colonyField = mix(mossNoise, mossColonyTex * 0.72 + mossNoise * 0.42, agingDistFade);
+            float edgeMossGrowth = smoothstep(0.24, 0.72, colonyField + agingMossLvl * 0.26)
+              * edgeReachMask * smoothstep(0.04, 0.26, agingMossLvl);
+            float crackMossGrowth = agingCrackMask * smoothstep(0.32, 0.85, agingMossLvl)
+              * smoothstep(0.28, 0.76, colonyField) * 0.72;
+            roadEdgeMossMask = clamp(max(edgeMossGrowth * 0.86, crackMossGrowth), 0.0, 0.90);
+
+            if (roadEdgeMossMask > 0.005) {
+              vec3 mossDeep = vec3(0.055, 0.115, 0.028);
+              vec3 mossVelvet = vec3(0.125, 0.235, 0.046);
+              vec3 mossTip = vec3(0.185, 0.275, 0.062);
+              vec3 mossCol = mix(mossDeep, mossVelvet, smoothstep(0.25, 0.75, colonyField));
+              mossCol = mix(mossCol, mossTip, smoothstep(0.62, 0.92, agingSampleB.g) * 0.45);
+              diffuseColor.rgb = mix(diffuseColor.rgb, mossCol, roadEdgeMossMask);
+              markingRetention *= (1.0 - roadEdgeMossMask * 0.85);
+            }
+          }
+
          float leftRut = exp(-pow((latU - 0.31) / 0.125, 2.0));
          float rightRut = exp(-pow((latU - 0.69) / 0.125, 2.0));
          float centerBasin = exp(-pow((latU - 0.50) / 0.24, 2.0)) * 0.55;
@@ -519,6 +630,9 @@ export function attachRoadWetnessAndPuddleShader(
          float wetWearDamp = (1.0 - roadPuddleMask) * (1.0 - uRoadWetness * 0.78);
          float wetRough = clamp(mix(0.84, mix(0.28, 0.42, wetPatchVar), uRoadWetness) + wearRoughDelta * wetWearDamp, 0.16, 0.96);
          float baseRoadRough = mix(wetRough, 0.06, roadPuddleMask);
+         // Velvety matte roughness for encroaching road-edge moss & lichen colonies
+         float mossRoughTarget = mix(0.95, 0.70, uRoadWetness);
+         baseRoadRough = mix(baseRoadRough, mossRoughTarget, roadEdgeMossMask * (1.0 - roadPuddleMask * 0.65));
          // Screen-space derivative (Toksvig) specular anti-aliasing widens roughness at grazing distances to prevent shimmer
          vec2 roadPosDx = dFdx(vRoadWorldPos.xz);
          vec2 roadPosDy = dFdy(vRoadWorldPos.xz);
@@ -528,6 +642,8 @@ export function attachRoadWetnessAndPuddleShader(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
+         // Subtle recessed fissure normal perturbation along cracked tarmac before puddle flattening
+         normal = normalize(normal + vec3(agingCrackGrad.x * 1.4, agingCrackGrad.y * 1.4, 0.0) * (1.0 - roadPuddleMask * 0.85));
          // Flatten asphalt aggregate bump normal inside standing water & add raindrop ripple perturbation
          vec2 roadRipple = computeRainRipples(vRoadWorldPos.xz, uPuddleTime, uRainIntensity * (0.25 + 0.75 * roadPuddleMask));
          vec3 flatViewN = normalize(vRoadViewNormal);
@@ -536,11 +652,11 @@ export function attachRoadWetnessAndPuddleShader(
       )
       .replace(
         '#include <opaque_fragment>',
-        `// Subtle glass-bead retro-reflection on white lane markings at dusk, night, or fog
+        `// Subtle glass-bead retro-reflection on white lane markings at dusk, night, or fog (diminished where markings have faded)
          if (lanePaintMask > 0.02 && (uNightGlow > 0.04 || uHeadlightActive > 0.5)) {
            float paintDist = length(cameraPosition - vRoadWorldPos);
            float paintBeam = smoothstep(2.0, 7.0, paintDist) * (1.0 - smoothstep(42.0, 88.0, paintDist));
-           float paintRetro = (uNightGlow * 0.22 + uHeadlightActive * (0.18 + uNightGlow * 0.34)) * paintBeam * lanePaintMask;
+           float paintRetro = (uNightGlow * 0.22 + uHeadlightActive * (0.18 + uNightGlow * 0.34)) * paintBeam * lanePaintMask * markingRetention;
            outgoingLight += vec3(0.95, 0.96, 0.92) * paintRetro;
          }
          // Controlled wet-asphalt & puddle reflection (50% softer reflectivity; zero flat-decal seams + Toksvig Specular AA)
@@ -578,12 +694,13 @@ export function attachRoadWetnessAndPuddleShader(
            float forwardGlint = pow(max(0.0, 1.0 - abs(latU - 0.5) * 2.4), 2.5) * pow(1.0 - ndotv, 2.5);
            vec3 nightGlint = vec3(1.0, 0.82, 0.48) * forwardGlint * uNightGlow * (0.09 + 0.19 * roadPuddleMask);
 
+           float mossReflDamp = 1.0 - roadEdgeMossMask * 0.78;
            float reflWeight = clamp(
-             (uWetReflection * 0.14 * fresnel + roadPuddleMask * uPuddleReflection * (0.17 + 0.31 * fresnel)) * reflDistFade,
+             (uWetReflection * 0.14 * fresnel + roadPuddleMask * uPuddleReflection * (0.17 + 0.31 * fresnel)) * reflDistFade * mossReflDamp,
              0.0,
              0.38
            );
-           outgoingLight = mix(outgoingLight, envSky + specGlint + nightGlint, reflWeight) + (specGlint + nightGlint) * reflDistFade * 0.12;
+           outgoingLight = mix(outgoingLight, envSky + specGlint + nightGlint, reflWeight) + (specGlint + nightGlint) * reflDistFade * mossReflDamp * 0.12;
          } else if (uHotHeatShimmer > 0.01) {
            // Subtle summer asphalt heat-mirage shimmer in the far lane at shallow grazing angles
            float mirageDist = length(cameraPosition - vRoadWorldPos);

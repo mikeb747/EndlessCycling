@@ -237,4 +237,34 @@ describe('Road markings, cat-eye studs & asphalt wear', () => {
     dummyWear.dispose();
     mat.dispose();
   });
+
+  it('injects procedural road aging map and per-vertex aRoadAging cracks, edge moss, and faded markings into road shader', () => {
+    const mat = new THREE.MeshStandardMaterial({ color: 0xffffff });
+    const dummyWear = new THREE.DataTexture(new Uint8Array([128, 0, 128, 255]), 1, 1);
+    const dummyAging = new THREE.DataTexture(new Uint8Array([200, 180, 90, 255]), 1, 1);
+    const uniforms = createRoadPuddleShaderUniforms(dummyWear, 0.92, dummyAging, 1.0);
+    attachRoadWetnessAndPuddleShader(mat, uniforms);
+
+    const mockShader = {
+      uniforms: {} as Record<string, { value: unknown }>,
+      vertexShader: `#include <common>\n#include <begin_vertex>\n#include <project_vertex>`,
+      fragmentShader: `#include <common>\n#include <color_fragment>\n#include <roughnessmap_fragment>\n#include <normal_fragment_maps>\n#include <opaque_fragment>`,
+    };
+
+    mat.onBeforeCompile(mockShader as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer);
+
+    assert.equal(mockShader.uniforms.uRoadAgingMap, uniforms.uRoadAgingMap);
+    assert.equal(mockShader.uniforms.uAgingIntensity.value, 1.0);
+    assert.match(mockShader.vertexShader, /attribute vec4 aRoadAging/);
+    assert.match(mockShader.vertexShader, /vRoadAging = aRoadAging/);
+    assert.match(mockShader.fragmentShader, /uRoadAgingMap/);
+    assert.match(mockShader.fragmentShader, /agingCrackMask/);
+    assert.match(mockShader.fragmentShader, /roadEdgeMossMask/);
+    assert.match(mockShader.fragmentShader, /markingRetention/);
+
+    dummyAging.dispose();
+    dummyWear.dispose();
+    mat.dispose();
+  });
 });
+

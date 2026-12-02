@@ -48,16 +48,30 @@ test('valley terrain rises into surrounding hills outside the playable loop', ()
   assert.ok(distantNorthFell > valleyFloor + 20, 'north mountains should rise above valley floor');
 });
 
-test('procedural distance marker posts count down accurately to every checkpoint on the grassy verge', () => {
+test('procedural distance marker posts count down accurately and never overlap the stone bridge', () => {
   const track = createTrackData();
-  assert.ok(track.distanceMarkers.length >= track.checkpoints.length * 2, 'expected multiple countdown posts per checkpoint');
+  assert.ok(track.distanceMarkers.length >= track.checkpoints.length * 2 - 2, 'expected multiple countdown posts per checkpoint');
 
-  // Every checkpoint should have at least 100m and 50m countdown markers
+  // Checkpoints must never sit directly on the bridge span
   for (const cp of track.checkpoints) {
+    const sampleDist = Math.min(
+      Math.abs(cp.sampleIndex - track.bridgeSite.sampleIndex),
+      track.points.length - Math.abs(cp.sampleIndex - track.bridgeSite.sampleIndex)
+    );
+    assert.ok(sampleDist >= 7, `checkpoint ${cp.signLabel} is too close to bridge (${sampleDist} samples)`);
+
     const forCp = track.distanceMarkers.filter((m) => m.checkpointIndex === cp.index);
     const dists = forCp.map((m) => m.remainingMeters);
-    assert.ok(dists.includes(100), `checkpoint ${cp.signLabel} missing 100m marker`);
-    assert.ok(dists.includes(50), `checkpoint ${cp.signLabel} missing 50m marker`);
+    const checkExpectedDist = (distMeters: number) => {
+      const targetS = ((cp.s - distMeters) % track.totalLength + track.totalLength) % track.totalLength;
+      const dBridge = Math.abs(targetS - track.bridgeSite.s);
+      const bridgeArcDist = Math.min(dBridge, track.totalLength - dBridge);
+      if (bridgeArcDist >= 19.5) {
+        assert.ok(dists.includes(distMeters), `checkpoint ${cp.signLabel} missing ${distMeters}m marker`);
+      }
+    };
+    checkExpectedDist(100);
+    checkExpectedDist(50);
   }
 
   for (const m of track.distanceMarkers) {
@@ -67,6 +81,14 @@ test('procedural distance marker posts count down accurately to every checkpoint
     assert.ok(
       Math.abs(actualForwardDist - m.remainingMeters) < 1.5,
       `marker ${m.index} (${m.remainingMeters}m to ${m.checkpointLabel}) arc distance was ${actualForwardDist.toFixed(2)}m`
+    );
+
+    // Must never overlap the brook bridge span
+    const dBridge = Math.abs(m.s - track.bridgeSite.s);
+    const bridgeArcDist = Math.min(dBridge, track.totalLength - dBridge);
+    assert.ok(
+      bridgeArcDist >= 19.0,
+      `marker ${m.index} (${m.remainingMeters}m to ${m.checkpointLabel}) overlaps bridge (${bridgeArcDist.toFixed(2)}m away)`
     );
 
     // Must sit off the tarmac road but cleanly inside the dry-stone wall corridor
@@ -81,6 +103,38 @@ test('procedural distance marker posts count down accurately to every checkpoint
     // Grounded cleanly on terrain
     const gy = track.groundHeightAt(m.x, m.z);
     assert.ok(Math.abs(m.y - gy) < 0.05, 'marker base must be grounded on terrain');
+  }
+});
+
+test('bridge has a humpback rise and an extended lowered brook channel clear of grass mesh', () => {
+  const track = createTrackData('dales');
+  const bs = track.bridgeSite;
+  const total = track.points.length;
+  const before = track.points[(bs.sampleIndex - 8 + total) % total];
+  const after = track.points[(bs.sampleIndex + 8) % total];
+  const approachAvgY = (before.y + after.y) * 0.5;
+  assert.ok(
+    bs.y > approachAvgY + 0.8,
+    `bridge crest (${bs.y.toFixed(2)}) should form a gentle hump above approaches (${approachAvgY.toFixed(2)})`
+  );
+
+  // Extended brook channel should remain below water level (-2.05 relative to bs.y) far on both sides
+  const waterWorldY = bs.y - 2.05;
+  const conformed = buildConformedTerrainHeights(track, 1040, 112);
+  for (const across of [-48, -32, -16, 16, 32, 48]) {
+    const meander = Math.sin(across * 0.065) * 3.0 * Math.min(1, Math.abs(across) / 14);
+    const wx = bs.x + bs.rx * across + bs.tx * meander;
+    const wz = bs.z + bs.rz * across + bs.tz * meander;
+    const anaY = track.groundHeightAt(wx, wz);
+    const meshY = conformed.sampleMeshHeight(wx, wz);
+    assert.ok(
+      anaY < waterWorldY - 0.5,
+      `brook analytical bed at across=${across}m (${anaY.toFixed(2)}) must sit below water (${waterWorldY.toFixed(2)})`
+    );
+    assert.ok(
+      meshY < waterWorldY - 0.25,
+      `brook conformed terrain mesh at across=${across}m (${meshY.toFixed(2)}) must not poke above water (${waterWorldY.toFixed(2)})`
+    );
   }
 });
 
@@ -138,3 +192,68 @@ test('conformed terrain mesh stays strictly below raised road surface on all qua
     );
   }
 });
+
+test('procedural road aging variants generate diverse cracks, edge moss, and faded markings across all biomes', () => {
+  const routes = ['dales', 'coastal', 'highland', 'autumn'] as const;
+
+  for (const routeId of routes) {
+    const track = createTrackData(routeId);
+    assert.ok(
+      track.roadAgingSegments.length >= 8,
+      `${routeId}: expected at least 8 contiguous road aging segments, got ${track.roadAgingSegments.length}`
+    );
+
+    // Every route must exhibit diverse aging variants so asphalt never looks repetitive
+    const variants = new Set(track.roadAgingSegments.map((s) => s.variant));
+    assert.ok(variants.has('cracked'), `${routeId}: expected cracked road variant`);
+    assert.ok(variants.has('mossy_verge'), `${routeId}: expected mossy_verge road variant`);
+    assert.ok(variants.has('faded_lane'), `${routeId}: expected faded_lane road variant`);
+    assert.ok(variants.size >= 5, `${routeId}: expected at least 5 distinct road aging variants, got ${variants.size}`);
+
+    // Segments must cover the entire closed loop contiguously
+    assert.equal(track.roadAgingSegments[0].startSample, 0);
+    assert.equal(
+      track.roadAgingSegments[track.roadAgingSegments.length - 1].endSample,
+      track.points.length
+    );
+
+    let minCrack = 1;
+    let maxCrack = 0;
+    let minMoss = 1;
+    let maxMoss = 0;
+    let minFade = 1;
+    let maxFade = 0;
+
+    for (const pt of track.points) {
+      const ra = pt.roadAging;
+      assert.ok(ra.crackIntensity >= 0 && ra.crackIntensity <= 1);
+      assert.ok(ra.edgeMoss >= 0 && ra.edgeMoss <= 1);
+      assert.ok(ra.markingFade >= 0 && ra.markingFade <= 1);
+      assert.ok(ra.surfaceAge >= 0 && ra.surfaceAge <= 1);
+      minCrack = Math.min(minCrack, ra.crackIntensity);
+      maxCrack = Math.max(maxCrack, ra.crackIntensity);
+      minMoss = Math.min(minMoss, ra.edgeMoss);
+      maxMoss = Math.max(maxMoss, ra.edgeMoss);
+      minFade = Math.min(minFade, ra.markingFade);
+      maxFade = Math.max(maxFade, ra.markingFade);
+    }
+
+    assert.ok(maxCrack - minCrack > 0.45, `${routeId}: expected strong crack variation across circuit`);
+    assert.ok(maxMoss - minMoss > 0.45, `${routeId}: expected strong edge moss variation across circuit`);
+    assert.ok(maxFade - minFade > 0.45, `${routeId}: expected strong marking fade variation across circuit`);
+
+    // Circular smoothing guarantees seamless wrap-around continuity at s=0
+    const firstRa = track.points[0].roadAging;
+    const lastRa = track.points[track.points.length - 1].roadAging;
+    assert.ok(Math.abs(firstRa.crackIntensity - lastRa.crackIntensity) < 0.18);
+    assert.ok(Math.abs(firstRa.edgeMoss - lastRa.edgeMoss) < 0.18);
+    assert.ok(Math.abs(firstRa.markingFade - lastRa.markingFade) < 0.18);
+
+    // queryRoad & sampleTrackAtS both return valid interpolated roadAging profiles
+    const q = track.queryRoad(track.spawnPoint.x, track.spawnPoint.z);
+    assert.ok(q.roadAging.edgeMoss >= 0 && q.roadAging.edgeMoss <= 1);
+    const sSample = track.sampleTrackAtS(track.totalLength * 0.37);
+    assert.ok(sSample.roadAging.crackIntensity >= 0 && sSample.roadAging.crackIntensity <= 1);
+  }
+});
+

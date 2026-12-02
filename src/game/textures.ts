@@ -4,6 +4,7 @@ export interface ProceduralTextureSet {
   roadMap: THREE.CanvasTexture;
   roadBump: THREE.CanvasTexture;
   roadWearMap: THREE.CanvasTexture;
+  roadAgingMap: THREE.CanvasTexture;
   grassMap: THREE.CanvasTexture;
   grassBump: THREE.CanvasTexture;
   grassDetailMap: THREE.CanvasTexture;
@@ -413,6 +414,269 @@ function buildRoadWearTexture(aniso: number): THREE.CanvasTexture {
     oData[i] = pR;
     oData[i + 1] = cG;
     oData[i + 2] = cG > 12 ? cB : pB;
+    oData[i + 3] = 255;
+  }
+  octx.putImageData(outImg, 0, 0);
+
+  return configureTexture(outCanvas, false, aniso, 1, 1);
+}
+
+/**
+ * Generates a seamless 512x512 linear data texture dedicated to procedural road-aging variants:
+ * - R channel: multi-scale branching, transverse, and alligator fatigue cracks (0 = intact, 1 = deep fissure)
+ * - G channel: organic tufted moss & lichen colony density (0 = bare asphalt, 1 = dense velvety moss cushion)
+ * - B channel: lane-marking paint integrity / scuff-erosion mask (1 = intact paint, 0 = chipped/worn void)
+ * Built across 3 independent canvases so channels have zero cross-talk and tile seamlessly in X & Y.
+ */
+function buildRoadAgingTexture(aniso: number): THREE.CanvasTexture {
+  const size = 512;
+  const [crackCanvas, cctx] = makeCanvas(size, size);
+  const [mossCanvas, mctx] = makeCanvas(size, size);
+  const [fadeCanvas, fctx] = makeCanvas(size, size);
+  const [outCanvas, octx] = makeCanvas(size, size);
+  const rand = seededRand(919);
+  const offsets = [-size, 0, size];
+
+  // 1. R channel canvas: Branching longitudinal, transverse & alligator asphalt cracks
+  cctx.fillStyle = '#000000';
+  cctx.fillRect(0, 0, size, size);
+
+  const strokeWrappedPolyline = (
+    targetCtx: CanvasRenderingContext2D,
+    pts: Array<[number, number]>,
+    width: number,
+    style: string
+  ) => {
+    targetCtx.strokeStyle = style;
+    targetCtx.lineWidth = width;
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+    for (const ox of offsets) {
+      for (const oy of offsets) {
+        targetCtx.beginPath();
+        targetCtx.moveTo(pts[0][0] + ox, pts[0][1] + oy);
+        for (let k = 1; k < pts.length; k++) {
+          targetCtx.lineTo(pts[k][0] + ox, pts[k][1] + oy);
+        }
+        targetCtx.stroke();
+      }
+    }
+  };
+
+  const drawCrackBranch = (
+    startX: number,
+    startY: number,
+    angle: number,
+    steps: number,
+    stepLen: number,
+    depth: number
+  ) => {
+    const pts: Array<[number, number]> = [[startX, startY]];
+    let x = startX;
+    let y = startY;
+    let a = angle;
+    for (let s = 0; s < steps; s++) {
+      a += (rand() - 0.5) * (depth === 0 ? 0.58 : 0.85);
+      x += Math.cos(a) * stepLen;
+      y += Math.sin(a) * stepLen;
+      pts.push([x, y]);
+
+      if (depth < 2 && s > 1 && s < steps - 1 && rand() < (depth === 0 ? 0.34 : 0.24)) {
+        const forkDir = rand() < 0.5 ? 1 : -1;
+        const forkAngle = a + forkDir * (0.48 + rand() * 0.78);
+        drawCrackBranch(
+          x,
+          y,
+          forkAngle,
+          Math.max(4, Math.floor(steps * 0.48)),
+          stepLen * 0.78,
+          depth + 1
+        );
+      }
+    }
+
+    // Soft spalled shoulder halo around major cracks
+    if (depth === 0) {
+      strokeWrappedPolyline(cctx, pts, 4.6 + rand() * 1.8, 'rgba(255, 0, 0, 0.28)');
+    }
+    // Crisp dark crack core
+    const coreWidth = depth === 0 ? 1.85 + rand() * 0.95 : depth === 1 ? 1.2 + rand() * 0.6 : 0.8 + rand() * 0.35;
+    const coreAlpha = depth === 0 ? 0.94 : depth === 1 ? 0.78 : 0.56;
+    strokeWrappedPolyline(cctx, pts, coreWidth, `rgba(255, 0, 0, ${coreAlpha.toFixed(2)})`);
+  };
+
+  // Primary longitudinal & transverse road-stress cracks
+  const primaryCracks = 12;
+  for (let i = 0; i < primaryCracks; i++) {
+    const startX = rand() * size;
+    const startY = ((i + 0.15 + rand() * 0.7) / primaryCracks) * size;
+    const isLongitudinal = rand() < 0.62;
+    const baseAngle = isLongitudinal
+      ? Math.PI * 0.5 + (rand() - 0.5) * 0.42
+      : (rand() - 0.5) * 0.55;
+    drawCrackBranch(startX, startY, baseAngle, 10 + Math.floor(rand() * 12), 6.5 + rand() * 6.5, 0);
+  }
+
+  // Clustered alligator/fatigue crack webs (polygonal interconnected crazing)
+  for (let c = 0; c < 4; c++) {
+    const cx = rand() * size;
+    const cy = rand() * size;
+    const nodes: Array<[number, number]> = [];
+    const nodeCount = 7 + Math.floor(rand() * 5);
+    for (let k = 0; k < nodeCount; k++) {
+      const ang = (k / nodeCount) * Math.PI * 2 + (rand() - 0.5) * 0.45;
+      const rad = 16 + rand() * 34;
+      nodes.push([cx + Math.cos(ang) * rad, cy + Math.sin(ang) * rad]);
+    }
+    for (let k = 0; k < nodes.length; k++) {
+      const a = nodes[k];
+      const b = nodes[(k + 1) % nodes.length];
+      const mid: [number, number] = [
+        (a[0] + b[0]) * 0.5 + (rand() - 0.5) * 9,
+        (a[1] + b[1]) * 0.5 + (rand() - 0.5) * 9,
+      ];
+      strokeWrappedPolyline(cctx, [a, mid, b], 1.25 + rand() * 0.55, 'rgba(255, 0, 0, 0.76)');
+      if (rand() < 0.65) {
+        const spokeMid: [number, number] = [
+          (cx + a[0]) * 0.5 + (rand() - 0.5) * 7,
+          (cy + a[1]) * 0.5 + (rand() - 0.5) * 7,
+        ];
+        strokeWrappedPolyline(cctx, [[cx, cy], spokeMid, a], 1.15 + rand() * 0.5, 'rgba(255, 0, 0, 0.70)');
+      }
+    }
+  }
+
+  // 2. G channel canvas: Organic tufted moss cushions, creeping tendrils & lichen colonies
+  mctx.fillStyle = '#000000';
+  mctx.fillRect(0, 0, size, size);
+
+  const stampWrappedMossBlob = (
+    x: number,
+    y: number,
+    rx: number,
+    ry: number,
+    rot: number,
+    alpha: number
+  ) => {
+    const rad = Math.max(rx, ry);
+    for (const ox of offsets) {
+      for (const oy of offsets) {
+        const px = x + ox;
+        const py = y + oy;
+        if (px + rad < -4 || px - rad > size + 4 || py + rad < -4 || py - rad > size + 4) continue;
+        mctx.save();
+        mctx.translate(px, py);
+        mctx.rotate(rot);
+        mctx.scale(rx / rad, ry / rad);
+        const grad = mctx.createRadialGradient(0, 0, rad * 0.12, 0, 0, rad);
+        grad.addColorStop(0.0, `rgba(0, 255, 0, ${alpha.toFixed(2)})`);
+        grad.addColorStop(0.62, `rgba(0, 225, 0, ${(alpha * 0.65).toFixed(2)})`);
+        grad.addColorStop(1.0, 'rgba(0, 200, 0, 0.0)');
+        mctx.fillStyle = grad;
+        mctx.beginPath();
+        mctx.arc(0, 0, rad, 0, Math.PI * 2);
+        mctx.fill();
+        mctx.restore();
+      }
+    }
+  };
+
+  // Soft foundational damp moss colonies
+  for (let i = 0; i < 95; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rx = 14 + rand() * 34;
+    const ry = 16 + rand() * 40;
+    stampWrappedMossBlob(x, y, rx, ry, rand() * Math.PI, 0.34 + rand() * 0.34);
+  }
+
+  // Dense velvety moss tufts clustered within colonies
+  for (let i = 0; i < 480; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rx = 4 + rand() * 12;
+    const ry = 4 + rand() * 14;
+    stampWrappedMossBlob(x, y, rx, ry, rand() * Math.PI, 0.35 + rand() * 0.45);
+  }
+
+  // Fine granular bryophyte moss texture & tiny lichen flecks
+  for (let i = 0; i < 2400; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 1.0 + rand() * 2.6;
+    const gVal = 150 + Math.floor(rand() * 105);
+    mctx.fillStyle = `rgba(0, ${gVal}, 0, ${(0.35 + rand() * 0.45).toFixed(2)})`;
+    mctx.beginPath();
+    mctx.arc(x, y, r, 0, Math.PI * 2);
+    mctx.fill();
+  }
+
+  // 3. B channel canvas: Thermoplastic lane marking paint integrity & tire-scuff erosion
+  fctx.fillStyle = 'rgb(0, 0, 232)';
+  fctx.fillRect(0, 0, size, size);
+
+  // Broad patchy sun-bleaching & weathered erosion pockets (lower B -> fades/chips earlier)
+  for (let i = 0; i < 140; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rx = 10 + rand() * 26;
+    const ry = 18 + rand() * 52;
+    const rad = Math.max(rx, ry);
+    const darkB = Math.floor(25 + rand() * 95);
+    const alpha = 0.25 + rand() * 0.42;
+    for (const ox of offsets) {
+      for (const oy of offsets) {
+        const px = x + ox;
+        const py = y + oy;
+        if (px + rad < -4 || px - rad > size + 4 || py + rad < -4 || py - rad > size + 4) continue;
+        fctx.save();
+        fctx.translate(px, py);
+        fctx.scale(rx / rad, ry / rad);
+        const grad = fctx.createRadialGradient(0, 0, rad * 0.15, 0, 0, rad);
+        grad.addColorStop(0.0, `rgba(0, 0, ${darkB}, ${alpha.toFixed(2)})`);
+        grad.addColorStop(1.0, `rgba(0, 0, ${darkB}, 0.0)`);
+        fctx.fillStyle = grad;
+        fctx.beginPath();
+        fctx.arc(0, 0, rad, 0, Math.PI * 2);
+        fctx.fill();
+        fctx.restore();
+      }
+    }
+  }
+
+  // Longitudinal tire-scrub streaks & chipped aggregate micro-flakes that peel paint realistically
+  for (let i = 0; i < 360; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const w = 1.5 + rand() * 4.5;
+    const h = 14 + rand() * 48;
+    const bVal = Math.floor(10 + rand() * 68);
+    fctx.fillStyle = `rgba(0, 0, ${bVal}, ${(0.32 + rand() * 0.46).toFixed(2)})`;
+    for (const oy of offsets) {
+      if (y + oy + h < -2 || y + oy > size + 2) continue;
+      fctx.fillRect(x, y + oy, w, h);
+    }
+  }
+
+  for (let i = 0; i < 1600; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const s = 1.2 + rand() * 3.4;
+    const bVal = rand() < 0.7 ? Math.floor(rand() * 55) : 235 + Math.floor(rand() * 20);
+    fctx.fillStyle = `rgba(0, 0, ${bVal}, 0.58)`;
+    fctx.fillRect(x, y, s, s * (0.9 + rand() * 1.4));
+  }
+
+  // Pack the 3 orthogonal channels cleanly into RGB (A = 255)
+  const cData = cctx.getImageData(0, 0, size, size).data;
+  const mData = mctx.getImageData(0, 0, size, size).data;
+  const fData = fctx.getImageData(0, 0, size, size).data;
+  const outImg = octx.createImageData(size, size);
+  const oData = outImg.data;
+  for (let i = 0; i < oData.length; i += 4) {
+    oData[i] = cData[i];         // R = branching & alligator cracks
+    oData[i + 1] = mData[i + 1]; // G = tufted moss & lichen density
+    oData[i + 2] = fData[i + 2]; // B = marking paint integrity / scuff mask
     oData[i + 3] = 255;
   }
   octx.putImageData(outImg, 0, 0);
@@ -1431,22 +1695,28 @@ function buildContactShadowTexture(): THREE.CanvasTexture {
 }
 
 export function createSignboardTexture(label: string, accentHex: string): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(256, 128);
-  // Stylized rounded cream signboard inspired by the attached reference roadside signs
+  const [c, ctx] = makeCanvas(384, 128);
+  // Stylized rounded cream signboard with generous horizontal width for long village names
   ctx.fillStyle = '#f4efe2';
   ctx.beginPath();
-  ctx.roundRect(6, 6, 244, 116, 22);
+  ctx.roundRect(8, 8, 368, 112, 22);
   ctx.fill();
 
   ctx.lineWidth = 7;
   ctx.strokeStyle = accentHex;
   ctx.stroke();
 
-  ctx.font = '700 44px "Plus Jakarta Sans", sans-serif';
+  const maxTextWidth = 324;
+  let fontSize = 54;
+  ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+  while (fontSize > 24 && ctx.measureText(label).width > maxTextWidth) {
+    fontSize -= 2;
+    ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+  }
   ctx.fillStyle = accentHex;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 128, 66);
+  ctx.fillText(label, 192, 66, maxTextWidth);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1500,12 +1770,18 @@ export function createDistanceMarkerTexture(
     ctx.fill();
   }
 
-  // Upcoming checkpoint name inside header band
-  ctx.font = '800 28px "Plus Jakarta Sans", sans-serif';
+  // Upcoming checkpoint name inside header band — auto-fit cleanly between corner rivets
+  const headerMaxWidth = 178;
+  let headerFontSize = 28;
+  ctx.font = `800 ${headerFontSize}px "Plus Jakarta Sans", sans-serif`;
+  while (headerFontSize > 15 && ctx.measureText(checkpointLabel).width > headerMaxWidth) {
+    headerFontSize -= 1;
+    ctx.font = `800 ${headerFontSize}px "Plus Jakarta Sans", sans-serif`;
+  }
   ctx.fillStyle = '#f8f5ec';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(checkpointLabel, 128, 51);
+  ctx.fillText(checkpointLabel, 128, 51, headerMaxWidth);
 
   // Subtle "NEXT CHECKPOINT" eyebrow label
   ctx.font = '700 14px "Plus Jakarta Sans", sans-serif';
@@ -1821,6 +2097,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const aniso = Math.min(8, Math.max(1, maxAnisotropy));
   const { roadMap, roadBump } = buildRoadTextures(aniso);
   const roadWearMap = buildRoadWearTexture(aniso);
+  const roadAgingMap = buildRoadAgingTexture(aniso);
   const { grassMap, grassBump } = buildGrassTextures(aniso);
   const { grassDetailMap, grassDetailBump } = buildGrassDetailTextures(aniso);
   const { leafMap, leafBump } = buildLeafCanopyTextures(aniso);
@@ -1839,6 +2116,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     roadMap,
     roadBump,
     roadWearMap,
+    roadAgingMap,
     grassMap,
     grassBump,
     grassDetailMap,
@@ -1870,6 +2148,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
       roadMap.dispose();
       roadBump.dispose();
       roadWearMap.dispose();
+      roadAgingMap.dispose();
       grassMap.dispose();
       grassBump.dispose();
       grassDetailMap.dispose();

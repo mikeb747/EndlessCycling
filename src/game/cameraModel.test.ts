@@ -6,6 +6,7 @@ import {
   applyOrbitWheelZoom,
   CAMERA_MODE_OPTIONS,
   CAMERA_SEQUENCE,
+  computeChaseCameraPose,
   computeOrbitCameraPose,
   computeShowcaseCameraPose,
   createDefaultOrbitCameraState,
@@ -81,4 +82,21 @@ test('orbit camera damps toward targets and respects terrain floor clearance', (
   assert.equal(pose.lookX, 0);
   assert.equal(pose.lookZ, 0);
   assert.equal(pose.lookY, 2.05);
+});
+
+test('computeShowcaseCameraPose and computeChaseCameraPose stay strictly above steep hillsides', () => {
+  const showcaseClamped = computeShowcaseCameraPose(0, 2, 0, Math.PI * 0.4, 3.2, () => 8.5);
+  assert.ok(showcaseClamped.posY >= 9.15, 'Showcase camera must clear steep terrain by >= 0.65m');
+  assert.ok(
+    Number.isFinite(showcaseClamped.posX) &&
+      Number.isFinite(showcaseClamped.posY) &&
+      Number.isFinite(showcaseClamped.posZ)
+  );
+
+  const chaseDefault = computeChaseCameraPose(10, 4, -15, 0, 0, 0);
+  assert.ok(chaseDefault.posZ < -15, 'Chase camera sits behind cyclist when heading=0 (+Z)');
+  assert.ok(chaseDefault.lookZ > -15, 'Chase camera looks ahead down the road');
+
+  const chaseClamped = computeChaseCameraPose(10, 4, -15, 0, 0, 0, () => 9.0);
+  assert.ok(chaseClamped.posY >= 9.55, 'Chase camera must clear steep terrain crests by >= 0.55m');
 });

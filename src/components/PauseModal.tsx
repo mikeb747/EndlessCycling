@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Settings } from 'lucide-react';
+import { Download, Settings } from 'lucide-react';
 import { BIOME_CATALOG, ROUTE_IDS } from '../game/biomes';
+import { formatExportSize, type ExportTargetId } from '../game/exporter';
 import { GRAPHICS_PRESETS } from '../game/graphics';
 import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot, RouteId } from '../game/types';
 import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
@@ -14,6 +15,9 @@ interface PauseModalProps {
   onChangeRoute: (routeId: RouteId) => void;
   onChangeGraphics: (quality: GraphicsQuality) => void;
   onChangeAdvancedGraphics: (patch: Partial<AdvancedGraphicsSettings>) => void;
+  onExportGlb: (
+    target: ExportTargetId
+  ) => Promise<{ filename: string; byteLength: number } | null>;
   onOpenPerfAnalyzer: () => void;
   onResume: () => void;
   onRestart: () => void;
@@ -47,13 +51,34 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onChangeRoute,
   onChangeGraphics,
   onChangeAdvancedGraphics,
+  onExportGlb,
   onOpenPerfAnalyzer,
   onResume,
   onRestart,
   onBackToTitle,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [exportingTarget, setExportingTarget] = useState<ExportTargetId | null>(null);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
   const activeBiome = BIOME_CATALOG[routeId];
+
+  const handleExportClick = async (target: ExportTargetId) => {
+    if (exportingTarget) return;
+    setExportingTarget(target);
+    setExportMessage('Preparing .glb file...');
+    try {
+      const res = await onExportGlb(target);
+      if (res) {
+        setExportMessage(`Saved ${res.filename} (${formatExportSize(res.byteLength)})`);
+      } else {
+        setExportMessage('Export unavailable right now.');
+      }
+    } catch {
+      setExportMessage('Export failed — try switching to Medium quality for smaller worlds.');
+    } finally {
+      setExportingTarget(null);
+    }
+  };
 
   return (
     <div
@@ -215,7 +240,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           {showAdvanced && (
             <div
               id="pause-advanced-graphics-panel"
-              className="mt-3 pb-1"
+              className="mt-3 pb-2.5 border-b border-[rgba(246,243,232,0.12)]"
               role="region"
               aria-label="Advanced Graphics Settings"
             >
@@ -232,6 +257,85 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* Export 3D Models & Worlds (.GLB for Blender) */}
+          <div
+            data-testid="pause-export-section"
+            className="mt-3 pt-2.5 border-t border-[rgba(246,243,232,0.12)] pb-1"
+          >
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                EXPORT 3D (.GLB)
+              </span>
+              <span className="text-[11px] font-medium text-[#b7c5ba]">
+                {advancedGraphics.bikeModel === 'white' ? 'Aero White' : 'Classic Red'} ·{' '}
+                {advancedGraphics.riderModel === 'detailed' ? 'Pro Rider' : 'Classic Rider'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#111b15] p-1.5 border border-[rgba(246,243,232,0.1)]">
+              <button
+                type="button"
+                data-testid="export-bike-rider-btn"
+                disabled={exportingTarget !== null}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleExportClick('bike-rider');
+                }}
+                className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold bg-[#203229] hover:bg-[#2a4236] disabled:opacity-50 text-[#f6f3e8] border border-[rgba(246,243,232,0.1)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#e9b44c] shrink-0" aria-hidden="true" />
+                <span>{exportingTarget === 'bike-rider' ? 'Exporting...' : 'Bike & Rider'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="export-bike-only-btn"
+                disabled={exportingTarget !== null}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleExportClick('bike-only');
+                }}
+                className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold bg-[#203229] hover:bg-[#2a4236] disabled:opacity-50 text-[#f6f3e8] border border-[rgba(246,243,232,0.1)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#e9b44c] shrink-0" aria-hidden="true" />
+                <span>{exportingTarget === 'bike-only' ? 'Exporting...' : 'Bike Only'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="export-world-btn"
+                disabled={exportingTarget !== null}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleExportClick('world');
+                }}
+                className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold bg-[#203229] hover:bg-[#2a4236] disabled:opacity-50 text-[#f6f3e8] border border-[rgba(246,243,232,0.1)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#e9b44c] shrink-0" aria-hidden="true" />
+                <span>
+                  {exportingTarget === 'world' ? 'Exporting...' : `${activeBiome.shortName} World`}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="export-peloton-btn"
+                disabled={exportingTarget !== null}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleExportClick('peloton');
+                }}
+                className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold bg-[#203229] hover:bg-[#2a4236] disabled:opacity-50 text-[#f6f3e8] border border-[rgba(246,243,232,0.1)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#e9b44c] shrink-0" aria-hidden="true" />
+                <span>{exportingTarget === 'peloton' ? 'Exporting...' : 'Peloton Riders'}</span>
+              </button>
+            </div>
+            <p
+              data-testid="export-status-text"
+              className="mt-1.5 text-center text-[11px] text-[#9db0a2] truncate"
+            >
+              {exportMessage ??
+                'Switch Route above or Bike/Rider in Settings to export any variant for Blender'}
+            </p>
+          </div>
         </div>
 
         <div className="shrink-0 mt-3 pt-3 border-t border-[rgba(246,243,232,0.12)] flex flex-col gap-1.5">

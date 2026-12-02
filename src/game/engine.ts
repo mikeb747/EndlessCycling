@@ -8,6 +8,7 @@ import {
   applyOrbitPinchZoom,
   applyOrbitPointerDrag,
   applyOrbitWheelZoom,
+  computeChaseCameraPose,
   computeOrbitCameraPose,
   computeShowcaseCameraPose,
   createDefaultOrbitCameraState,
@@ -22,6 +23,13 @@ import {
   syncDistanceFogUniforms,
 } from './distanceFog';
 import { createWorldFloraSystem } from './flora';
+import {
+  buildExportFilename,
+  buildSanitizedExportRoot,
+  exportObjectToGlbBytes,
+  triggerGlbDownload,
+  type ExportTargetId,
+} from './exporter';
 import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
 import { createMotionBlurPostProcessor } from './motionBlur';
 import {
@@ -85,6 +93,7 @@ export interface DrivingGameEngine {
   setPerfFeatureToggle: (key: PerfFeatureKey, enabled: boolean) => void;
   resetPerfFeatureToggles: () => void;
   runPerfBenchmark: () => void;
+  exportGlb: (target: ExportTargetId) => Promise<{ filename: string; byteLength: number }>;
   dispose: () => void;
 }
 
@@ -117,9 +126,11 @@ export function createDrivingGameEngine(
   let advancedGraphics: AdvancedGraphicsSettings = normalizeAdvancedGraphics(initialAdvanced);
 
   // 1. Renderer setup (Three.js studio PBR + Software-WebGL guard + Graphics Quality)
+  // preserveDrawingBuffer prevents compositor blank/black frame flickering when uncappedFps renders outside rAF
   const renderer = new THREE.WebGLRenderer({
     antialias: !isSoftwareGl,
     powerPreference: 'high-performance',
+    preserveDrawingBuffer: !isSoftwareGl,
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -204,7 +215,12 @@ export function createDrivingGameEngine(
   );
   skyWeather.setBiome(activeTrack.biome);
   let worldFlora = createWorldFloraSystem(activeTrack, textures, currentGraphics);
-  let ambientLife = createAmbientLifeSystem(activeTrack, textures, currentGraphics);
+  let ambientLife = createAmbientLifeSystem(
+    activeTrack,
+    textures,
+    currentGraphics,
+    worldFlora.sampleTerrainMeshHeight
+  );
   let pelotonRiders: PelotonRiderState[] = createInitialPeloton(activeTrack);
   let pelotonMesh = createPelotonMeshSystem(pelotonRiders, initialShadowsOn);
   const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
@@ -674,9 +690,7 @@ export function createDrivingGameEngine(
   const _camCurrentLook = new THREE.Vector3();
   const _forwardVec = new THREE.Vector3();
   const _rightVec = new THREE.Vector3();
-  const _upVec = new THREE.Vector3(0, 1, 0);
   const _localOffset = new THREE.Vector3();
-  const _quat = new THREE.Quaternion();
   const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
   const _camWorldPos = new THREE.Vector3();
   const _camWorldForward = new THREE.Vector3();
@@ -713,7 +727,8 @@ export function createDrivingGameEngine(
   let lightningFlash = 0;
   let nextLightningTimer = 4.5;
   let lastWallThudTime = -10;
-  let frameId = 0;
+  let rafId = 0;
+  let timerId = 0;
   let disposed = false;
 
   function readDrivingInput(): DrivingInput {
@@ -789,15 +804,15 @@ export function createDrivingGameEngine(
         }
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
-          frameId = window.setTimeout(poll, 5);
+          timerId = window.setTimeout(poll, 5);
         } else {
           if (sync) gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 80);
+          timerId = window.setTimeout(cb, 80);
         }
       };
-      frameId = window.setTimeout(poll, 5);
+      timerId = window.setTimeout(poll, 5);
     } else {
-      frameId = window.setTimeout(cb, 80);
+      timerId = window.setTimeout(cb, 80);
     }
   }
 
@@ -1021,13 +1036,14 @@ export function createDrivingGameEngine(
     // --- Camera Choreography ---
     if (phase === 'title' || cameraMode === 'showcase') {
       // Live World Scenic Valley Flyover (Title Screen & in-game Showcase camera):
-      // smoothly orbits around the cyclist while staying strictly upright at every heading!
+      // smoothly orbits around the cyclist while staying strictly upright and above terrain at every heading!
       const showcasePose = computeShowcaseCameraPose(
         vehicleState.x,
         vehicleVisualY,
         vehicleState.z,
         vehicleState.heading,
-        elapsedSeconds
+        elapsedSeconds,
+        activeTrack.groundHeightAt
       );
       _camTargetPos.set(showcasePose.posX, showcasePose.posY, showcasePose.posZ);
       _camLookAt.set(showcasePose.lookX, showcasePose.lookY, showcasePose.lookZ);
@@ -1041,7 +1057,14 @@ export function createDrivingGameEngine(
         camera.updateProjectionMatrix();
       }
 
-      if (!cameraInitialized) {
+      const camFinite =
+        Number.isFinite(_camCurrentPos.x) &&
+        Number.isFinite(_camCurrentPos.y) &&
+        Number.isFinite(_camCurrentPos.z) &&
+        Number.isFinite(_camCurrentLook.x) &&
+        Number.isFinite(_camCurrentLook.y) &&
+        Number.isFinite(_camCurrentLook.z);
+      if (!cameraInitialized || !camFinite) {
         _camCurrentPos.copy(_camTargetPos);
         _camCurrentLook.copy(_camLookAt);
         cameraInitialized = true;
@@ -1124,35 +1147,51 @@ export function createDrivingGameEngine(
           -vehicleState.roll * (cameraMode === 'cockpit' ? 0.55 : 0.25) - shakeRoll
         );
       } else {
-        // Chase Cam behind cyclist with smooth exponential damping + subtle speed shake
-        const chaseDist = 3.85;
-        const chaseHeight = 1.95;
-        _camTargetPos.set(
-          vehicleState.x - _forwardVec.x * chaseDist + _rightVec.x * shakeX,
-          vehicleVisualY + chaseHeight + shakeY,
-          vehicleState.z - _forwardVec.z * chaseDist + _rightVec.z * shakeX
+        // Chase Cam behind cyclist with smooth exponential damping, terrain clearance & subtle speed shake
+        const chasePose = computeChaseCameraPose(
+          vehicleState.x,
+          vehicleVisualY,
+          vehicleState.z,
+          vehicleState.heading,
+          shakeX,
+          shakeY,
+          activeTrack.groundHeightAt
         );
-        _camLookAt.set(
-          vehicleState.x + _forwardVec.x * 12,
-          vehicleVisualY + 1.15,
-          vehicleState.z + _forwardVec.z * 12
-        );
+        _camTargetPos.set(chasePose.posX, chasePose.posY, chasePose.posZ);
+        _camLookAt.set(chasePose.lookX, chasePose.lookY, chasePose.lookZ);
 
-        const dampPos = 1 - Math.exp(-8.5 * dt);
-        const dampLook = 1 - Math.exp(-10 * dt);
-        _camCurrentPos.lerp(_camTargetPos, dampPos);
-        _camCurrentLook.lerp(_camLookAt, dampLook);
+        const camFinite =
+          Number.isFinite(_camCurrentPos.x) &&
+          Number.isFinite(_camCurrentPos.y) &&
+          Number.isFinite(_camCurrentPos.z) &&
+          Number.isFinite(_camCurrentLook.x) &&
+          Number.isFinite(_camCurrentLook.y) &&
+          Number.isFinite(_camCurrentLook.z);
+        if (!cameraInitialized || !camFinite) {
+          _camCurrentPos.copy(_camTargetPos);
+          _camCurrentLook.copy(_camLookAt);
+          cameraInitialized = true;
+        } else {
+          const dampPos = 1 - Math.exp(-8.5 * dt);
+          const dampLook = 1 - Math.exp(-10 * dt);
+          _camCurrentPos.lerp(_camTargetPos, dampPos);
+          _camCurrentLook.lerp(_camLookAt, dampLook);
+          const curFloor = activeTrack.groundHeightAt(_camCurrentPos.x, _camCurrentPos.z) + 0.55;
+          if (Number.isFinite(curFloor) && _camCurrentPos.y < curFloor) {
+            _camCurrentPos.y = curFloor;
+          }
+        }
+
         camera.up.set(0, 1, 0);
         camera.position.copy(_camCurrentPos);
         camera.lookAt(_camCurrentLook);
         camera.rotateZ(-shakeRoll);
-        _quat.setFromAxisAngle(_upVec, 0);
       }
     }
 
     // Sync 3D spatial audio listener, sun flare & distance-based fog shader uniforms to rendered camera pose
     camera.updateMatrixWorld();
-    sunFlare.update(env.weather, atmo, camera, camera.aspect);
+    sunFlare.update(env.weather, atmo, camera, camera.aspect, activeTrack);
     camera.getWorldPosition(_camWorldPos);
     const distanceFogParams = computeDistanceFogParams(atmo, env.weather, env.timeOfDay);
     syncDistanceFogUniforms(distanceFogUniforms, distanceFogParams, _camWorldPos.y);
@@ -1223,7 +1262,13 @@ export function createDrivingGameEngine(
       _bikeLightPos,
       _bikeLightDir
     );
-    ambientLife.update(elapsedSeconds, phase === 'paused' ? 0 : dt, atmo);
+    ambientLife.update(
+      elapsedSeconds,
+      phase === 'paused' ? 0 : dt,
+      atmo,
+      env.weather,
+      _carPos
+    );
     if (measurePerf) {
       const now = performance.now();
       cpuFloraMs = now - tMark;
@@ -1316,9 +1361,52 @@ export function createDrivingGameEngine(
     if (isSoftwareGl) {
       afterDraw(tick);
     } else if (advancedGraphics.uncappedFps && !document.hidden && phase !== 'paused') {
-      frameId = window.setTimeout(tick, 0);
+      timerId = window.setTimeout(tick, 0);
     } else {
-      frameId = requestAnimationFrame(tick);
+      rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function snapFollowCamera() {
+    if (phase === 'title' || cameraMode === 'showcase') {
+      const pose = computeShowcaseCameraPose(
+        vehicleState.x,
+        vehicleVisualY,
+        vehicleState.z,
+        vehicleState.heading,
+        elapsedSeconds,
+        activeTrack.groundHeightAt
+      );
+      _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
+      _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
+      cameraInitialized = true;
+    } else if (cameraMode === 'chase') {
+      const pose = computeChaseCameraPose(
+        vehicleState.x,
+        vehicleVisualY,
+        vehicleState.z,
+        vehicleState.heading,
+        0,
+        0,
+        activeTrack.groundHeightAt
+      );
+      _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
+      _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
+      cameraInitialized = true;
+    } else if (cameraMode === 'orbit') {
+      const pose = computeOrbitCameraPose(
+        vehicleState.x,
+        vehicleVisualY,
+        vehicleState.z,
+        vehicleState.heading,
+        orbitState,
+        activeTrack.groundHeightAt
+      );
+      _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
+      _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
+      cameraInitialized = true;
+    } else {
+      cameraInitialized = false;
     }
   }
 
@@ -1345,18 +1433,7 @@ export function createDrivingGameEngine(
       if (nextPhase === 'playing') {
         clearInputs();
         if (prevPhase === 'title') {
-          // Snap chase camera vector neatly behind cyclist on transition
-          _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
-          _camCurrentPos.set(
-            vehicleState.x - _forwardVec.x * 3.85,
-            vehicleState.y + 1.95,
-            vehicleState.z - _forwardVec.z * 3.85
-          );
-          _camCurrentLook.set(
-            vehicleState.x + _forwardVec.x * 12,
-            vehicleState.y + 1.15,
-            vehicleState.z + _forwardVec.z * 12
-          );
+          snapFollowCamera();
         }
       }
     },
@@ -1381,7 +1458,12 @@ export function createDrivingGameEngine(
 
       scene.remove(ambientLife.group);
       ambientLife.dispose();
-      ambientLife = createAmbientLifeSystem(activeTrack, textures, currentGraphics);
+      ambientLife = createAmbientLifeSystem(
+        activeTrack,
+        textures,
+        currentGraphics,
+        worldFlora.sampleTerrainMeshHeight
+      );
       applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
       scene.add(ambientLife.group);
 
@@ -1415,6 +1497,7 @@ export function createDrivingGameEngine(
       );
       tireSpray.reset();
       cameraInitialized = false;
+      snapFollowCamera();
       forceShadowRefresh = true;
       clearInputs();
 
@@ -1437,7 +1520,12 @@ export function createDrivingGameEngine(
 
       scene.remove(ambientLife.group);
       ambientLife.dispose();
-      ambientLife = createAmbientLifeSystem(activeTrack, textures, nextCfg);
+      ambientLife = createAmbientLifeSystem(
+        activeTrack,
+        textures,
+        nextCfg,
+        worldFlora.sampleTerrainMeshHeight
+      );
       applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
       scene.add(ambientLife.group);
 
@@ -1463,41 +1551,7 @@ export function createDrivingGameEngine(
       cameraMode = mode;
       activeOrbitPointers.clear();
       syncOrbitCursor();
-      if (mode === 'chase') {
-        _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
-        _camCurrentPos.set(
-          vehicleState.x - _forwardVec.x * 3.85,
-          vehicleVisualY + 1.95,
-          vehicleState.z - _forwardVec.z * 3.85
-        );
-        _camCurrentLook.set(
-          vehicleState.x + _forwardVec.x * 12,
-          vehicleVisualY + 1.15,
-          vehicleState.z + _forwardVec.z * 12
-        );
-      } else if (mode === 'showcase') {
-        const pose = computeShowcaseCameraPose(
-          vehicleState.x,
-          vehicleVisualY,
-          vehicleState.z,
-          vehicleState.heading,
-          elapsedSeconds
-        );
-        _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
-        _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
-        cameraInitialized = true;
-      } else if (mode === 'orbit') {
-        const pose = computeOrbitCameraPose(
-          vehicleState.x,
-          vehicleVisualY,
-          vehicleState.z,
-          vehicleState.heading,
-          orbitState,
-          activeTrack.groundHeightAt
-        );
-        _camCurrentPos.set(pose.posX, pose.posY, pose.posZ);
-        _camCurrentLook.set(pose.lookX, pose.lookY, pose.lookZ);
-      }
+      snapFollowCamera();
     },
     setMuted: (muted: boolean) => {
       audio.setMuted(muted);
@@ -1532,6 +1586,7 @@ export function createDrivingGameEngine(
         };
       }
       syncVehicleTransform(vehicleState);
+      snapFollowCamera();
       tireSpray.reset();
       forceShadowRefresh = true;
       clearInputs();
@@ -1580,10 +1635,36 @@ export function createDrivingGameEngine(
       applyPerfTogglesToScene();
       callbacks.onPerfUpdate?.(buildPerfSnapshot());
     },
+    exportGlb: async (target: ExportTargetId) => {
+      const filename = buildExportFilename(target, {
+        routeId: activeTrack.routeId,
+        bikeModel: advancedGraphics.bikeModel,
+        riderModel: advancedGraphics.riderModel,
+      });
+
+      let exportRoot: THREE.Group;
+      if (target === 'bike-rider') {
+        exportRoot = vehicleRig.buildExportClone(true);
+      } else if (target === 'bike-only') {
+        exportRoot = vehicleRig.buildExportClone(false);
+      } else if (target === 'peloton') {
+        exportRoot = buildSanitizedExportRoot([pelotonMesh.group], {
+          rootName: `Peloton_${activeTrack.routeId}`,
+        });
+      } else {
+        exportRoot = buildSanitizedExportRoot([worldFlora.group, ambientLife.group], {
+          rootName: `World_${activeTrack.routeId}`,
+        });
+      }
+
+      const bytes = await exportObjectToGlbBytes(exportRoot);
+      triggerGlbDownload(bytes, filename);
+      return { filename, byteLength: bytes.byteLength };
+    },
     dispose: () => {
       disposed = true;
-      cancelAnimationFrame(frameId);
-      clearTimeout(frameId);
+      cancelAnimationFrame(rafId);
+      clearTimeout(timerId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearInputs);

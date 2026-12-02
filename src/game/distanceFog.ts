@@ -20,6 +20,8 @@ export interface DistanceFogParams {
   heightFalloff: number;
   /** Strength of directional sun/horizon glow in-scattering through distant mist */
   scatterStrength: number;
+  /** Maximum fog opacity cap [0..1] so Sunny/Clear distant hills retain crisp silhouette & color */
+  maxFogOpacity: number;
 }
 
 export interface DistanceFogUniforms {
@@ -30,6 +32,7 @@ export interface DistanceFogUniforms {
   /** x: density, y: edgeStart, z: edgeEnd, w: heightFalloff */
   uAtmoFogParams: { value: THREE.Vector4 };
   uAtmoFogScatterStrength: { value: number };
+  uAtmoFogMaxOpacity: { value: number };
   uAtmoFogCameraY: { value: number };
 }
 
@@ -78,76 +81,91 @@ export function computeDistanceFogParams(
   const duskWeight = circularBell(hour, 17.8, 1.9);
 
   // Weather baseline distance & density tuning
-  let density = 0.00078;
-  let edgeStart = 395;
-  let edgeEnd = 650;
-  let heightFalloff = 0.0125;
-  let scatterStrength = 0.22;
+  // On Sunny and Clear, push edge dissolve well past the 430–720m distant mountain ring and cap
+  // maxFogOpacity so distant hills stay crisp dark green/heather/slate-rock (never washed white!).
+  let density = 0.00050;
+  let edgeStart = 800;
+  let edgeEnd = 1140;
+  let heightFalloff = 0.015;
+  let scatterStrength = 0.14;
+  let maxFogOpacity = 0.40;
 
   if (weather === 'sunny') {
-    density = 0.00072;
-    edgeStart = 405;
-    edgeEnd = 655;
-    heightFalloff = 0.012;
-    scatterStrength = 0.28;
+    density = 0.00042;
+    edgeStart = 840;
+    edgeEnd = 1180;
+    heightFalloff = 0.016;
+    scatterStrength = 0.15;
+    maxFogOpacity = 0.32;
   } else if (weather === 'cloudy') {
     density = 0.00205;
     edgeStart = 275;
     edgeEnd = 545;
     heightFalloff = 0.0095;
     scatterStrength = 0.1;
+    maxFogOpacity = 0.94;
   } else if (weather === 'rain') {
     density = 0.0041;
     edgeStart = 185;
     edgeEnd = 415;
     heightFalloff = 0.007;
     scatterStrength = 0.04;
+    maxFogOpacity = 0.99;
   } else if (weather === 'fog') {
     density = 0.0132;
     edgeStart = 76;
     edgeEnd = 215;
     heightFalloff = 0.0045;
     scatterStrength = 0.09;
+    maxFogOpacity = 1.0;
   } else if (weather === 'storm') {
     density = 0.0064;
     edgeStart = 145;
     edgeEnd = 345;
     heightFalloff = 0.006;
     scatterStrength = 0.02;
+    maxFogOpacity = 1.0;
   }
 
   // Nocturnal air tightens horizon edge slightly so outer terrain edges melt seamlessly into night sky
-  density *= 1 + nightFactor * 0.24 + (morningWeight + duskWeight) * 0.08;
+  const isFairWeather = weather === 'sunny' || weather === 'clear';
+  density *= 1 + nightFactor * 0.24 + (morningWeight + duskWeight) * (isFairWeather ? 0.04 : 0.08);
   edgeStart *= 1 - nightFactor * 0.12;
   edgeEnd *= 1 - nightFactor * 0.10;
+  if (nightFactor > 0.4 && isFairWeather) {
+    maxFogOpacity = lerp(maxFogOpacity, 0.82, clamp((nightFactor - 0.4) / 0.6, 0, 1));
+  }
 
-  // Aerial perspective haze color: slightly deeper cool-blue separation on clear/sunny midday hills,
-  // warm orange-tinted haze in morning, soft rosy-pink haze at dusk, damp grey in rain/fog/storm.
-  const crispBlueHillHaze: RgbColor = {
-    r: lerp(0.10, weather === 'sunny' ? 0.44 : 0.58, daylight),
-    g: lerp(0.15, weather === 'sunny' ? 0.70 : 0.80, daylight),
-    b: lerp(0.28, weather === 'sunny' ? 0.98 : 0.97, daylight),
+  // Aerial perspective haze color: cool mountain slate-blue on Sunny/Clear days (matching real
+  // distant mountain photography — crisp silhouettes with cool blue depth, zero white-out),
+  // subtle dusty twilight blue-warmth at dawn/dusk, and damp mist grey in rain/fog/storm.
+  const crispMountainBlue: RgbColor = {
+    r: lerp(0.08, weather === 'sunny' ? 0.34 : 0.40, daylight),
+    g: lerp(0.12, weather === 'sunny' ? 0.50 : 0.56, daylight),
+    b: lerp(0.24, weather === 'sunny' ? 0.72 : 0.75, daylight),
   };
 
-  let aerialColor =
-    weather === 'sunny' || weather === 'clear'
-      ? lerpColor(atmo.fogColor, crispBlueHillHaze, daylight * (weather === 'sunny' ? 0.52 : 0.34))
-      : { ...atmo.fogColor };
+  let aerialColor = isFairWeather
+    ? lerpColor(crispMountainBlue, atmo.fogColor, 0.22 * daylight)
+    : { ...atmo.fogColor };
 
-  const clearAirFactor =
-    weather === 'sunny' || weather === 'clear'
-      ? 1.0
-      : weather === 'cloudy' || weather === 'fog'
-        ? 0.45
-        : 0.2;
+  const clearAirFactor = isFairWeather
+    ? 0.42
+    : weather === 'cloudy' || weather === 'fog'
+      ? 0.45
+      : 0.2;
 
   if (morningWeight > 0.01) {
-    const morningOrangeHaze: RgbColor = { r: 0.96, g: 0.72, b: 0.48 };
-    aerialColor = lerpColor(aerialColor, morningOrangeHaze, morningWeight * 0.36 * clearAirFactor);
+    const morningHaze: RgbColor = isFairWeather
+      ? { r: 0.52, g: 0.54, b: 0.64 }
+      : { r: 0.96, g: 0.72, b: 0.48 };
+    aerialColor = lerpColor(aerialColor, morningHaze, morningWeight * 0.34 * clearAirFactor);
   }
   if (duskWeight > 0.01) {
-    const duskPinkHaze: RgbColor = { r: 0.95, g: 0.64, b: 0.74 };
-    aerialColor = lerpColor(aerialColor, duskPinkHaze, duskWeight * 0.42 * clearAirFactor);
+    const duskHaze: RgbColor = isFairWeather
+      ? { r: 0.54, g: 0.46, b: 0.60 }
+      : { r: 0.95, g: 0.64, b: 0.74 };
+    aerialColor = lerpColor(aerialColor, duskHaze, duskWeight * 0.38 * clearAirFactor);
   }
 
   // Exact sky horizon color ensures zero seam at the terrain / distant mountain edge
@@ -161,7 +179,7 @@ export function computeDistanceFogParams(
     sunScatterColor = lerpColor(sunScatterColor, { r: 1.0, g: 0.62, b: 0.74 }, duskWeight * 0.58);
   }
 
-  scatterStrength *= clamp(daylight * 0.85 + (morningWeight + duskWeight) * 0.55, 0, 1.25);
+  scatterStrength *= clamp(daylight * 0.85 + (morningWeight + duskWeight) * 0.4, 0, 1.15);
 
   return {
     aerialColor,
@@ -173,17 +191,19 @@ export function computeDistanceFogParams(
     edgeEnd,
     heightFalloff,
     scatterStrength,
+    maxFogOpacity,
   };
 }
 
 export function createDistanceFogUniforms(): DistanceFogUniforms {
   return {
-    uAtmoFogColor: { value: new THREE.Color(0x98c9f5) },
+    uAtmoFogColor: { value: new THREE.Color(0x5a82b5) },
     uAtmoFogHorizonColor: { value: new THREE.Color(0xbce2fa) },
     uAtmoFogSunColor: { value: new THREE.Color(0xfff5d8) },
     uAtmoFogSunDir: { value: new THREE.Vector3(0.4, 0.7, -0.5).normalize() },
-    uAtmoFogParams: { value: new THREE.Vector4(0.00135, 335, 605, 0.0115) },
-    uAtmoFogScatterStrength: { value: 0.22 },
+    uAtmoFogParams: { value: new THREE.Vector4(0.00050, 800, 1140, 0.015) },
+    uAtmoFogScatterStrength: { value: 0.14 },
+    uAtmoFogMaxOpacity: { value: 0.40 },
     uAtmoFogCameraY: { value: 2.0 },
   };
 }
@@ -218,6 +238,7 @@ export function syncDistanceFogUniforms(
     params.heightFalloff
   );
   uniforms.uAtmoFogScatterStrength.value = params.scatterStrength;
+  uniforms.uAtmoFogMaxOpacity.value = params.maxFogOpacity;
   uniforms.uAtmoFogCameraY.value = cameraY;
 }
 
@@ -251,7 +272,7 @@ export function attachDistanceFogShader(
       : null;
 
   material.customProgramCacheKey = () =>
-    `${prevCacheKey ? prevCacheKey() : 'std'}-distfog-v2`;
+    `${prevCacheKey ? prevCacheKey() : 'std'}-distfog-v3`;
 
   material.onBeforeCompile = (shader, renderer) => {
     if (prevCompile) {
@@ -264,6 +285,7 @@ export function attachDistanceFogShader(
     shader.uniforms.uAtmoFogSunDir = fogUniforms.uAtmoFogSunDir;
     shader.uniforms.uAtmoFogParams = fogUniforms.uAtmoFogParams;
     shader.uniforms.uAtmoFogScatterStrength = fogUniforms.uAtmoFogScatterStrength;
+    shader.uniforms.uAtmoFogMaxOpacity = fogUniforms.uAtmoFogMaxOpacity;
     shader.uniforms.uAtmoFogCameraY = fogUniforms.uAtmoFogCameraY;
 
     shader.vertexShader = shader.vertexShader
@@ -292,7 +314,7 @@ export function attachDistanceFogShader(
     // Apply atmospheric distance fog in calibrated scene-linear HDR right after <opaque_fragment>
     // (before <tonemapping_fragment> and <colorspace_fragment>) so direct rendering (stationary)
     // and EffectComposer post-processing (moving >14 km/h) apply ACES tone mapping + sRGB encoding
-    // identically and distant hills never wash out to white while moving.
+    // identically and distant hills never wash out to white.
     const linearAtmoFogBlock = `#ifdef USE_FOG
            float atmoDist = vAtmoDist;
            float atmoDensity = uAtmoFogParams.x;
@@ -303,36 +325,35 @@ export function attachDistanceFogShader(
            // 1. Height-modulated aerial perspective haze for crisp depth separation of distant hills
            float relHeight = max( 0.0, vAtmoWorldPos.y - ( uAtmoFogCameraY - 6.0 ) );
            float heightAtten = exp( -relHeight * atmoHeightFalloff );
-           float effDist = atmoDist * mix( 0.68, 1.08, heightAtten );
+           float effDist = atmoDist * mix( 0.65, 1.05, heightAtten );
            float aerialFactor = 1.0 - exp( -effDist * effDist * atmoDensity * atmoDensity );
 
            // 2. Smooth terrain-edge horizon dissolve curtain to hide outer terrain & fell edges cleanly
            float edgeFade = smoothstep( atmoEdgeStart, atmoEdgeEnd, atmoDist );
            edgeFade = edgeFade * edgeFade * ( 3.0 - 2.0 * edgeFade );
 
-           float totalFog = clamp( max( aerialFactor, edgeFade ), 0.0, 1.0 );
+           float totalFog = clamp( max( aerialFactor, edgeFade ), 0.0, uAtmoFogMaxOpacity );
 
-           // Transition smoothly from hill-depth aerial haze color into exact sky horizon color at edge
+           // Keep mid-to-far mountains tinted with cool aerial slate-blue; only blend to bright sky horizon at world edge
            vec3 finalFogCol = mix(
              uAtmoFogColor,
              uAtmoFogHorizonColor,
-             clamp( edgeFade * 0.88 + aerialFactor * 0.34, 0.0, 1.0 )
+             clamp( edgeFade * 0.88 + smoothstep( 0.55, 0.98, totalFog ) * 0.35, 0.0, 1.0 )
            );
 
-           // Dual-lobe Mie directional morning-orange / dusk-pink / sunlight in-scattering:
-           // combines a broad warm atmospheric forward-scatter aura with a focused solar-horizon rim
+           // Dual-lobe Mie directional morning-orange / dusk-pink / sunlight in-scattering
            vec3 atmoViewRay = normalize( vAtmoWorldPos - cameraPosition );
            float sunAlign = max( dot( atmoViewRay, normalize( uAtmoFogSunDir ) ), 0.0 );
            float horizonBand = 1.0 - smoothstep( 0.0, 0.58, abs( atmoViewRay.y ) );
-           float mieBroadLobe = pow( sunAlign, 3.0 ) * 0.42;
-           float mieRimLobe = pow( sunAlign, 14.0 ) * 0.78;
+           float mieBroadLobe = pow( sunAlign, 3.0 ) * 0.34;
+           float mieRimLobe = pow( sunAlign, 14.0 ) * 0.65;
            float mieScatter = ( mieBroadLobe + mieRimLobe * ( 0.65 + 0.35 * horizonBand ) )
              * uAtmoFogScatterStrength
-             * mix( 0.85, 1.18, heightAtten )
+             * mix( 0.82, 1.15, heightAtten )
              * smoothstep( 24.0, 235.0, atmoDist );
            finalFogCol += uAtmoFogSunColor * mieScatter;
 
-           // Match SKY_FRAG's exact sRGB -> calibrated scene-linear HDR transform so hills match sky & never whiten
+           // Match SKY_FRAG's exact sRGB -> calibrated scene-linear HDR transform so hills never whiten
            vec3 linearFogCol = pow( max( finalFogCol, vec3( 0.0 ) ), vec3( 2.2 ) ) * 0.88;
            gl_FragColor.rgb = mix( gl_FragColor.rgb, linearFogCol, totalFog );
          #endif`;
@@ -349,6 +370,7 @@ export function attachDistanceFogShader(
            uniform vec3 uAtmoFogSunDir;
            uniform vec4 uAtmoFogParams;
            uniform float uAtmoFogScatterStrength;
+           uniform float uAtmoFogMaxOpacity;
            uniform float uAtmoFogCameraY;
          #endif`
     );

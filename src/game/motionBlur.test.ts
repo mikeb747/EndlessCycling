@@ -125,3 +125,22 @@ test('computeBloomParams disables bloom at 0% and keeps glow restrained with hig
   assert.ok(high.threshold >= 1.15 && low.threshold >= 1.25);
 });
 
+test('SpeedMotionBlurShader avoids undefined inverted GLSL smoothstep(edge0 > edge1) calls and guards HDR NaNs', () => {
+  const frag = SpeedMotionBlurShader.fragmentShader;
+  assert.ok(frag.includes('sanitizeHdr('), 'expected NaN-safe HDR sanitization in motion blur shader');
+
+  const numericSmoothstep = /smoothstep\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,/g;
+  let match: RegExpExecArray | null;
+  let checked = 0;
+  while ((match = numericSmoothstep.exec(frag)) !== null) {
+    const e0 = Number(match[1]);
+    const e1 = Number(match[2]);
+    assert.ok(
+      e0 < e1,
+      `Found undefined GLSL smoothstep(${match[1]}, ${match[2]}, ...) where edge0 >= edge1`
+    );
+    checked++;
+  }
+  assert.ok(checked >= 10, `expected to audit >=10 numeric smoothstep calls, audited ${checked}`);
+});
+

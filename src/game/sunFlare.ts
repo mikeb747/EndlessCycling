@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { sampleMountainRingPoint } from './skyAndWeather';
+import type { TrackData } from './track';
 import type { AtmosphereState, WeatherMode } from './types';
 
 export interface SunFlareState {
@@ -21,9 +23,81 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 /**
+ * Pure deterministic terrain & distant mountain-ring occlusion evaluator [0..1] along the ray
+ * from the active camera toward the sun. Returns 0 when the sun sits behind any hill or peak
+ * and fades smoothly to 1 once clear of the ridge crest.
+ */
+export function computeSunTerrainVisibility(
+  camPos: { x: number; y: number; z: number },
+  sunDir: { x: number; y: number; z: number },
+  track: Pick<TrackData, 'groundHeightAt' | 'routeId'>
+): number {
+  const dLen = Math.hypot(sunDir.x, sunDir.y, sunDir.z);
+  if (dLen < 1e-5) return 0;
+  const dx = sunDir.x / dLen;
+  const dy = sunDir.y / dLen;
+  const dz = sunDir.z / dLen;
+  if (dy <= 0.002) return 0;
+
+  let minClearance = Infinity;
+
+  // 1. March across local countryside hills (24m .. 480m)
+  const marchDists = [
+    24, 38, 55, 75, 98, 125, 155, 188, 224, 262, 302, 344, 388, 434, 480,
+  ];
+  for (let i = 0; i < marchDists.length; i++) {
+    const t = marchDists[i];
+    const rx = camPos.x + dx * t;
+    const ry = camPos.y + dy * t;
+    const rz = camPos.z + dz * t;
+    const groundY = track.groundHeightAt(rx, rz);
+    const clearance = (ry - groundY) / t;
+    if (clearance < minClearance) {
+      minClearance = clearance;
+      if (minClearance <= -0.01) return 0;
+    }
+  }
+
+  // 2. Intersect horizontal ray with encircling distant mountain ring centered at (110, -60), r = 430..720m
+  const horizLenSq = dx * dx + dz * dz;
+  if (horizLenSq > 1e-6) {
+    const ox = camPos.x - 110;
+    const oz = camPos.z + 60;
+    const b = 2 * (ox * dx + oz * dz);
+    const rtSamples = [0.16, 0.3, 0.42, 0.5, 0.58, 0.7, 0.84];
+    for (let i = 0; i < rtSamples.length; i++) {
+      const rt = rtSamples[i];
+      const radius = 430 + 290 * rt;
+      const c = ox * ox + oz * oz - radius * radius;
+      const disc = b * b - 4 * horizLenSq * c;
+      if (disc < 0) continue;
+      const sqrtDisc = Math.sqrt(disc);
+      const t1 = (-b - sqrtDisc) / (2 * horizLenSq);
+      const t2 = (-b + sqrtDisc) / (2 * horizLenSq);
+      const tHit = t1 > 10 ? t1 : t2 > 10 ? t2 : -1;
+      if (tHit <= 10) continue;
+
+      const hx = camPos.x + dx * tHit;
+      const hz = camPos.z + dz * tHit;
+      const rayY = camPos.y + dy * tHit;
+      const ang = Math.atan2(hx - 110, hz + 60);
+      const ringSample = sampleMountainRingPoint(ang, rt, track.routeId);
+      const clearance = (rayY - ringSample.y) / tHit;
+      if (clearance < minClearance) {
+        minClearance = clearance;
+        if (minClearance <= -0.01) return 0;
+      }
+    }
+  }
+
+  return smoothstep(-0.005, 0.018, minClearance);
+}
+
+/**
  * Pure deterministic optical flare visibility & intensity evaluator.
  * Activates ONLY in 'sunny' weather when the sun is low in the sky (early morning / late afternoon
- * golden hour, roughly sunDir.y in 0.02..0.44) AND projected inside the active camera screen.
+ * golden hour, roughly sunDir.y in 0.02..0.44), projected inside the active camera screen,
+ * and unobstructed by terrain hills or distant mountains.
  */
 export function computeSunFlareState(
   weather: WeatherMode,
@@ -31,9 +105,15 @@ export function computeSunFlareState(
   sunDiskOpacity: number,
   ndcX: number,
   ndcY: number,
-  inFrontOfCamera: boolean
+  inFrontOfCamera: boolean,
+  terrainVisibility = 1.0
 ): SunFlareState {
-  if (weather !== 'sunny' || !inFrontOfCamera || sunDiskOpacity <= 0.05) {
+  if (
+    weather !== 'sunny' ||
+    !inFrontOfCamera ||
+    sunDiskOpacity <= 0.05 ||
+    terrainVisibility <= 0.005
+  ) {
     return { visible: false, intensity: 0, sunUvX: 0.5, sunUvY: 0.5 };
   }
 
@@ -54,7 +134,11 @@ export function computeSunFlareState(
     return { visible: false, intensity: 0, sunUvX: 0.5, sunUvY: 0.5 };
   }
   const onScreenFactor = 1 - smoothstep(0.78, 1.06, edgeDist);
-  const intensity = clamp(elevationFactor * onScreenFactor * sunDiskOpacity, 0, 1);
+  const intensity = clamp(
+    elevationFactor * onScreenFactor * sunDiskOpacity * clamp(terrainVisibility, 0, 1),
+    0,
+    1
+  );
 
   if (intensity <= 0.005) {
     return { visible: false, intensity: 0, sunUvX: 0.5, sunUvY: 0.5 };
@@ -87,7 +171,7 @@ const SUN_FLARE_FRAG = /* glsl */ `
   float softDisc(vec2 uv, vec2 center, float radius, float aspect) {
     vec2 d = (uv - center) * vec2(aspect, 1.0);
     float dist = length(d);
-    return smoothstep(radius, radius * 0.12, dist);
+    return 1.0 - smoothstep(radius * 0.12, max(radius, radius * 0.12 + 0.0001), dist);
   }
 
   float softRing(vec2 uv, vec2 center, float radius, float width, float aspect) {
@@ -144,14 +228,15 @@ export interface SunFlareSystem {
     weather: WeatherMode,
     atmo: AtmosphereState,
     camera: THREE.PerspectiveCamera,
-    aspect: number
+    aspect: number,
+    track?: Pick<TrackData, 'groundHeightAt' | 'routeId'>
   ) => void;
   dispose: () => void;
 }
 
 /**
  * Lightweight screen-space optical sun flare rendered ONLY in Sunny mode when
- * the sun is low in the sky and visible on screen. Zero GPU cost when inactive.
+ * the sun is low in the sky, visible on screen, and unobstructed by hills/mountains.
  */
 export function createSunFlareSystem(): SunFlareSystem {
   const geo = new THREE.PlaneGeometry(2, 2);
@@ -180,12 +265,14 @@ export function createSunFlareSystem(): SunFlareSystem {
   const _camFwd = new THREE.Vector3();
   const _sunDir = new THREE.Vector3();
   const _sunWorld = new THREE.Vector3();
+  let smoothedVisibility = 1.0;
 
   function update(
     weather: WeatherMode,
     atmo: AtmosphereState,
     camera: THREE.PerspectiveCamera,
-    aspect: number
+    aspect: number,
+    track?: Pick<TrackData, 'groundHeightAt' | 'routeId'>
   ) {
     if (weather !== 'sunny' || atmo.sunDiskOpacity <= 0.05) {
       mesh.visible = false;
@@ -200,13 +287,23 @@ export function createSunFlareSystem(): SunFlareSystem {
     _sunWorld.copy(_camPos).addScaledVector(_sunDir, 800);
     _sunWorld.project(camera);
 
+    const rawVis =
+      inFront && _sunWorld.z < 1.0 && track
+        ? computeSunTerrainVisibility(_camPos, _sunDir, track)
+        : 1.0;
+    smoothedVisibility += (rawVis - smoothedVisibility) * 0.35;
+    if (rawVis === 0 && smoothedVisibility < 0.01) {
+      smoothedVisibility = 0;
+    }
+
     const state = computeSunFlareState(
       weather,
       atmo.sunDirection,
       atmo.sunDiskOpacity,
       _sunWorld.x,
       _sunWorld.y,
-      inFront && _sunWorld.z < 1.0
+      inFront && _sunWorld.z < 1.0,
+      smoothedVisibility
     );
 
     mesh.visible = state.visible;

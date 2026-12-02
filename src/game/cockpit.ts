@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { buildSanitizedExportRoot } from './exporter';
 import { createProRiderModel } from './proRiderModel';
 import type { ProceduralTextureSet } from './textures';
 import type { BikeModelType, RiderModelType } from './types';
@@ -13,6 +14,7 @@ export interface VehicleCockpitRig {
   setGroundRoll: (rollRad: number) => void;
   getCrankAngle: () => number;
   getFrontLightWorldRay: (originOut: THREE.Vector3, dirOut: THREE.Vector3) => void;
+  buildExportClone: (includeRider: boolean) => THREE.Group;
   update: (
     dt: number,
     speedMs: number,
@@ -161,10 +163,10 @@ export function createVehicleCockpitRig(
     metalness: 0.15,
   });
   const tailLightMat = new THREE.MeshStandardMaterial({
-    color: 0xd92626,
-    emissive: new THREE.Color(0xff2b2b),
-    emissiveIntensity: 0.8,
-    roughness: 0.25,
+    color: 0xf24816,
+    emissive: new THREE.Color(0xff4410),
+    emissiveIntensity: 0.85,
+    roughness: 0.22,
   });
   const lightLensMat = new THREE.MeshStandardMaterial({
     color: 0xfffaf0,
@@ -236,6 +238,7 @@ export function createVehicleCockpitRig(
   // Roll-stabilized ground contact shadow rig beneath bicycle:
   // pairs soft chassis ambient occlusion with dedicated rear-tire & steered front-tire contact patches
   const contactShadowGroup = new THREE.Group();
+  contactShadowGroup.userData.excludeFromExport = true;
   root.add(contactShadowGroup);
 
   const shadowGeo = new THREE.PlaneGeometry(1.12, 2.22);
@@ -304,12 +307,16 @@ export function createVehicleCockpitRig(
     }
 
     if (includeCassette) {
-      const cassGeo = new THREE.CylinderGeometry(0.036, 0.064, 0.038, 14);
-      cassGeo.rotateZ(Math.PI / 2);
-      disposables.push(cassGeo);
-      const cassette = new THREE.Mesh(cassGeo, alloyMat);
-      cassette.position.set(-0.04, 0, 0);
-      wheel.add(cassette);
+      // Stepped 6-sprocket metallic road cassette matching rear-view reference
+      const cogRadii = [0.064, 0.056, 0.049, 0.043, 0.037, 0.031];
+      for (let i = 0; i < cogRadii.length; i++) {
+        const cogGeo = new THREE.CylinderGeometry(cogRadii[i], cogRadii[i], 0.0032, 18);
+        cogGeo.rotateZ(Math.PI / 2);
+        disposables.push(cogGeo);
+        const cog = new THREE.Mesh(cogGeo, i % 2 === 0 ? alloyMat : blackHardwareMat);
+        cog.position.set(-0.025 - i * 0.0046, 0, 0);
+        wheel.add(cog);
+      }
     }
     return wheel;
   }
@@ -392,8 +399,28 @@ export function createVehicleCockpitRig(
   chainringGeo.rotateZ(Math.PI / 2);
   const saddleGeo = new THREE.BoxGeometry(0.135, 0.042, 0.27);
   const bottleGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.18, 12);
-  const rearLedGeo = new THREE.BoxGeometry(0.028, 0.048, 0.024);
-  disposables.push(bbShellGeo, chainringGeo, saddleGeo, bottleGeo, rearLedGeo);
+  // Sleek recessed vertical aero seatpost tail-light strip & narrow bezel matching reference
+  const rearLedBezelGeo = new THREE.BoxGeometry(0.017, 0.102, 0.012);
+  const rearLedGeo = new THREE.BoxGeometry(0.009, 0.084, 0.008);
+  const seatstayBridgeGeo = new THREE.BoxGeometry(0.046, 0.032, 0.014);
+  const emblemBarGeo = new THREE.BoxGeometry(0.0038, 0.022, 0.003);
+  const derailleurBodyGeo = new THREE.BoxGeometry(0.018, 0.034, 0.032);
+  const derailleurCageGeo = new THREE.BoxGeometry(0.012, 0.088, 0.020);
+  const pulleyGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.008, 12);
+  pulleyGeo.rotateZ(Math.PI / 2);
+  disposables.push(
+    bbShellGeo,
+    chainringGeo,
+    saddleGeo,
+    bottleGeo,
+    rearLedBezelGeo,
+    rearLedGeo,
+    seatstayBridgeGeo,
+    emblemBarGeo,
+    derailleurBodyGeo,
+    derailleurCageGeo,
+    pulleyGeo
+  );
 
   // Sculpted ergonomic rounded road saddle for the Aero White bike variant
   const roundedSaddleGroup = new THREE.Group();
@@ -469,28 +496,69 @@ export function createVehicleCockpitRig(
   bottle.position.set(0, 0.53, 0.09);
   bottle.rotation.x = 0.72;
 
-  // Subtle red safety rear seatpost LED
+  // Slim vertical glowing orange-red aero seatpost tail-light strip aligned along seatpost slope
+  const rearLedGroup = new THREE.Group();
+  rearLedGroup.position.set(0, 0.876, -0.278);
+  rearLedGroup.rotation.x = 0.263;
+  const rearLedBezel = new THREE.Mesh(rearLedBezelGeo, blackHardwareMat);
   const rearLed = new THREE.Mesh(rearLedGeo, tailLightMat);
-  rearLed.position.set(0, 0.87, -0.285);
+  rearLed.position.set(0, 0, -0.005);
+  rearLedGroup.add(rearLedBezel, rearLed);
 
-  root.add(bbShell, chainring, saddle, roundedSaddleGroup, bottle, rearLed);
+  // Seatstay bridge plate & crisp white geometric X / hourglass emblem facing rear above rear tire
+  const seatstayBridgeGroup = new THREE.Group();
+  seatstayBridgeGroup.position.set(0, 0.728, -0.304);
+  seatstayBridgeGroup.rotation.x = 0.56;
+  const seatstayBridge = new THREE.Mesh(seatstayBridgeGeo, carbonMat);
+  const emblemBarL = new THREE.Mesh(emblemBarGeo, whiteGearMat);
+  emblemBarL.position.set(0, 0, -0.0085);
+  emblemBarL.rotation.z = 0.52;
+  const emblemBarR = new THREE.Mesh(emblemBarGeo, whiteGearMat);
+  emblemBarR.position.set(0, 0, -0.0085);
+  emblemBarR.rotation.z = -0.52;
+  seatstayBridgeGroup.add(seatstayBridge, emblemBarL, emblemBarR);
 
-  // Upper & lower chain lines on drive side (-X)
+  // Drive-side (-X) compact rear derailleur body + vertical twin-pulley cage below rear dropout
+  const rearDerailleurGroup = new THREE.Group();
+  rearDerailleurGroup.position.set(-0.056, WHEEL_RADIUS - 0.048, -0.574);
+  const derBody = new THREE.Mesh(derailleurBodyGeo, blackHardwareMat);
+  derBody.position.set(0, 0.022, 0.006);
+  const derCage = new THREE.Mesh(derailleurCageGeo, blackHardwareMat);
+  derCage.position.set(0.004, -0.028, -0.004);
+  derCage.rotation.x = 0.14;
+  const upperPulley = new THREE.Mesh(pulleyGeo, alloyMat);
+  upperPulley.position.set(0.004, -0.002, 0.001);
+  const lowerPulley = new THREE.Mesh(pulleyGeo, alloyMat);
+  lowerPulley.position.set(0.004, -0.056, -0.008);
+  rearDerailleurGroup.add(derBody, derCage, upperPulley, lowerPulley);
+
+  root.add(
+    bbShell,
+    chainring,
+    saddle,
+    roundedSaddleGroup,
+    bottle,
+    rearLedGroup,
+    seatstayBridgeGroup,
+    rearDerailleurGroup
+  );
+
+  // Upper & lower chain lines on drive side (-X) feeding cleanly through the rear derailleur lower pulley
   addFrameTube(
     root,
     new THREE.Vector3(-0.056, 0.435, -0.10),
-    new THREE.Vector3(-0.044, 0.405, -0.56),
-    0.0055,
-    0.0055,
+    new THREE.Vector3(-0.042, 0.402, -0.56),
+    0.0052,
+    0.0052,
     alloyMat,
     6
   );
   addFrameTube(
     root,
     new THREE.Vector3(-0.056, 0.245, -0.10),
-    new THREE.Vector3(-0.044, 0.295, -0.56),
-    0.0055,
-    0.0055,
+    new THREE.Vector3(-0.052, WHEEL_RADIUS - 0.108, -0.582),
+    0.0052,
+    0.0052,
     alloyMat,
     6
   );
@@ -792,6 +860,7 @@ export function createVehicleCockpitRig(
   // and elbow joints composite as one seamless translucent silhouette with a crisp uniform outer outline.
   const firstPersonArmsGroup = new THREE.Group();
   firstPersonArmsGroup.visible = false;
+  firstPersonArmsGroup.userData.excludeFromExport = true;
   root.add(firstPersonArmsGroup);
 
   const fpUpperGeo = new THREE.CylinderGeometry(0.036, 0.044, 1, 12);
@@ -1293,6 +1362,44 @@ export function createVehicleCockpitRig(
     contactShadowGroup.rotation.z = -rollRad;
   }
 
+  function buildExportClone(includeRider: boolean): THREE.Group {
+    const showClassic = includeRider && activeRiderModel === 'classic';
+    const showDetailed = includeRider && activeRiderModel === 'detailed';
+
+    // Temporarily force desired visibility for clean Blender export (even if paused in 1st-person Rider view)
+    riderUpperBody.visible = showClassic;
+    legsGroup.visible = showClassic;
+    for (let i = 0; i < forearmMeshes.length; i++) {
+      forearmMeshes[i].visible = showClassic;
+    }
+    for (let i = 0; i < gloveMeshes.length; i++) {
+      gloveMeshes[i].visible = showClassic;
+    }
+    proRider.setVisible(showDetailed);
+    firstPersonArmsGroup.visible = false;
+
+    if (showDetailed) {
+      proRider.updatePose({
+        crankAngle,
+        steerAngle: lastSteerAngle,
+        currentTorsoLean,
+        totalTorsoRoll: lastTotalTorsoRoll,
+        crankRadius: CRANK_RADIUS,
+        thighLen: THIGH_LEN,
+        shinLen: SHIN_LEN,
+      });
+    }
+
+    const exported = buildSanitizedExportRoot([root], {
+      resetRootTransform: true,
+      rootName: includeRider ? 'RoadBikeAndCyclist' : 'RoadBike',
+    });
+
+    // Immediately restore live visibility state
+    syncRiderVisibility();
+    return exported;
+  }
+
   return {
     root,
     cockpitCameraAnchor,
@@ -1303,6 +1410,7 @@ export function createVehicleCockpitRig(
     setGroundRoll,
     getCrankAngle: () => crankAngle,
     getFrontLightWorldRay,
+    buildExportClone,
     update,
     dispose: () => {
       proRider.dispose();

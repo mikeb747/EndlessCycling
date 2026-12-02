@@ -7,10 +7,82 @@ import {
 import type {
   CheckpointDef,
   DistanceMarkerDef,
+  RoadAgingProfile,
+  RoadAgingSegment,
+  RoadAgingVariant,
   RoadQueryResult,
   RouteId,
   TrackPoint,
 } from './types';
+
+export const ROAD_AGING_VARIANTS: readonly RoadAgingVariant[] = [
+  'fresh',
+  'weathered',
+  'cracked',
+  'mossy_verge',
+  'faded_lane',
+  'ancient_country',
+] as const;
+
+export const ROAD_AGING_PRESETS: Record<
+  RoadAgingVariant,
+  Omit<RoadAgingProfile, 'variant'>
+> = {
+  fresh: {
+    crackIntensity: 0.06,
+    edgeMoss: 0.08,
+    markingFade: 0.05,
+    surfaceAge: 0.12,
+  },
+  weathered: {
+    crackIntensity: 0.34,
+    edgeMoss: 0.30,
+    markingFade: 0.42,
+    surfaceAge: 0.62,
+  },
+  cracked: {
+    crackIntensity: 0.86,
+    edgeMoss: 0.22,
+    markingFade: 0.56,
+    surfaceAge: 0.74,
+  },
+  mossy_verge: {
+    crackIntensity: 0.28,
+    edgeMoss: 0.90,
+    markingFade: 0.38,
+    surfaceAge: 0.52,
+  },
+  faded_lane: {
+    crackIntensity: 0.40,
+    edgeMoss: 0.26,
+    markingFade: 0.88,
+    surfaceAge: 0.84,
+  },
+  ancient_country: {
+    crackIntensity: 0.82,
+    edgeMoss: 0.84,
+    markingFade: 0.82,
+    surfaceAge: 0.92,
+  },
+};
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function lerpRoadAging(
+  a: RoadAgingProfile,
+  b: RoadAgingProfile,
+  t: number
+): RoadAgingProfile {
+  return {
+    variant: t < 0.5 ? a.variant : b.variant,
+    crackIntensity: a.crackIntensity + (b.crackIntensity - a.crackIntensity) * t,
+    edgeMoss: a.edgeMoss + (b.edgeMoss - a.edgeMoss) * t,
+    markingFade: a.markingFade + (b.markingFade - a.markingFade) * t,
+    surfaceAge: a.surfaceAge + (b.surfaceAge - a.surfaceAge) * t,
+  };
+}
 
 export const ROAD_HALF_WIDTH = 4.4; // Generous ~8.8m two-lane country tarmac feel so driving is joyful & navigable
 export const ROAD_SURFACE_OFFSET = 0.18; // Raised country lane crown above roadbed to keep tarmac cleanly clear of terrain
@@ -116,6 +188,7 @@ export interface TrackSampleAtS {
   curvature: number;
   slope: number;
   nearRightGate: boolean;
+  roadAging: RoadAgingProfile;
 }
 
 export interface TrackData {
@@ -125,6 +198,7 @@ export interface TrackData {
   totalLength: number;
   checkpoints: CheckpointDef[];
   distanceMarkers: DistanceMarkerDef[];
+  roadAgingSegments: RoadAgingSegment[];
   bridgeSite: BridgeSite;
   spawnPoint: { x: number; y: number; z: number; heading: number };
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
@@ -185,6 +259,21 @@ export function createTrackData(
   // Reserve a clean opening in dry-stone walls around the scenic brook bridge site
   const bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
 
+  // Raise the road gently into a scenic humpback bridge (+1.28m peak over ±7 samples)
+  // so there is authentic arch clearance above the brook water and zero culvert poke-through
+  const bridgeHumpRadius = 7;
+  const bridgeHumpPeak = 1.28;
+  for (let i = 0; i < totalSamples; i++) {
+    const dist = Math.min(
+      Math.abs(i - bridgeSampleIndex),
+      totalSamples - Math.abs(i - bridgeSampleIndex)
+    );
+    if (dist < bridgeHumpRadius) {
+      const humpT = 0.5 * (1 + Math.cos((dist / bridgeHumpRadius) * Math.PI));
+      rawPts[i].y += humpT * bridgeHumpPeak;
+    }
+  }
+
   const points: TrackPoint[] = [];
   let accumS = 0;
   let minX = Infinity;
@@ -225,12 +314,12 @@ export function createTrackData(
     const segLen = Math.hypot(d2x, d2z) || 1;
     const curvature = cross / (segLen * segLen * segLen + 1e-4);
 
-    // Clear dry-stone walls within ±3 samples of the brook bridge so stone bridge parapets sit cleanly
+    // Clear dry-stone walls within ±4 samples of the brook bridge so stone bridge parapets sit cleanly
     const distToBridge = Math.min(
       Math.abs(i - bridgeSampleIndex),
       totalSamples - Math.abs(i - bridgeSampleIndex)
     );
-    const onBridgeSpan = distToBridge <= 3;
+    const onBridgeSpan = distToBridge <= 4;
 
     const wallL = onBridgeSpan ? false : curr.wallL;
     const wallR = onBridgeSpan ? false : curr.wallR;
@@ -259,12 +348,271 @@ export function createTrackData(
       hasStoneWallRight: wallR,
       hasFarmGateRight,
       zoneName: curr.zone,
+      roadAging: {
+        variant: 'weathered',
+        ...ROAD_AGING_PRESETS.weathered,
+      },
     });
   }
 
   const last = rawPts[totalSamples - 1];
   const first = rawPts[0];
   const totalLength = accumS + Math.hypot(first.x - last.x, first.y - last.y, first.z - last.z);
+
+  // Procedurally partition the closed circuit into contiguous road-aging variants
+  // (cracks, encroaching edge moss, faded markings, weathered/fresh resurfaced stretches)
+  // informed by local stone walls, woodland shade, curvature stress, slope, and biome character.
+  const routeSeed =
+    routeId === 'dales'
+      ? 11
+      : routeId === 'coastal'
+        ? 29
+        : routeId === 'highland'
+          ? 47
+          : 73;
+
+  const rawAgingSegments: Array<{
+    startSample: number;
+    endSample: number;
+    variant: RoadAgingVariant;
+  }> = [];
+
+  // Build variable-length contiguous aging stretches (~15..28 samples each, ~60..120m)
+  let segCursor = 0;
+  let segIdx = 0;
+  while (segCursor < totalSamples) {
+    const remaining = totalSamples - segCursor;
+    // Keep the opening stretch crisp-to-mossy & concise so riders quickly encounter varied aging ahead
+    const targetLen =
+      segIdx === 0
+        ? Math.min(remaining, Math.max(12, Math.floor(samplesPerSegment * 0.72)))
+        : Math.floor(15 + hash2D(segIdx * 7 + routeSeed, 913) * 14);
+    const endSample =
+      remaining <= 20 ? totalSamples : Math.min(totalSamples, segCursor + targetLen);
+
+    // Measure local environmental factors over this stretch
+    let wallSum = 0;
+    let woodSum = 0;
+    let curveSum = 0;
+    let slopeSum = 0;
+    let nearBridge = false;
+    const span = Math.max(1, endSample - segCursor);
+
+    for (let k = segCursor; k < endSample; k++) {
+      const pt = points[k];
+      wallSum += (pt.hasStoneWallLeft ? 0.5 : 0) + (pt.hasStoneWallRight ? 0.5 : 0);
+      const pL = patchTypeAt(pt.x - pt.rx * 14, pt.z - pt.rz * 14);
+      const pR = patchTypeAt(pt.x + pt.rx * 14, pt.z + pt.rz * 14);
+      if (pL === 'woodland' || pR === 'woodland') woodSum += 1;
+      curveSum += Math.min(1, Math.abs(pt.curvature) * 18);
+      slopeSum += Math.min(1, Math.abs(pt.ty) * 10);
+      const distBridge = Math.min(
+        Math.abs(k - bridgeSampleIndex),
+        totalSamples - Math.abs(k - bridgeSampleIndex)
+      );
+      if (distBridge <= 9) nearBridge = true;
+    }
+
+    const wallRatio = wallSum / span;
+    const woodRatio = woodSum / span;
+    const curveRatio = curveSum / span;
+    const slopeRatio = slopeSum / span;
+
+    // Score each candidate variant using environment + biome personality + deterministic jitter
+    const prevVariant =
+      rawAgingSegments.length > 0
+        ? rawAgingSegments[rawAgingSegments.length - 1].variant
+        : null;
+    const firstVariant = rawAgingSegments.length > 0 ? rawAgingSegments[0].variant : null;
+    const isLastSegment = endSample >= totalSamples;
+
+    const scores: Record<RoadAgingVariant, number> = {
+      fresh:
+        0.48 +
+        (1 - wallRatio) * 0.22 +
+        (1 - curveRatio) * 0.18 +
+        (routeId === 'dales' ? 0.08 : 0) +
+        hash2D(segIdx + routeSeed, 1009) * 0.62,
+      weathered:
+        0.56 +
+        (routeId === 'coastal' ? 0.18 : 0.06) +
+        hash2D(segIdx + routeSeed, 1021) * 0.64,
+      cracked:
+        0.48 +
+        curveRatio * 0.58 +
+        slopeRatio * 0.44 +
+        (routeId === 'highland' ? 0.26 : 0.06) +
+        hash2D(segIdx + routeSeed, 1033) * 0.62,
+      mossy_verge:
+        0.44 +
+        wallRatio * 0.46 +
+        woodRatio * 0.52 +
+        (nearBridge ? 0.48 : 0) +
+        (routeId === 'autumn' ? 0.28 : routeId === 'dales' ? 0.14 : 0) +
+        hash2D(segIdx + routeSeed, 1049) * 0.60,
+      faded_lane:
+        0.46 +
+        curveRatio * 0.36 +
+        (1 - woodRatio) * 0.22 +
+        (routeId === 'coastal' ? 0.30 : 0.08) +
+        hash2D(segIdx + routeSeed, 1061) * 0.62,
+      ancient_country:
+        0.40 +
+        wallRatio * 0.32 +
+        woodRatio * 0.34 +
+        curveRatio * 0.32 +
+        (nearBridge ? 0.32 : 0) +
+        (routeId === 'highland' || routeId === 'autumn' ? 0.22 : 0.1) +
+        hash2D(segIdx + routeSeed, 1087) * 0.58,
+    };
+
+    // Penalize consecutive repeats (and wrap-around repeat on last segment) so asphalt never feels monotonous
+    if (prevVariant) scores[prevVariant] -= 0.72;
+    if (isLastSegment && firstVariant) scores[firstVariant] -= 0.55;
+
+    // Seed opening visibility: start on an authentic country-lane mossy/weathered stretch and
+    // transition right down the opening straight into cracked/faded asphalt for immediate variety.
+    let chosen: RoadAgingVariant = 'weathered';
+    if (segIdx === 0) {
+      chosen = routeId === 'coastal' ? 'faded_lane' : 'mossy_verge';
+    } else if (segIdx === 1) {
+      chosen = routeId === 'autumn' ? 'ancient_country' : 'cracked';
+    } else {
+      let bestScore = -Infinity;
+      for (const v of ROAD_AGING_VARIANTS) {
+        if (scores[v] > bestScore) {
+          bestScore = scores[v];
+          chosen = v;
+        }
+      }
+    }
+
+    rawAgingSegments.push({
+      startSample: segCursor,
+      endSample,
+      variant: chosen,
+    });
+    segCursor = endSample;
+    segIdx++;
+  }
+
+  // Guarantee every route includes at least one cracked, mossy_verge, faded_lane, and fresh/ancient contrast
+  const requiredVariants: RoadAgingVariant[] = [
+    'cracked',
+    'mossy_verge',
+    'faded_lane',
+    'ancient_country',
+    'fresh',
+  ];
+  const present = new Set(rawAgingSegments.map((seg) => seg.variant));
+  let replaceSlot = 2;
+  for (const req of requiredVariants) {
+    if (!present.has(req) && rawAgingSegments.length > 4) {
+      const idx = Math.min(rawAgingSegments.length - 1, replaceSlot);
+      rawAgingSegments[idx].variant = req;
+      present.add(req);
+      replaceSlot = (replaceSlot + 2) % rawAgingSegments.length;
+    }
+  }
+
+  // Compute raw per-sample aging channels with local environmental modulation
+  const rawCrack = new Float32Array(totalSamples);
+  const rawMoss = new Float32Array(totalSamples);
+  const rawFade = new Float32Array(totalSamples);
+  const rawAge = new Float32Array(totalSamples);
+  const sampleVariant: RoadAgingVariant[] = new Array(totalSamples);
+
+  for (const seg of rawAgingSegments) {
+    const preset = ROAD_AGING_PRESETS[seg.variant];
+    for (let i = seg.startSample; i < seg.endSample; i++) {
+      const pt = points[i];
+      sampleVariant[i] = seg.variant;
+      const microNoise = fbm2D(pt.x * 0.032 + routeSeed * 1.7, pt.z * 0.032 - routeSeed * 1.1);
+      const wallBoost = (pt.hasStoneWallLeft ? 0.09 : 0) + (pt.hasStoneWallRight ? 0.09 : 0);
+      const curveStress = Math.min(0.22, Math.abs(pt.curvature) * 6.5);
+      const distBridge = Math.min(
+        Math.abs(i - bridgeSampleIndex),
+        totalSamples - Math.abs(i - bridgeSampleIndex)
+      );
+      const dampBridgeBoost = distBridge <= 8 ? (1 - distBridge / 9) * 0.24 : 0;
+      const woodAdj =
+        patchTypeAt(pt.x - pt.rx * 13, pt.z - pt.rz * 13) === 'woodland' ||
+        patchTypeAt(pt.x + pt.rx * 13, pt.z + pt.rz * 13) === 'woodland'
+          ? 0.14
+          : 0;
+
+      const jitter = (microNoise - 0.5) * 0.24;
+      rawCrack[i] = clamp01(preset.crackIntensity + curveStress + jitter * 0.85);
+      rawMoss[i] = clamp01(
+        preset.edgeMoss + wallBoost + woodAdj + dampBridgeBoost + jitter * 0.75
+      );
+      rawFade[i] = clamp01(preset.markingFade + curveStress * 0.65 + jitter * 0.8);
+      rawAge[i] = clamp01(preset.surfaceAge + jitter * 0.7);
+    }
+  }
+
+  // Circular cosine-weighted smoothing (±4 samples) so transitions between road aging
+  // variants flow organically with zero hard edges anywhere on the loop (including the wrap seam)
+  const smoothRadius = 4;
+  const weights: number[] = [];
+  let weightTotal = 0;
+  for (let off = -smoothRadius; off <= smoothRadius; off++) {
+    const w = 0.5 * (1 + Math.cos((off / (smoothRadius + 1)) * Math.PI));
+    weights.push(w);
+    weightTotal += w;
+  }
+
+  for (let i = 0; i < totalSamples; i++) {
+    let cSum = 0;
+    let mSum = 0;
+    let fSum = 0;
+    let aSum = 0;
+    for (let off = -smoothRadius; off <= smoothRadius; off++) {
+      const idx = (i + off + totalSamples) % totalSamples;
+      const w = weights[off + smoothRadius];
+      cSum += rawCrack[idx] * w;
+      mSum += rawMoss[idx] * w;
+      fSum += rawFade[idx] * w;
+      aSum += rawAge[idx] * w;
+    }
+    points[i].roadAging = {
+      variant: sampleVariant[i],
+      crackIntensity: clamp01(cSum / weightTotal),
+      edgeMoss: clamp01(mSum / weightTotal),
+      markingFade: clamp01(fSum / weightTotal),
+      surfaceAge: clamp01(aSum / weightTotal),
+    };
+  }
+
+  // Build final segment summary table for inspection, analytics, and testing
+  const roadAgingSegments: RoadAgingSegment[] = rawAgingSegments.map((seg, index) => {
+    let cSum = 0;
+    let mSum = 0;
+    let fSum = 0;
+    let aSum = 0;
+    const count = Math.max(1, seg.endSample - seg.startSample);
+    for (let i = seg.startSample; i < seg.endSample; i++) {
+      const ra = points[i].roadAging;
+      cSum += ra.crackIntensity;
+      mSum += ra.edgeMoss;
+      fSum += ra.markingFade;
+      aSum += ra.surfaceAge;
+    }
+    const startS = points[seg.startSample].s;
+    const endS = seg.endSample >= totalSamples ? totalLength : points[seg.endSample].s;
+    return {
+      index,
+      startSample: seg.startSample,
+      endSample: seg.endSample,
+      startS,
+      endS,
+      variant: seg.variant,
+      avgCrack: cSum / count,
+      avgMoss: mSum / count,
+      avgMarkingFade: fSum / count,
+      avgSurfaceAge: aSum / count,
+    };
+  });
 
   const bp = points[bridgeSampleIndex];
   const bridgeSite: BridgeSite = {
@@ -280,12 +628,19 @@ export function createTrackData(
     heading: Math.atan2(bp.tx, bp.tz),
   };
 
-  // Build 8 evenly spaced checkpoints around the loop
+  // Build 8 evenly spaced checkpoints around the loop, keeping clear of the brook bridge span
   const checkpoints: CheckpointDef[] = [];
   const cpCount = 8;
   for (let c = 0; c < cpCount; c++) {
     // First checkpoint is ~180m ahead of spawn so player hits it shortly after starting
-    const idx = Math.floor(((c + 0.55) / cpCount) * totalSamples) % totalSamples;
+    let idx = Math.floor(((c + 0.55) / cpCount) * totalSamples) % totalSamples;
+    const distToBridge = Math.min(
+      Math.abs(idx - bridgeSampleIndex),
+      totalSamples - Math.abs(idx - bridgeSampleIndex)
+    );
+    if (distToBridge <= 7) {
+      idx = (bridgeSampleIndex + 9) % totalSamples;
+    }
     const pt = points[idx];
     checkpoints.push({
       index: c,
@@ -441,6 +796,7 @@ export function createTrackData(
       hasStoneWallLeft: projT < 0.5 ? a.hasStoneWallLeft : b.hasStoneWallLeft,
       hasStoneWallRight: projT < 0.5 ? a.hasStoneWallRight : b.hasStoneWallRight,
       zoneName: projT < 0.5 ? a.zoneName : b.zoneName,
+      roadAging: lerpRoadAging(a.roadAging, b.roadAging, projT),
     };
   }
 
@@ -538,17 +894,24 @@ export function createTrackData(
       height = road.centerY * (1 - t) + natural * t;
     }
 
-    // Carve a gentle brook channel flowing perpendicular beneath the stone bridge outside the roadbed
+    // Carve a deep, wide, extended meandering brook valley passing beneath the stone bridge
+    // Extended to ±70m on both sides so water flows freely through lowered banks with zero grass cover
     const bdx = x - bridgeSite.x;
     const bdz = z - bridgeSite.z;
-    const alongRoad = Math.abs(bdx * bridgeSite.tx + bdz * bridgeSite.tz);
-    const acrossRoad = Math.abs(bdx * bridgeSite.rx + bdz * bridgeSite.rz);
-    if (alongRoad < 9.5 && acrossRoad > ROAD_HALF_WIDTH + 2.2 && acrossRoad < 42) {
-      const channelMask =
-        (1 - smoothstep(3.2, 9.5, alongRoad)) *
-        smoothstep(ROAD_HALF_WIDTH + 2.2, ROAD_HALF_WIDTH + 6.0, acrossRoad) *
-        (1 - smoothstep(28, 42, acrossRoad));
-      height -= channelMask * 1.85;
+    const signedAlong = bdx * bridgeSite.tx + bdz * bridgeSite.tz;
+    const signedAcross = bdx * bridgeSite.rx + bdz * bridgeSite.rz;
+    const acrossAbs = Math.abs(signedAcross);
+    const meander =
+      Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
+    const streamCrossDist = Math.abs(signedAlong - meander);
+
+    if (streamCrossDist < 15.5 && acrossAbs > ROAD_HALF_WIDTH + 0.65 && acrossAbs < 72) {
+      const bankProfile = 1 - smoothstep(4.6, 15.5, streamCrossDist);
+      const roadClear = smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs);
+      const outerEnd = 1 - smoothstep(54, 72, acrossAbs);
+      const channelMask = bankProfile * roadClear * outerEnd;
+      const bedTargetY = bridgeSite.y - 3.45;
+      height = height * (1 - channelMask) + Math.min(height - 2.6, bedTargetY) * channelMask;
     }
 
     return height;
@@ -652,6 +1015,7 @@ export function createTrackData(
       curvature,
       slope,
       nearRightGate,
+      roadAging: lerpRoadAging(a.roadAging, b.roadAging, t),
     };
   }
 
@@ -671,6 +1035,11 @@ export function createTrackData(
       if (remainingMeters > spanFromPrev - 10) continue;
 
       const sample = sampleTrackAtS(cp.s - remainingMeters);
+      // Do not draw roadside distance signs inside or overlapping the stone brook bridge span
+      const rawBridgeDelta = Math.abs(sample.s - bridgeSite.s);
+      const bridgeArcDist = Math.min(rawBridgeDelta, totalLength - rawBridgeDelta);
+      if (bridgeArcDist < 19.5) continue;
+
       // Prefer right-hand verge (+1), switching cleanly to left verge (-1) near right-side farm gates
       const side: 1 | -1 = sample.nearRightGate ? -1 : 1;
       const mx = sample.x + sample.rx * side * DISTANCE_MARKER_OFFSET;
@@ -708,6 +1077,7 @@ export function createTrackData(
     totalLength,
     checkpoints,
     distanceMarkers,
+    roadAgingSegments,
     bridgeSite,
     spawnPoint: {
       x: sp.x,

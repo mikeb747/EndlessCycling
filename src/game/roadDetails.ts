@@ -510,8 +510,8 @@ export function createCatEyeStudsSystem(
 
         // Bright pinpoint retro-reflective diamond core + soft radiant halo + subtle horizontal sparkle
         float core = exp(-r2 * 15.0) * 1.18;
-        float bloom = exp(-r2 * 4.0) * 0.52 * smoothstep(1.0, 0.12, sqrt(r2));
-        float streak = exp(-(p.y * p.y * 26.0 + p.x * p.x * 2.5)) * 0.34 * smoothstep(1.0, 0.08, abs(p.x));
+        float bloom = exp(-r2 * 4.0) * 0.52 * (1.0 - smoothstep(0.12, 1.0, sqrt(r2)));
+        float streak = exp(-(p.y * p.y * 26.0 + p.x * p.x * 2.5)) * 0.34 * (1.0 - smoothstep(0.08, 1.0, abs(p.x)));
 
         float intensity = (core + bloom + streak) * coneMask * rangeMask * clamp(uCatEyeGlow * 0.92, 0.0, 1.85);
         if (intensity < 0.006) discard;
@@ -693,6 +693,7 @@ export function createRoadVergeBlendSystem(
   const positions: number[] = [];
   const uvs: number[] = [];
   const sideFlags: number[] = [];
+  const vergeMossLevels: number[] = [];
   const indices: number[] = [];
 
   for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
@@ -727,6 +728,7 @@ export function createRoadVergeBlendSystem(
         positions.push(x, y, z);
         uvs.push(st.u, vLoop);
         sideFlags.push(side);
+        vergeMossLevels.push(p.roadAging.edgeMoss);
       }
     }
 
@@ -752,6 +754,7 @@ export function createRoadVergeBlendSystem(
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setAttribute('aVergeSide', new THREE.Float32BufferAttribute(sideFlags, 1));
+  geo.setAttribute('aVergeAgingMoss', new THREE.Float32BufferAttribute(vergeMossLevels, 1));
   geo.setIndex(indices);
   geo.computeVertexNormals();
 
@@ -792,7 +795,7 @@ export function createRoadVergeBlendSystem(
   });
 
   const [repA, repB, repC] = VERGE_BLEND_PRIME_REPEATS;
-  material.customProgramCacheKey = () => 'road-verge-blend-v1';
+  material.customProgramCacheKey = () => 'road-verge-blend-aging-v2';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uVergeGrassMap = vergeUniforms.uVergeGrassMap;
     shader.uniforms.uVergeDirtMap = vergeUniforms.uVergeDirtMap;
@@ -804,15 +807,18 @@ export function createRoadVergeBlendSystem(
         '#include <common>',
         `#include <common>
          attribute float aVergeSide;
+         attribute float aVergeAgingMoss;
          varying vec2 vVergeUv;
          varying vec3 vVergeWorldPos;
-         varying float vVergeSide;`
+         varying float vVergeSide;
+         varying float vVergeAgingMoss;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
          vVergeUv = uv;
-         vVergeSide = aVergeSide;`
+         vVergeSide = aVergeSide;
+         vVergeAgingMoss = aVergeAgingMoss;`
       )
       .replace(
         '#include <project_vertex>',
@@ -831,6 +837,7 @@ export function createRoadVergeBlendSystem(
          varying vec2 vVergeUv;
          varying vec3 vVergeWorldPos;
          varying float vVergeSide;
+         varying float vVergeAgingMoss;
 
          float vergeHash21(vec2 p) {
            p = fract(p * vec2(127.1, 311.7));
@@ -887,10 +894,12 @@ export function createRoadVergeBlendSystem(
          vec4 sDirt  = texture2D(uVergeDirtMap,  vec2(uDirt,  vLoop * ${repB.toFixed(1)} + sideOff * 1.7));
          vec4 sMoss  = texture2D(uVergeMossMap,  vec2(uMoss,  vLoop * ${repC.toFixed(1)} + sideOff * 2.3));
 
-         // Modulate each texture's presence irregularly along the lane so adjacent stretches look distinct
+         // Modulate each texture's presence irregularly along the lane so adjacent stretches look distinct,
+         // amplifying lush moss presence smoothly along mossy_verge & ancient_country road aging zones
+         float agingMossBoost = clamp(vVergeAgingMoss, 0.0, 1.0);
          float gWeight = (0.45 + smoothstep(0.20, 0.78, wGrassRaw) * 0.90) * sGrass.a;
-         float dWeight = (0.45 + smoothstep(0.20, 0.78, wDirtRaw) * 0.90) * sDirt.a;
-         float mWeight = (0.34 + smoothstep(0.24, 0.80, wMossRaw) * 0.82) * sMoss.a;
+         float dWeight = (0.45 + smoothstep(0.20, 0.78, wDirtRaw) * 0.90) * sDirt.a * mix(1.0, 0.74, agingMossBoost);
+         float mWeight = (0.34 + smoothstep(0.24, 0.80, wMossRaw) * 0.82) * sMoss.a * mix(0.82, 1.65, agingMossBoost);
 
          // Warped organic dirt-to-grass contour (pushes grass irregularly onto dirt & dirt onto grass)
          float uWarped = clamp(uBase + macroWarp * 0.92 + midWarp * 0.72 + fineWarp * 0.55, 0.0, 1.0);
@@ -902,9 +911,9 @@ export function createRoadVergeBlendSystem(
          // Linear-space soil-to-meadow fallback guarantees zero dark canvas-alpha fringes over the seam
          vec3 fallbackDirt = vec3(0.145, 0.082, 0.036);
          vec3 fallbackGrass = vec3(0.095, 0.245, 0.042);
-         vec3 fallbackMoss = vec3(0.115, 0.165, 0.045);
+         vec3 fallbackMoss = vec3(0.115, 0.195, 0.045);
          vec3 fallbackRgb = mix(fallbackDirt, fallbackGrass, grassDominance);
-         fallbackRgb = mix(fallbackRgb, fallbackMoss, smoothstep(0.35, 0.78, wMossRaw) * 0.35);
+         fallbackRgb = mix(fallbackRgb, fallbackMoss, clamp(smoothstep(0.32, 0.78, wMossRaw) * 0.35 + agingMossBoost * 0.34, 0.0, 0.72));
 
          float wSum = gWeight + dWeight + mWeight;
          vec3 sampledRgb = (sGrass.rgb * gWeight + sDirt.rgb * dWeight + sMoss.rgb * mWeight) / max(0.001, wSum);
