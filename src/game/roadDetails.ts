@@ -12,6 +12,10 @@ export const EDGE_LINE_LATERAL_OFFSET = 3.09;
 export const CAT_EYE_EDGE_LATERAL_OFFSET = 3.0;
 /** Effective retro-reflective range of the bike's front Light beam on cat-eye road studs (meters). */
 export const CAT_EYE_HEADLIGHT_RANGE_METERS = 72;
+/** Vertical clearance of cat-eye horizontal glow pad above road surface (clear of lens top at 0.032m). */
+export const CAT_EYE_HALO_PAD_Y = 0.042;
+/** Vertical clearance of the road-verge blend ribbon above tarmac surface (Layer 1: +8mm). */
+export const VERGE_BLEND_ROAD_CLEARANCE = 0.008;
 
 export type CatEyeRole = 'center' | 'edgeLeft' | 'edgeRight';
 
@@ -45,6 +49,7 @@ export interface CatEyeStudsSystem {
     bikeLightPos?: THREE.Vector3,
     bikeLightDir?: THREE.Vector3
   ) => void;
+  setDebugHighlight: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -296,7 +301,7 @@ function buildCatEyeHaloGeometry(): THREE.BufferGeometry {
   const cy = 0.055; // centered just above the stud lens
   const padW = 0.26;
   const padL = 0.30;
-  const padY = 0.036;
+  const padY = CAT_EYE_HALO_PAD_Y;
 
   const positions = new Float32Array([
     // Vertical oncoming glare card aligned perpendicular to lane tangent (0..3)
@@ -524,6 +529,9 @@ export function createCatEyeStudsSystem(
     transparent: true,
     depthWrite: false,
     depthTest: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
     blending: THREE.AdditiveBlending,
     side: THREE.DoubleSide,
     fog: false,
@@ -625,6 +633,20 @@ export function createCatEyeStudsSystem(
     }
   }
 
+  function setDebugHighlight(enabled: boolean) {
+    if (enabled) {
+      baseMat.emissive.setHex(0x22cc55);
+      baseMat.emissiveIntensity = 1.35;
+      lensMat.emissive.setHex(0x44ff55);
+      lensMat.emissiveIntensity = 1.65;
+    } else {
+      baseMat.emissive.setHex(0x000000);
+      baseMat.emissiveIntensity = 1.0;
+      lensMat.emissive.setHex(0x000000);
+      lensMat.emissiveIntensity = 1.0;
+    }
+  }
+
   function dispose() {
     baseGeo.dispose();
     lensGeo.dispose();
@@ -640,6 +662,7 @@ export function createCatEyeStudsSystem(
     lensMesh,
     placements,
     update,
+    setDebugHighlight,
     dispose,
   };
 }
@@ -661,6 +684,7 @@ export interface RoadVergeBlendSystem {
   mesh: THREE.Mesh;
   material: THREE.MeshStandardMaterial;
   update: (roadWetness: number) => void;
+  setDebugHighlight: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -714,15 +738,15 @@ export function createRoadVergeBlendSystem(
 
         let y: number;
         if (j === 0) {
-          y = roadY + 0.010;
+          y = roadY + VERGE_BLEND_ROAD_CLEARANCE;
         } else if (j === 1) {
-          y = Math.max(roadY + 0.014, groundY + 0.026);
+          y = Math.max(roadY + VERGE_BLEND_ROAD_CLEARANCE, groundY + 0.022);
         } else if (j === 2) {
           // Hugs the sloped embankment smoothly between raised road shoulder and flush grass verge
           const bankY = roadY * 0.30 + groundY * 0.70;
-          y = Math.max(bankY, groundY) + 0.026;
+          y = Math.max(bankY, groundY) + 0.022;
         } else {
-          y = groundY + 0.022;
+          y = groundY + 0.018;
         }
 
         positions.push(x, y, z);
@@ -781,6 +805,7 @@ export function createRoadVergeBlendSystem(
     uVergeDirtMap: { value: textures.vergeBlendDirtMap },
     uVergeMossMap: { value: textures.vergeBlendMossMap },
     uVergeWetness: { value: 0.0 },
+    uVergeDebugHighlight: { value: 0.0 },
   };
 
   const material = new THREE.MeshStandardMaterial({
@@ -790,17 +815,18 @@ export function createRoadVergeBlendSystem(
     roughness: 0.92,
     metalness: 0.0,
     polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -2,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
   });
 
   const [repA, repB, repC] = VERGE_BLEND_PRIME_REPEATS;
-  material.customProgramCacheKey = () => 'road-verge-blend-aging-v2';
+  material.customProgramCacheKey = () => 'road-verge-blend-aging-v3';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uVergeGrassMap = vergeUniforms.uVergeGrassMap;
     shader.uniforms.uVergeDirtMap = vergeUniforms.uVergeDirtMap;
     shader.uniforms.uVergeMossMap = vergeUniforms.uVergeMossMap;
     shader.uniforms.uVergeWetness = vergeUniforms.uVergeWetness;
+    shader.uniforms.uVergeDebugHighlight = vergeUniforms.uVergeDebugHighlight;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -834,6 +860,7 @@ export function createRoadVergeBlendSystem(
          uniform sampler2D uVergeDirtMap;
          uniform sampler2D uVergeMossMap;
          uniform float uVergeWetness;
+         uniform float uVergeDebugHighlight;
          varying vec2 vVergeUv;
          varying vec3 vVergeWorldPos;
          varying float vVergeSide;
@@ -933,10 +960,15 @@ export function createRoadVergeBlendSystem(
          float organicCoverage = clamp((gWeight * 0.68 + dWeight * 0.68 + mWeight * 0.52) * 0.92, 0.0, 0.95);
          float edgeFeather = smoothstep(0.0, 0.19, uBase) * (1.0 - smoothstep(0.75, 1.0, uBase));
          float combinedAlpha = clamp(max(organicCoverage, seamMask * 0.96), 0.0, 0.98) * edgeFeather;
-         if (combinedAlpha < 0.015) discard;
+         if (combinedAlpha < 0.015 && uVergeDebugHighlight < 0.5) discard;
 
-         diffuseColor.rgb = blendedRgb;
-         diffuseColor.a = combinedAlpha;`
+         if (uVergeDebugHighlight > 0.5) {
+           diffuseColor.rgb = mix(blendedRgb, vec3(0.0, 0.90, 1.0), 0.88);
+           diffuseColor.a = max(combinedAlpha, 0.72 * edgeFeather);
+         } else {
+           diffuseColor.rgb = blendedRgb;
+           diffuseColor.a = combinedAlpha;
+         }`
       )
       .replace(
         '#include <roughnessmap_fragment>',
@@ -956,6 +988,11 @@ export function createRoadVergeBlendSystem(
     material,
     update: (roadWetness: number) => {
       vergeUniforms.uVergeWetness.value = THREE.MathUtils.clamp(roadWetness, 0, 1);
+    },
+    setDebugHighlight: (enabled: boolean) => {
+      vergeUniforms.uVergeDebugHighlight.value = enabled ? 1.0 : 0.0;
+      material.emissive.setHex(enabled ? 0x00cce6 : 0x000000);
+      material.emissiveIntensity = enabled ? 0.85 : 1.0;
     },
     dispose: () => {
       geo.dispose();

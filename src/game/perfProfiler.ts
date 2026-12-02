@@ -129,6 +129,30 @@ export interface PerfFeatureCostResult {
   trianglesSaved: number;
 }
 
+export interface FlickerLayerAuditItem {
+  id: string;
+  label: string;
+  elevationMm: number;
+  gapFromPrevMm: number | null;
+  polygonOffset: string;
+  renderOrder: number;
+  highlightHex: string | null;
+  status: 'ok' | 'warn';
+}
+
+export interface FlickerAuditReport {
+  cameraNear: number;
+  cameraFar: number;
+  depthRatio: number;
+  minClearanceMm: number;
+  allLayersClear: boolean;
+  highlightEnabled: boolean;
+  shadowSpanMeters: number;
+  shadowTexelCm: number;
+  shadowSoftness: number;
+  layers: FlickerLayerAuditItem[];
+}
+
 export interface PerfSnapshot {
   avgFps: number;
   onePercentLowFps: number;
@@ -136,11 +160,97 @@ export interface PerfSnapshot {
   cpu: PerfCpuTimings;
   renderer: PerfRendererStats;
   toggles: PerfFeatureToggles;
+  flickerAudit: FlickerAuditReport;
   benchmarkRunning: boolean;
   benchmarkProgress: number;
   benchmarkStepLabel: string | null;
   benchmarkResults: PerfFeatureCostResult[];
   benchmarkBaselineMs: number | null;
+}
+
+export interface FlickerAuditLayerInput {
+  id: string;
+  label: string;
+  elevationMeters: number;
+  polygonOffset: string;
+  renderOrder: number;
+  highlightHex: string | null;
+}
+
+export const MIN_SAFE_LAYER_GAP_MM = 6;
+
+/**
+ * Pure deterministic audit of the vertical road-overlay stack and camera depth precision.
+ * Flags any adjacent layer pair separated by less than MIN_SAFE_LAYER_GAP_MM (6 mm) as 'warn'.
+ */
+export function buildFlickerAuditReport(params: {
+  cameraNear: number;
+  cameraFar: number;
+  highlightEnabled: boolean;
+  shadowSpanMeters: number;
+  shadowMapSize: number;
+  shadowSoftness: number;
+  layers: readonly FlickerAuditLayerInput[];
+}): FlickerAuditReport {
+  const sorted = [...params.layers].sort((a, b) => a.elevationMeters - b.elevationMeters);
+  let minClearanceMm = Number.POSITIVE_INFINITY;
+  let allLayersClear = true;
+
+  const audited: FlickerLayerAuditItem[] = sorted.map((layer, idx) => {
+    const elevationMm = Math.round(layer.elevationMeters * 1000);
+    if (idx === 0) {
+      return {
+        id: layer.id,
+        label: layer.label,
+        elevationMm,
+        gapFromPrevMm: null,
+        polygonOffset: layer.polygonOffset,
+        renderOrder: layer.renderOrder,
+        highlightHex: layer.highlightHex,
+        status: 'ok',
+      };
+    }
+    const prevMm = Math.round(sorted[idx - 1].elevationMeters * 1000);
+    const gapFromPrevMm = elevationMm - prevMm;
+    if (gapFromPrevMm < minClearanceMm) {
+      minClearanceMm = gapFromPrevMm;
+    }
+    const status: 'ok' | 'warn' = gapFromPrevMm >= MIN_SAFE_LAYER_GAP_MM ? 'ok' : 'warn';
+    if (status === 'warn') {
+      allLayersClear = false;
+    }
+    return {
+      id: layer.id,
+      label: layer.label,
+      elevationMm,
+      gapFromPrevMm,
+      polygonOffset: layer.polygonOffset,
+      renderOrder: layer.renderOrder,
+      highlightHex: layer.highlightHex,
+      status,
+    };
+  });
+
+  if (!Number.isFinite(minClearanceMm)) {
+    minClearanceMm = 0;
+  }
+
+  const safeNear = Math.max(0.01, params.cameraNear);
+  const safeMap = Math.max(256, params.shadowMapSize);
+  const shadowTexelCm = Number((((params.shadowSpanMeters * 2) / safeMap) * 100).toFixed(2));
+
+  return {
+    cameraNear: Number(safeNear.toFixed(2)),
+    cameraFar: Math.round(params.cameraFar),
+    depthRatio: Math.round(params.cameraFar / safeNear),
+    minClearanceMm,
+    allLayersClear,
+    highlightEnabled: params.highlightEnabled,
+    shadowSpanMeters: params.shadowSpanMeters,
+    shadowTexelCm,
+    shadowSoftness: Math.round(params.shadowSoftness),
+    layers: audited,
+  };
 }
 
 /**

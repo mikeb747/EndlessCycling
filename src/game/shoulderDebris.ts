@@ -34,12 +34,16 @@ export interface RoadsideShoulderDebrisSystem {
     stones: number;
     twigs: number;
   };
+  setDebugHighlight: (enabled: boolean) => void;
   dispose: () => void;
 }
 
 /** Shoulder band hugs the outer road shoulder & verge, never cluttering the main riding lane. */
 export const SHOULDER_MIN_LATERAL = ROAD_HALF_WIDTH - 0.92; // 3.48m from center
 export const SHOULDER_MAX_LATERAL = ROAD_HALF_WIDTH + 0.72; // 5.12m from center
+/** Vertical clearance of 3D shoulder debris above tarmac surface (Layer 3: +22mm, clear of verge +8mm & leaf decals +14mm). */
+export const SHOULDER_DEBRIS_ROAD_CLEARANCE = 0.022;
+export const SHOULDER_DEBRIS_OFFROAD_CLEARANCE = 0.026;
 
 const AUTUMN_LEAF_PALETTE = [
   0xa94a22, // Deep russet
@@ -113,8 +117,8 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const z = cz + nrz * lateralOffset;
           const surfaceY =
             latMag <= ROAD_HALF_WIDTH + 0.05
-              ? cy + ROAD_SURFACE_OFFSET + 0.014
-              : track.groundHeightAt(x, z) + 0.02;
+              ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+              : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
           const size = 0.075 + hash2D(sSeed, 4133) * 0.085;
           leaves.push({
@@ -161,8 +165,8 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const z = cz + nrz * lateralOffset;
           const baseY =
             latMag <= ROAD_HALF_WIDTH + 0.04
-              ? cy + ROAD_SURFACE_OFFSET + 0.012
-              : track.groundHeightAt(x, z) + 0.016;
+              ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+              : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
           const baseScale = 0.65 + hash2D(sSeed, 4241) * 0.95;
           stones.push({
@@ -205,8 +209,8 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
         const z = cz + nrz * lateralOffset;
         const baseY =
           latMag <= ROAD_HALF_WIDTH + 0.04
-            ? cy + ROAD_SURFACE_OFFSET + 0.015
-            : track.groundHeightAt(x, z) + 0.022;
+            ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+            : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
         const lengthScale = 0.72 + hash2D(sSeed, 4349) * 0.88;
         const thickScale = 0.78 + hash2D(sSeed, 4357) * 0.55;
@@ -363,6 +367,16 @@ export function createRoadsideShoulderDebrisSystem(
       leaves: debris.leaves.length,
       stones: debris.stones.length,
       twigs: debris.twigs.length,
+    },
+    setDebugHighlight: (enabled: boolean) => {
+      const emissiveHex = enabled ? 0xffdd00 : 0x000000;
+      const intensity = enabled ? 1.3 : 1.0;
+      leafMat.emissive.setHex(emissiveHex);
+      leafMat.emissiveIntensity = intensity;
+      stoneMat.emissive.setHex(emissiveHex);
+      stoneMat.emissiveIntensity = intensity;
+      twigMat.emissive.setHex(emissiveHex);
+      twigMat.emissiveIntensity = intensity;
     },
     dispose: () => {
       leafGeo.dispose();

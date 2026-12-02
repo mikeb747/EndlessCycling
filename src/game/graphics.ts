@@ -36,6 +36,10 @@ export const MIN_BLOOM_INTENSITY = 0;
 export const MAX_BLOOM_INTENSITY = 100;
 export const DEFAULT_BLOOM_INTENSITY = 0;
 
+export const MIN_SHADOW_SOFTNESS = 0;
+export const MAX_SHADOW_SOFTNESS = 100;
+export const DEFAULT_SHADOW_SOFTNESS = 60;
+
 export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   fov: DEFAULT_FOV,
   riderModel: DEFAULT_RIDER_MODEL,
@@ -43,6 +47,7 @@ export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   motionBlur: true,
   motionBlurIntensity: DEFAULT_MOTION_BLUR_INTENSITY,
   bloomIntensity: DEFAULT_BLOOM_INTENSITY,
+  shadowSoftness: DEFAULT_SHADOW_SOFTNESS,
   particles: true,
   fpsOverlay: true,
   uncappedFps: true,
@@ -79,6 +84,13 @@ export function clampBloomIntensity(value: number): number {
   );
 }
 
+export function clampShadowSoftness(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SHADOW_SOFTNESS;
+  return Math.round(
+    Math.max(MIN_SHADOW_SOFTNESS, Math.min(MAX_SHADOW_SOFTNESS, value))
+  );
+}
+
 export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSettings {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_ADVANCED_GRAPHICS };
@@ -97,6 +109,10 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
       typeof obj.bloomIntensity === 'number'
         ? clampBloomIntensity(obj.bloomIntensity)
         : DEFAULT_BLOOM_INTENSITY,
+    shadowSoftness:
+      typeof obj.shadowSoftness === 'number'
+        ? clampShadowSoftness(obj.shadowSoftness)
+        : DEFAULT_SHADOW_SOFTNESS,
     particles: typeof obj.particles === 'boolean' ? obj.particles : true,
     fpsOverlay: typeof obj.fpsOverlay === 'boolean' ? obj.fpsOverlay : true,
     uncappedFps: typeof obj.uncappedFps === 'boolean' ? obj.uncappedFps : true,

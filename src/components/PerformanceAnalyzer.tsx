@@ -10,6 +10,7 @@ interface PerformanceAnalyzerProps {
   onToggleFeature: (key: PerfFeatureKey, enabled: boolean) => void;
   onResetFeatures: () => void;
   onRunBenchmark: () => void;
+  onToggleFlickerDebug: (enabled: boolean) => void;
   onClose: () => void;
 }
 
@@ -24,6 +25,7 @@ export const PerformanceAnalyzer: React.FC<PerformanceAnalyzerProps> = ({
   onToggleFeature,
   onResetFeatures,
   onRunBenchmark,
+  onToggleFlickerDebug,
   onClose,
 }) => {
   const cpuRows = snapshot
@@ -46,7 +48,7 @@ export const PerformanceAnalyzer: React.FC<PerformanceAnalyzerProps> = ({
     <aside
       data-testid="performance-analyzer"
       aria-label="Performance Analyzer"
-      className="fixed top-4 right-4 z-40 w-[min(370px,calc(100vw-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl bg-[rgba(17,27,21,0.94)] backdrop-blur-md border border-[rgba(246,243,232,0.2)] shadow-[0_18px_48px_rgba(0,0,0,0.58)] text-[#f6f3e8] p-4 select-none"
+      className="fixed top-4 right-4 z-40 w-[min(370px,calc(100vw-2rem))] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl bg-[rgba(17,27,21,0.96)] border border-[rgba(246,243,232,0.2)] shadow-[0_18px_48px_rgba(0,0,0,0.58)] text-[#f6f3e8] p-4 select-none"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 pb-3 border-b border-[rgba(246,243,232,0.12)]">
@@ -241,6 +243,104 @@ export const PerformanceAnalyzer: React.FC<PerformanceAnalyzerProps> = ({
                 ))}
               </div>
             )}
+          </div>
+
+          {/* 2b. Z-Fight & Flicker Inspector */}
+          <div
+            data-testid="flicker-inspector"
+            className="rounded-xl bg-[#111b15] border border-[rgba(246,243,232,0.1)] p-3 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#d6e2d9]">
+                  Z-Fight &amp; Flicker Diagnostics
+                </div>
+                <div className="text-[10px] text-[#8ca092] font-mono-num">
+                  Near {snapshot.flickerAudit.cameraNear.toFixed(2)}m / Far {snapshot.flickerAudit.cameraFar}m ·
+                  Min gap {snapshot.flickerAudit.minClearanceMm}mm
+                </div>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider shrink-0 ${
+                  snapshot.flickerAudit.allLayersClear
+                    ? 'bg-[rgba(126,226,136,0.18)] text-[#7ee288]'
+                    : 'bg-[rgba(240,122,106,0.22)] text-[#f07a6a]'
+                }`}
+              >
+                {snapshot.flickerAudit.allLayersClear ? 'PASS' : 'WARN'}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-[rgba(246,243,232,0.04)] px-2.5 py-1.5 text-[10px] text-[#b7c5ba] font-mono-num">
+              <span>
+                Shadow ±{snapshot.flickerAudit.shadowSpanMeters}m ({snapshot.flickerAudit.shadowTexelCm.toFixed(2)}cm/texel)
+              </span>
+              <span>Softness {snapshot.flickerAudit.shadowSoftness}%</span>
+            </div>
+
+            <button
+              type="button"
+              data-testid="toggle-flicker-highlight"
+              aria-pressed={snapshot.flickerAudit.highlightEnabled}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleFlickerDebug(!snapshot.flickerAudit.highlightEnabled);
+              }}
+              className={`w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left border transition-colors cursor-pointer ${
+                snapshot.flickerAudit.highlightEnabled
+                  ? 'bg-[rgba(0,229,255,0.14)] border-[rgba(0,229,255,0.45)] text-[#f6f3e8]'
+                  : 'bg-[rgba(246,243,232,0.05)] border-[rgba(246,243,232,0.14)] hover:bg-[rgba(246,243,232,0.09)] text-[#d6e2d9]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-semibold">Highlight Coplanar Layers</div>
+                <div className="text-[10px] text-[#9db0a2]">
+                  Tints verge, leaf decals, debris &amp; cat-eyes
+                </div>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider shrink-0 ${
+                  snapshot.flickerAudit.highlightEnabled
+                    ? 'bg-[#00e5ff] text-[#0d1c1e]'
+                    : 'bg-[rgba(246,243,232,0.12)] text-[#c7d4ca]'
+                }`}
+              >
+                {snapshot.flickerAudit.highlightEnabled ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <div className="space-y-1">
+              <div className="grid grid-cols-[1fr_52px_48px_36px] gap-1.5 px-1 text-[9px] font-semibold uppercase tracking-wider text-[#8ca092]">
+                <span>Road Layer</span>
+                <span className="text-right">Height</span>
+                <span className="text-right">Offset</span>
+                <span className="text-right">Check</span>
+              </div>
+              {snapshot.flickerAudit.layers.map((layer) => (
+                <div
+                  key={layer.id}
+                  className="grid grid-cols-[1fr_52px_48px_36px] items-center gap-1.5 rounded-lg bg-[rgba(246,243,232,0.03)] px-1.5 py-1 text-[10px] font-mono-num"
+                >
+                  <span className="flex items-center gap-1.5 font-sans text-[11px] text-[#e6eee8] truncate">
+                    <span
+                      className="inline-block w-2 h-2 rounded-sm shrink-0 border border-[rgba(246,243,232,0.25)]"
+                      style={{ backgroundColor: layer.highlightHex ?? '#525b56' }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{layer.label}</span>
+                  </span>
+                  <span className="text-right text-[#d6e2d9]">+{layer.elevationMm}mm</span>
+                  <span className="text-right text-[#9db0a2]">{layer.polygonOffset}</span>
+                  <span
+                    className={`text-right font-bold ${
+                      layer.status === 'ok' ? 'text-[#7ee288]' : 'text-[#f07a6a]'
+                    }`}
+                  >
+                    {layer.status === 'ok' ? 'OK' : 'WARN'}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* 3. Live CPU Subsystem Breakdown */}

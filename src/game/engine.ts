@@ -22,7 +22,7 @@ import {
   createDistanceFogUniforms,
   syncDistanceFogUniforms,
 } from './distanceFog';
-import { createWorldFloraSystem } from './flora';
+import { createWorldFloraSystem, TARMAC_DECAL_ROAD_CLEARANCE } from './flora';
 import {
   buildExportFilename,
   buildSanitizedExportRoot,
@@ -43,6 +43,7 @@ import {
 } from './peloton';
 import { createPelotonMeshSystem } from './pelotonMesh';
 import {
+  buildFlickerAuditReport,
   computeFeatureCostRanking,
   createDefaultPerfToggles,
   PERF_FEATURES,
@@ -55,11 +56,19 @@ import {
 } from './perfProfiler';
 import { computeTitleAutopilotInput, createInitialVehicleState, stepVehicle } from './physics';
 import { computeBikeSwayAndCameraShake } from './rideFeel';
+import { CAT_EYE_HALO_PAD_Y, VERGE_BLEND_ROAD_CLEARANCE } from './roadDetails';
+import {
+  computeShadowSoftnessParams,
+  computeSnappedShadowRig,
+  getShadowFrustumSpan,
+  type SnappedShadowRig,
+} from './shadowUtils';
+import { SHOULDER_DEBRIS_ROAD_CLEARANCE } from './shoulderDebris';
 import { createSkyAndWeatherSystem } from './skyAndWeather';
 import { createSunFlareSystem } from './sunFlare';
 import { createProceduralTextures } from './textures';
 import { createTireSpraySystem } from './tireSpray';
-import { computeRoadSurfaceLift, type TrackData } from './track';
+import { computeRoadSurfaceLift, ROAD_SURFACE_OFFSET, type TrackData } from './track';
 import type {
   AdvancedGraphicsSettings,
   CameraMode,
@@ -93,6 +102,7 @@ export interface DrivingGameEngine {
   setPerfFeatureToggle: (key: PerfFeatureKey, enabled: boolean) => void;
   resetPerfFeatureToggles: () => void;
   runPerfBenchmark: () => void;
+  setFlickerDebugEnabled: (enabled: boolean) => void;
   exportGlb: (target: ExportTargetId) => Promise<{ filename: string; byteLength: number }>;
   dispose: () => void;
 }
@@ -163,15 +173,17 @@ export function createDrivingGameEngine(
   scene.environmentIntensity = 0.4;
   pmremGenerator.dispose();
 
-  // 3. Camera
+  // 3. Camera (0.22m near plane doubles 24-bit depth precision across the valley while clearing handlebars)
+  const CAMERA_NEAR_PLANE = 0.22;
+  const CAMERA_FAR_PLANE = 1300;
   const camera = new THREE.PerspectiveCamera(
     64,
     (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
-    0.1,
-    1300
+    CAMERA_NEAR_PLANE,
+    CAMERA_FAR_PLANE
   );
 
-  // 4. Lighting Rig (Warm Sun Key + Cool Hemisphere Fill, crisp tight shadow frustum)
+  // 4. Lighting Rig (Warm Sun Key + Cool Hemisphere Fill, forward-biased texel-snapped shadow frustum)
   const hemiLight = new THREE.HemisphereLight(0x8fd6ff, 0x5c8a3a, 0.8);
   scene.add(hemiLight);
 
@@ -182,17 +194,23 @@ export function createDrivingGameEngine(
   sunLight.shadow.mapSize.height = currentGraphics.shadowMapSize;
   sunLight.shadow.camera.near = 6;
   sunLight.shadow.camera.far = 200;
+  let activeShadowSpan = getShadowFrustumSpan(currentGraphics.quality);
   function applyShadowFrustum(quality: GraphicsQuality) {
-    const shadowSpan = quality === 'high' ? 38 : 32;
-    sunLight.shadow.camera.left = -shadowSpan;
-    sunLight.shadow.camera.right = shadowSpan;
-    sunLight.shadow.camera.top = shadowSpan;
-    sunLight.shadow.camera.bottom = -shadowSpan;
+    activeShadowSpan = getShadowFrustumSpan(quality);
+    sunLight.shadow.camera.left = -activeShadowSpan;
+    sunLight.shadow.camera.right = activeShadowSpan;
+    sunLight.shadow.camera.top = activeShadowSpan;
+    sunLight.shadow.camera.bottom = -activeShadowSpan;
     sunLight.shadow.camera.updateProjectionMatrix();
   }
+  function applyShadowSoftness(softness: number) {
+    const params = computeShadowSoftnessParams(softness);
+    sunLight.shadow.radius = params.radius;
+    sunLight.shadow.normalBias = params.normalBias;
+    sunLight.shadow.bias = params.bias;
+  }
   applyShadowFrustum(currentGraphics.quality);
-  sunLight.shadow.bias = -0.0004;
-  sunLight.shadow.normalBias = 0.035;
+  applyShadowSoftness(advancedGraphics.shadowSoftness);
   scene.add(sunLight, sunLight.target);
 
   // Subtle moonlight fill when sun sets
@@ -316,6 +334,7 @@ export function createDrivingGameEngine(
 
   // 5c. Performance Analyzer & Live Feature Isolator State
   let perfOpen = false;
+  let flickerDebugEnabled = false;
   let perfToggles: PerfFeatureToggles = createDefaultPerfToggles();
   const perfTracker = new PerfRollingTracker();
   let perfEmitAccum = 0;
@@ -368,6 +387,8 @@ export function createDrivingGameEngine(
     tireSpray.setEnabled(particlesOn);
     vehicleRig.setRiderModel(advancedGraphics.riderModel);
     vehicleRig.setBikeModel(advancedGraphics.bikeModel);
+    worldFlora.setFlickerDebugEnabled(flickerDebugEnabled);
+    applyShadowSoftness(advancedGraphics.shadowSoftness);
 
     const prevShadows = renderer.shadowMap.enabled;
     const nextShadows = currentGraphics.shadowsEnabled && perfToggles.shadows && !isSoftwareGl;
@@ -427,6 +448,56 @@ export function createDrivingGameEngine(
         cloudLod: skyWeather.getCloudLodTelemetry(),
       },
       toggles: { ...perfToggles },
+      flickerAudit: buildFlickerAuditReport({
+        cameraNear: camera.near,
+        cameraFar: camera.far,
+        highlightEnabled: flickerDebugEnabled,
+        shadowSpanMeters: activeShadowSpan,
+        shadowMapSize: currentGraphics.shadowMapSize,
+        shadowSoftness: advancedGraphics.shadowSoftness,
+        layers: [
+          {
+            id: 'road',
+            label: 'Road Tarmac',
+            elevationMeters: ROAD_SURFACE_OFFSET,
+            polygonOffset: '0',
+            renderOrder: 0,
+            highlightHex: null,
+          },
+          {
+            id: 'verge',
+            label: 'Verge Blend',
+            elevationMeters: ROAD_SURFACE_OFFSET + VERGE_BLEND_ROAD_CLEARANCE,
+            polygonOffset: '-1, -1',
+            renderOrder: 1,
+            highlightHex: '#00e5ff',
+          },
+          {
+            id: 'decals',
+            label: 'Leaf Decals',
+            elevationMeters: ROAD_SURFACE_OFFSET + TARMAC_DECAL_ROAD_CLEARANCE,
+            polygonOffset: '-2, -2',
+            renderOrder: 2,
+            highlightHex: '#ff33cc',
+          },
+          {
+            id: 'debris',
+            label: '3D Debris',
+            elevationMeters: ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE,
+            polygonOffset: '0',
+            renderOrder: 0,
+            highlightHex: '#ffdd00',
+          },
+          {
+            id: 'cateye',
+            label: 'Cat-Eye Halo',
+            elevationMeters: ROAD_SURFACE_OFFSET + CAT_EYE_HALO_PAD_Y,
+            polygonOffset: '-2, -2',
+            renderOrder: 4,
+            highlightHex: '#44ff55',
+          },
+        ],
+      }),
       benchmarkRunning: benchmark.running,
       benchmarkProgress: progress,
       benchmarkStepLabel: stepLabel,
@@ -709,6 +780,19 @@ export function createDrivingGameEngine(
     upZ: 0,
   };
 
+  const _shadowFwdXZ = { x: 0, z: 1 };
+  const _shadowRig: SnappedShadowRig = {
+    targetX: 0,
+    targetY: 0,
+    targetZ: 0,
+    lightX: 0,
+    lightY: 0,
+    lightZ: 0,
+    texelU: 0,
+    texelV: 0,
+    texelSizeMeters: 0,
+  };
+
   let cameraInitialized = false;
   let lastTimeMs = performance.now();
   let elapsedSeconds = 0;
@@ -717,8 +801,8 @@ export function createDrivingGameEngine(
   let fpsFrames = 0;
   let fpsWindowStartMs = lastTimeMs;
   let forceShadowRefresh = true;
-  let lastShadowSnapX = Number.NaN;
-  let lastShadowSnapZ = Number.NaN;
+  let lastShadowTexelU = Number.NaN;
+  let lastShadowTexelV = Number.NaN;
   let lastShadowCarX = Number.NaN;
   let lastShadowCarZ = Number.NaN;
   let lastShadowSunX = Number.NaN;
@@ -979,48 +1063,6 @@ export function createDrivingGameEngine(
 
     sunLight.color.setRGB(atmo.sunColor.r, atmo.sunColor.g, atmo.sunColor.b);
     sunLight.intensity = atmo.sunIntensity;
-    // Snap shadow frustum anchor to a 0.5m world grid to eliminate shadow texel swimming
-    // and avoid redundant shadow-map passes when stationary
-    const shadowSnapX = Math.round(_carPos.x * 2) * 0.5;
-    const shadowSnapY = Math.round(_carPos.y * 2) * 0.5;
-    const shadowSnapZ = Math.round(_carPos.z * 2) * 0.5;
-    sunLight.position.set(
-      shadowSnapX + atmo.sunDirection.x * 110,
-      shadowSnapY + Math.max(12, atmo.sunDirection.y * 110),
-      shadowSnapZ + atmo.sunDirection.z * 110
-    );
-    sunLight.target.position.set(shadowSnapX, shadowSnapY, shadowSnapZ);
-    sunLight.target.updateMatrixWorld();
-
-    if (renderer.shadowMap.enabled) {
-      const movedCell = shadowSnapX !== lastShadowSnapX || shadowSnapZ !== lastShadowSnapZ;
-      const sunMoved =
-        Math.abs(atmo.sunDirection.x - lastShadowSunX) > 0.002 ||
-        Math.abs(atmo.sunDirection.y - lastShadowSunY) > 0.002;
-      if (forceShadowRefresh || movedCell || sunMoved) {
-        renderer.shadowMap.needsUpdate = true;
-        forceShadowRefresh = false;
-        lastShadowSnapX = shadowSnapX;
-        lastShadowSnapZ = shadowSnapZ;
-        lastShadowCarX = _carPos.x;
-        lastShadowCarZ = _carPos.z;
-        lastShadowSunX = atmo.sunDirection.x;
-        lastShadowSunY = atmo.sunDirection.y;
-        shadowMoveFrameCounter = 0;
-      } else if ((phase === 'playing' || phase === 'title') && Math.abs(vehicleState.speed) > 0.05) {
-        shadowMoveFrameCounter++;
-        const dx = _carPos.x - lastShadowCarX;
-        const dz = _carPos.z - lastShadowCarZ;
-        const movedDistSq = dx * dx + dz * dz;
-        // Adaptive 30 Hz + 0.15 m movement-threshold shadow refresh:
-        // halves shadow pass frequency during cruising and skips redundant passes at slow roll
-        if (movedDistSq >= 0.0225 && shadowMoveFrameCounter % 2 === 0) {
-          renderer.shadowMap.needsUpdate = true;
-          lastShadowCarX = _carPos.x;
-          lastShadowCarZ = _carPos.z;
-        }
-      }
-    }
 
     moonLight.intensity = atmo.moonIntensity;
     moonLight.position.set(
@@ -1198,6 +1240,60 @@ export function createDrivingGameEngine(
     camera.getWorldDirection(_camWorldForward);
     _camWorldUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
     vehicleRig.getFrontLightWorldRay(_bikeLightPos, _bikeLightDir);
+
+    // Light-space texel-snapped directional shadow rig shifted 12m ahead along active camera view
+    _shadowFwdXZ.x = _camWorldForward.x;
+    _shadowFwdXZ.z = _camWorldForward.z;
+    computeSnappedShadowRig(
+      _carPos,
+      _shadowFwdXZ,
+      atmo.sunDirection,
+      activeShadowSpan,
+      currentGraphics.shadowMapSize,
+      _shadowRig
+    );
+    sunLight.position.set(
+      _shadowRig.lightX,
+      Math.max(_shadowRig.targetY + 12, _shadowRig.lightY),
+      _shadowRig.lightZ
+    );
+    sunLight.target.position.set(_shadowRig.targetX, _shadowRig.targetY, _shadowRig.targetZ);
+    sunLight.target.updateMatrixWorld();
+
+    if (renderer.shadowMap.enabled) {
+      const movedTexel =
+        _shadowRig.texelU !== lastShadowTexelU || _shadowRig.texelV !== lastShadowTexelV;
+      const sunMoved =
+        Math.abs(atmo.sunDirection.x - lastShadowSunX) > 0.002 ||
+        Math.abs(atmo.sunDirection.y - lastShadowSunY) > 0.002;
+      if (forceShadowRefresh || sunMoved) {
+        renderer.shadowMap.needsUpdate = true;
+        forceShadowRefresh = false;
+        lastShadowTexelU = _shadowRig.texelU;
+        lastShadowTexelV = _shadowRig.texelV;
+        lastShadowCarX = _carPos.x;
+        lastShadowCarZ = _carPos.z;
+        lastShadowSunX = atmo.sunDirection.x;
+        lastShadowSunY = atmo.sunDirection.y;
+        shadowMoveFrameCounter = 0;
+      } else if (movedTexel || ((phase === 'playing' || phase === 'title') && Math.abs(vehicleState.speed) > 0.05)) {
+        shadowMoveFrameCounter++;
+        const dx = _carPos.x - lastShadowCarX;
+        const dz = _carPos.z - lastShadowCarZ;
+        const movedDistSq = dx * dx + dz * dz;
+        // Refresh immediately on large texel jumps (>= 8 texels) or adaptively at 30 Hz / 0.15m movement
+        const texelJump =
+          Math.abs(_shadowRig.texelU - lastShadowTexelU) >= 8 ||
+          Math.abs(_shadowRig.texelV - lastShadowTexelV) >= 8;
+        if (texelJump || (movedDistSq >= 0.0225 && shadowMoveFrameCounter % 2 === 0)) {
+          renderer.shadowMap.needsUpdate = true;
+          lastShadowTexelU = _shadowRig.texelU;
+          lastShadowTexelV = _shadowRig.texelV;
+          lastShadowCarX = _carPos.x;
+          lastShadowCarZ = _carPos.z;
+        }
+      }
+    }
 
     if (measurePerf) {
       const now = performance.now();
@@ -1535,14 +1631,19 @@ export function createDrivingGameEngine(
     setAdvancedGraphics: (nextAdvanced: AdvancedGraphicsSettings) => {
       const prevRiderModel = advancedGraphics.riderModel;
       const prevBikeModel = advancedGraphics.bikeModel;
+      const prevShadowSoftness = advancedGraphics.shadowSoftness;
       advancedGraphics = normalizeAdvancedGraphics(nextAdvanced);
       if (
         prevRiderModel !== advancedGraphics.riderModel ||
-        prevBikeModel !== advancedGraphics.bikeModel
+        prevBikeModel !== advancedGraphics.bikeModel ||
+        prevShadowSoftness !== advancedGraphics.shadowSoftness
       ) {
         forceShadowRefresh = true;
       }
       applyPerfTogglesToScene();
+      if (perfOpen) {
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
+      }
     },
     setCameraMode: (mode: CameraMode) => {
       if (cameraMode !== mode) {
@@ -1599,10 +1700,23 @@ export function createDrivingGameEngine(
       if (open) {
         perfEmitAccum = 0;
         callbacks.onPerfUpdate?.(buildPerfSnapshot());
-      } else if (benchmark.running) {
-        benchmark.running = false;
-        perfToggles = { ...benchmark.savedToggles };
-        applyPerfTogglesToScene();
+      } else {
+        if (flickerDebugEnabled) {
+          flickerDebugEnabled = false;
+          worldFlora.setFlickerDebugEnabled(false);
+        }
+        if (benchmark.running) {
+          benchmark.running = false;
+          perfToggles = { ...benchmark.savedToggles };
+          applyPerfTogglesToScene();
+        }
+      }
+    },
+    setFlickerDebugEnabled: (enabled: boolean) => {
+      flickerDebugEnabled = enabled;
+      worldFlora.setFlickerDebugEnabled(enabled);
+      if (perfOpen) {
+        callbacks.onPerfUpdate?.(buildPerfSnapshot());
       }
     },
     setPerfFeatureToggle: (key: PerfFeatureKey, enabled: boolean) => {

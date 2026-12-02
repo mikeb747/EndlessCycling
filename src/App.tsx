@@ -427,6 +427,10 @@ export default function App() {
     engineRef.current?.runPerfBenchmark();
   }, []);
 
+  const handleToggleFlickerDebug = useCallback((enabled: boolean) => {
+    engineRef.current?.setFlickerDebugEnabled(enabled);
+  }, []);
+
   const handleExportGlb = useCallback(async (target: ExportTargetId) => {
     if (!engineRef.current) return null;
     return engineRef.current.exportGlb(target);
@@ -585,6 +589,7 @@ export default function App() {
           onToggleFeature={handleTogglePerfFeature}
           onResetFeatures={handleResetPerfFeatures}
           onRunBenchmark={handleRunPerfBenchmark}
+          onToggleFlickerDebug={handleToggleFlickerDebug}
           onClose={() => handleTogglePerfAnalyzer(false)}
         />
       )}

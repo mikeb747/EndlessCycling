@@ -4,6 +4,7 @@ import {
   clampBloomIntensity,
   clampFov,
   clampMotionBlurIntensity,
+  clampShadowSoftness,
   computeCameraTargetFov,
   DEFAULT_BIKE_MODEL,
   DEFAULT_BLOOM_INTENSITY,
@@ -11,6 +12,7 @@ import {
   DEFAULT_GRAPHICS_QUALITY,
   DEFAULT_MOTION_BLUR_INTENSITY,
   DEFAULT_RIDER_MODEL,
+  DEFAULT_SHADOW_SOFTNESS,
   getDefaultRiderModelForQuality,
   getGraphicsConfig,
   isBikeModel,
@@ -19,9 +21,11 @@ import {
   MAX_BLOOM_INTENSITY,
   MAX_FOV,
   MAX_MOTION_BLUR_INTENSITY,
+  MAX_SHADOW_SOFTNESS,
   MIN_BLOOM_INTENSITY,
   MIN_FOV,
   MIN_MOTION_BLUR_INTENSITY,
+  MIN_SHADOW_SOFTNESS,
   normalizeAdvancedGraphics,
 } from './graphics';
 import { computeRoadSurfaceLift, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET } from './track';
@@ -212,4 +216,17 @@ test('uncappedFps defaults to true and Showcase/Free Orbit cameras use stable in
   const orbitIdle = computeCameraTargetFov(DEFAULT_FOV, 'orbit', 'playing', 0);
   const orbitFast = computeCameraTargetFov(DEFAULT_FOV, 'orbit', 'playing', 1);
   assert.equal(orbitIdle, orbitFast);
+});
+
+test('shadowSoftness clamps cleanly and normalizes legacy and custom settings', () => {
+  assert.equal(clampShadowSoftness(-25), MIN_SHADOW_SOFTNESS);
+  assert.equal(clampShadowSoftness(140), MAX_SHADOW_SOFTNESS);
+  assert.equal(clampShadowSoftness(Number.NaN), DEFAULT_SHADOW_SOFTNESS);
+  assert.equal(clampShadowSoftness(44.7), 45);
+
+  const legacy = normalizeAdvancedGraphics({ fov: 72 });
+  assert.equal(legacy.shadowSoftness, DEFAULT_SHADOW_SOFTNESS);
+
+  const custom = normalizeAdvancedGraphics({ shadowSoftness: 85 });
+  assert.equal(custom.shadowSoftness, 85);
 });

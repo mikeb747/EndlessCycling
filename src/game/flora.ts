@@ -26,8 +26,14 @@ import type { AmbientTreeAnchor } from './ambientAudioModel';
 import { attachDistanceTextureLod } from './textureLod';
 import { computeProceduralWindState } from './rideFeel';
 import { createCatEyeStudsSystem, createRoadVergeBlendSystem } from './roadDetails';
-import { createRoadsideShoulderDebrisSystem } from './shoulderDebris';
+import {
+  createRoadsideShoulderDebrisSystem,
+  type RoadsideShoulderDebrisSystem,
+} from './shoulderDebris';
 import type { AtmosphereState, GraphicsConfig, RouteId, WeatherMode } from './types';
+
+/** Vertical clearance of High-preset tarmac leaf decals above road surface (Layer 2: +14mm). */
+export const TARMAC_DECAL_ROAD_CLEARANCE = 0.014;
 
 export type WorldFloraFeatureLayer =
   | 'terrain'
@@ -46,6 +52,7 @@ export interface WorldFloraSystem {
   getPuddleState: () => PuddleSimulationState;
   setParticlesEnabled: (enabled: boolean) => void;
   setFeatureVisibility: (layer: WorldFloraFeatureLayer, visible: boolean) => void;
+  setFlickerDebugEnabled: (enabled: boolean) => void;
   update: (
     elapsed: number,
     windStrength: number,
@@ -2822,6 +2829,8 @@ export function createWorldFloraSystem(
   }
 
   // 8. High-graphics occasional fallen leaf & road-shoulder debris patches on tarmac
+  let tarmacDebrisMat: THREE.MeshStandardMaterial | null = null;
+  let shoulderDebrisSystem: RoadsideShoulderDebrisSystem | null = null;
   if (isHighQuality) {
     const debrisGeo = new THREE.PlaneGeometry(1.9, 1.45);
     debrisGeo.rotateX(-Math.PI / 2);
@@ -2837,6 +2846,7 @@ export function createWorldFloraSystem(
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
+    tarmacDebrisMat = debrisMat;
     disposables.push(debrisGeo, debrisMat);
 
     const debrisMatrices: THREE.Matrix4[] = [];
@@ -2894,7 +2904,7 @@ export function createWorldFloraSystem(
 
         const dx = cx + rx * lat;
         const dz = cz + rz * lat;
-        const dy = cy + 0.098;
+        const dy = cy + ROAD_SURFACE_OFFSET + TARMAC_DECAL_ROAD_CLEARANCE;
 
         // Align decal plane cleanly with the sloped road surface to avoid any clipping or floating
         patchFwd.set(pB.x - pA.x, pB.y - pA.y, pB.z - pA.z).normalize();
@@ -2923,6 +2933,7 @@ export function createWorldFloraSystem(
       const debrisInst = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisMatrices.length);
       debrisInst.receiveShadow = true;
       debrisInst.castShadow = false;
+      debrisInst.renderOrder = 2;
       for (let i = 0; i < debrisMatrices.length; i++) {
         debrisInst.setMatrixAt(i, debrisMatrices[i]);
         debrisInst.setColorAt(i, debrisTints[i]);
@@ -2935,6 +2946,7 @@ export function createWorldFloraSystem(
 
     // 8b. High-graphics procedural non-collidable 3D shoulder scattering (autumn leaves, small stones & twigs)
     const shoulderDebris = createRoadsideShoulderDebrisSystem(track, graphics.shadowsEnabled);
+    shoulderDebrisSystem = shoulderDebris;
     roadDetailsGroup.add(shoulderDebris.group);
     disposables.push(shoulderDebris);
   }
@@ -3338,6 +3350,23 @@ export function createWorldFloraSystem(
     }
   }
 
+  function setFlickerDebugEnabled(enabled: boolean) {
+    roadVergeBlend.setDebugHighlight(enabled);
+    catEyeStuds.setDebugHighlight(enabled);
+    shoulderDebrisSystem?.setDebugHighlight(enabled);
+    if (tarmacDebrisMat) {
+      if (enabled) {
+        tarmacDebrisMat.color.setHex(0xff66dd);
+        tarmacDebrisMat.emissive.setHex(0xff33cc);
+        tarmacDebrisMat.emissiveIntensity = 1.45;
+      } else {
+        tarmacDebrisMat.color.setHex(0xffffff);
+        tarmacDebrisMat.emissive.setHex(0x000000);
+        tarmacDebrisMat.emissiveIntensity = 1.0;
+      }
+    }
+  }
+
   return {
     group,
     roadMaterial,
@@ -3348,6 +3377,7 @@ export function createWorldFloraSystem(
     getPuddleState: () => puddleState,
     setParticlesEnabled,
     setFeatureVisibility,
+    setFlickerDebugEnabled,
     update,
     dispose: () => {
       disposables.forEach((d) => d.dispose());

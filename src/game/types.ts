@@ -44,6 +44,8 @@ export interface AdvancedGraphicsSettings {
   motionBlurIntensity: number;
   /** Dynamic HDR bloom post-processing intensity percentage (0..100, default 0 = Off) */
   bloomIntensity: number;
+  /** Directional shadow edge softness percentage (0..100, default 60) */
+  shadowSoftness: number;
   /** Whether procedural wind particles (leaves, twigs, debris, sun-motes) are enabled */
   particles: boolean;
   /** Whether the real-time FPS counter overlay is displayed (default true) */

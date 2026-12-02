@@ -3,12 +3,15 @@ import {
   DEFAULT_BLOOM_INTENSITY,
   DEFAULT_FOV,
   DEFAULT_MOTION_BLUR_INTENSITY,
+  DEFAULT_SHADOW_SOFTNESS,
   MAX_BLOOM_INTENSITY,
   MAX_FOV,
   MAX_MOTION_BLUR_INTENSITY,
+  MAX_SHADOW_SOFTNESS,
   MIN_BLOOM_INTENSITY,
   MIN_FOV,
   MIN_MOTION_BLUR_INTENSITY,
+  MIN_SHADOW_SOFTNESS,
 } from '../game/graphics';
 import type { AdvancedGraphicsSettings } from '../game/types';
 
@@ -303,6 +306,53 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
           <span>Off (Default)</span>
           <span>Subtle</span>
           <span>Soft Glow</span>
+        </div>
+      </div>
+
+      {/* Shadow Edge Softness Slider */}
+      <div className={`${gapClass} border-t border-[rgba(246,243,232,0.12)] flex flex-col gap-1`}>
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor={`${idPrefix}-shadow-softness-slider`}
+            className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca]"
+          >
+            Shadow Softness
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="font-mono-num text-xs font-semibold text-[#e9b44c]">
+              {advancedGraphics.shadowSoftness}%
+            </span>
+            {advancedGraphics.shadowSoftness !== DEFAULT_SHADOW_SOFTNESS && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onChangeAdvancedGraphics({ shadowSoftness: DEFAULT_SHADOW_SOFTNESS });
+                }}
+                className="text-[10px] font-semibold text-[#b7c5ba] hover:text-[#f6f3e8] underline underline-offset-2 cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+        <input
+          id={`${idPrefix}-shadow-softness-slider`}
+          type="range"
+          min={MIN_SHADOW_SOFTNESS}
+          max={MAX_SHADOW_SOFTNESS}
+          step={5}
+          value={advancedGraphics.shadowSoftness}
+          onChange={(e) =>
+            onChangeAdvancedGraphics({ shadowSoftness: Number(e.target.value) })
+          }
+          className="dales-fov-slider w-full"
+          aria-label="Shadow edge softness percentage"
+        />
+        <div className="flex justify-between text-[10px] text-[#9eb0a3] font-mono-num">
+          <span>0% Crisp</span>
+          <span>{DEFAULT_SHADOW_SOFTNESS}% Default</span>
+          <span>100% Soft</span>
         </div>
       </div>
 
