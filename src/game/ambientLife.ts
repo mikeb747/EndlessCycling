@@ -802,6 +802,7 @@ export function createAmbientLifeSystem(
   // =========================================================================
   const bs = track.bridgeSite;
   const bridgeGroup = new THREE.Group();
+  bridgeGroup.name = 'StoneBrookBridge';
   bridgeGroup.position.set(bs.x, bs.y, bs.z);
   bridgeGroup.rotation.y = bs.heading;
 
@@ -837,7 +838,36 @@ export function createAmbientLifeSystem(
   const endPierGeo = new THREE.BoxGeometry(1.06, 4.15, 1.06);
   const spandrelWingGeo = new THREE.BoxGeometry(0.82, 2.85, 6.45);
   const spandrelCrownGeo = new THREE.BoxGeometry(0.82, 0.92, 3.2);
-  const deckSoffitGeo = new THREE.BoxGeometry(parapetOffset * 2 + 0.65, 0.56, parapetLen - 0.3);
+  const deckSoffitThickness = 0.44;
+  const deckSoffitGeo = new THREE.BoxGeometry(
+    parapetOffset * 2 + 0.65,
+    deckSoffitThickness,
+    parapetLen - 0.3,
+    4,
+    1,
+    18
+  );
+  // Conform every soffit vertex strictly beneath the sloped/humpback road ribbon and verges so
+  // stone bricks can never poke up across the tarmac or shoulders on any biome or approach grade.
+  const cosH = Math.cos(bs.heading);
+  const sinH = Math.sin(bs.heading);
+  const soffitPos = deckSoffitGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < soffitPos.count; i++) {
+    const vx = soffitPos.getX(i);
+    const vy = soffitPos.getY(i);
+    const vz = soffitPos.getZ(i);
+    const wx = bs.x + vx * cosH + vz * sinH;
+    const wz = bs.z - vx * sinH + vz * cosH;
+    const sampleY = track.sampleTrackAtS(bs.s + vz).y;
+    const queryY = track.queryRoad(wx, wz).centerY;
+    const topRelY = Math.min(sampleY, queryY) - bs.y - 0.16;
+    soffitPos.setY(i, vy > 0 ? topRelY : topRelY - deckSoffitThickness);
+  }
+  soffitPos.needsUpdate = true;
+  deckSoffitGeo.computeVertexNormals();
+  deckSoffitGeo.computeBoundingBox();
+  deckSoffitGeo.computeBoundingSphere();
+
   const archCulvertGeo = new THREE.CylinderGeometry(
     archRadius,
     archRadius,
@@ -866,9 +896,10 @@ export function createAmbientLifeSystem(
     archRingGeo
   );
 
-  // Solid stone deck underside beneath the humpback tarmac (top at +0.08m, safely below +0.18m road surface)
+  // Solid stone deck underside hugging the sloped road ribbon (strictly >= 22cm below tarmac top)
   const deckSoffit = new THREE.Mesh(deckSoffitGeo, bridgeStoneMat);
-  deckSoffit.position.set(0, -0.2, 0);
+  deckSoffit.name = 'BridgeDeckSoffit';
+  deckSoffit.position.set(0, 0, 0);
   deckSoffit.receiveShadow = graphics.shadowsEnabled;
   bridgeGroup.add(deckSoffit);
 

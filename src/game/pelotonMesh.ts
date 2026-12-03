@@ -356,6 +356,28 @@ export function createPelotonMeshSystem(
   }
   group.add(slipstreamGroup);
 
+  // Subtle inter-rider slipstream ribbons connecting drafting teammates in a 60 km/h paceline
+  const pacelineStreakGeo = new THREE.PlaneGeometry(0.085, 1.15);
+  pacelineStreakGeo.rotateX(-Math.PI / 2);
+  const pacelineStreakMat = new THREE.MeshBasicMaterial({
+    color: 0xe6f7ff,
+    transparent: true,
+    opacity: 0.3,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  disposables.push(pacelineStreakGeo, pacelineStreakMat);
+
+  const maxPacelineStreaks = Math.max(6, initialRiders.length * 2);
+  const pacelineStreaks: THREE.Mesh[] = [];
+  for (let i = 0; i < maxPacelineStreaks; i++) {
+    const m = new THREE.Mesh(pacelineStreakGeo, pacelineStreakMat);
+    m.visible = false;
+    group.add(m);
+    pacelineStreaks.push(m);
+  }
+
   // Pre-allocated scratch helpers (zero GC inside update!)
   const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
@@ -388,9 +410,45 @@ export function createPelotonMeshSystem(
         applyLegPose(inst.leftThigh, inst.leftCalf, r.crankAngle);
         applyLegPose(inst.rightThigh, inst.rightCalf, r.crankAngle + Math.PI);
 
-        // Subtle torso cadence rhythm
-        inst.torsoGroup.rotation.z = Math.sin(r.crankAngle) * 0.035;
-        inst.torsoGroup.rotation.x = 0.72 + Math.cos(r.crankAngle * 2) * 0.015;
+        // Subtle torso cadence rhythm + deeper aero tuck for high-speed drafting paceline riders
+        const baseTorsoPitch = r.isDrafting ? 0.88 : r.pacelineGroup ? 0.82 : 0.72;
+        inst.torsoGroup.rotation.z = Math.sin(r.crankAngle) * (r.pacelineGroup ? 0.024 : 0.035);
+        inst.torsoGroup.rotation.x = baseTorsoPitch + Math.cos(r.crankAngle * 2) * 0.014;
+      }
+
+      // Animate subtle airflow streaks between drafting paceline teammates (zero GC)
+      let pStreakCursor = 0;
+      for (let i = 0; i < count; i++) {
+        const r = riders[i];
+        if (!r.isDrafting || r.draftingTargetIndex < 0 || r.draftingTargetIndex >= count) continue;
+        const ahead = riders[r.draftingTargetIndex];
+        const dx = r.x - ahead.x;
+        const dy = r.y - ahead.y;
+        const dz = r.z - ahead.z;
+        const fwdX = Math.sin(ahead.heading);
+        const fwdZ = Math.cos(ahead.heading);
+        const rightX = -fwdZ;
+        const rightZ = fwdX;
+
+        for (let lane = 0; lane < 2; lane++) {
+          if (pStreakCursor >= pacelineStreaks.length) break;
+          const m = pacelineStreaks[pStreakCursor++];
+          const sideSign = lane === 0 ? -1 : 1;
+          const progress = (elapsed * 3.1 + i * 0.27 + lane * 0.5) % 1;
+          const frac = 0.18 + progress * 0.66;
+          m.visible = true;
+          m.position.set(
+            ahead.x + dx * frac + rightX * (sideSign * 0.26),
+            ahead.y + dy * frac + 0.86 + Math.sin(elapsed * 9 + i + lane) * 0.03,
+            ahead.z + dz * frac + rightZ * (sideSign * 0.26)
+          );
+          m.rotation.set(0, ahead.heading, 0);
+          const pulse = Math.sin(progress * Math.PI);
+          m.scale.set(0.8 + pulse * 0.3, 1, 0.55 + pulse * 0.65);
+        }
+      }
+      for (let i = pStreakCursor; i < pacelineStreaks.length; i++) {
+        pacelineStreaks[i].visible = false;
       }
 
       // Sync 3D slipstream airflow ribbons between drafted rider and player

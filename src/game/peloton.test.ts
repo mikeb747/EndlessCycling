@@ -4,6 +4,10 @@ import {
   buildPelotonMiniDots,
   computeDraftingState,
   createInitialPeloton,
+  PACELINE_GROUP_ID,
+  PACELINE_SPACING_METERS,
+  PACELINE_SPEED_KMH,
+  PACELINE_SPEED_MS,
   PELOTON_ROSTER,
   resolvePelotonPlayerSeparation,
   stepPeloton,
@@ -19,7 +23,7 @@ test('peloton spawns all riders cleanly ahead and around every biome loop', () =
   for (const r of riders) {
     const q = track.queryRoad(r.x, r.z);
     assert.equal(q.onRoad, true, `${r.name} should spawn on tarmac`);
-    assert.ok(r.speed > 8 && r.speed < 16);
+    assert.ok(r.speed > 8 && r.speed <= 18, `unexpected spawn speed ${r.speed} for ${r.name}`);
   }
 });
 
@@ -104,4 +108,75 @@ test('soft player-AI separation prevents overlapping an AI cyclist', () => {
   const separated = resolvePelotonPlayerSeparation(overlapping, riders);
   const distAfter = Math.hypot(separated.x - lead.x, separated.z - lead.z);
   assert.ok(distAfter > Math.hypot(0.15, 0.1), 'player should be nudged cleanly away');
+});
+
+test('4-cyclist paceline rides single-file at 60 km/h drafting each other continuously', () => {
+  const track = createTrackData('dales');
+  const player = createInitialVehicleState(track);
+  let riders = createInitialPeloton(track);
+
+  const initialTrain = riders.filter((r) => r.pacelineGroup === PACELINE_GROUP_ID);
+  assert.equal(initialTrain.length, 4, 'expected exactly 4 riders in the 60 km/h drafting paceline');
+  assert.ok(Math.abs(PACELINE_SPEED_MS * 3.6 - PACELINE_SPEED_KMH) < 1e-6);
+
+  // Simulate 10 full seconds (600 steps at 60 Hz) around curves & slopes
+  for (let step = 0; step < 600; step++) {
+    riders = stepPeloton(riders, track, 1 / 60, player);
+  }
+
+  const train = riders
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ r }) => r.pacelineGroup === PACELINE_GROUP_ID)
+    .sort((a, b) => a.r.pacelineSlot - b.r.pacelineSlot);
+
+  assert.equal(train.length, 4);
+  assert.equal(train[0].r.isDrafting, false, 'lead rider breaks the wind');
+
+  for (let k = 0; k < train.length; k++) {
+    const { r } = train[k];
+    const kmh = r.speed * 3.6;
+    assert.ok(
+      kmh >= 56 && kmh <= 62,
+      `${r.name} should hold ~60 km/h pace, got ${kmh.toFixed(1)} km/h`
+    );
+    assert.equal(track.queryRoad(r.x, r.z).onRoad, true, `${r.name} must remain on tarmac`);
+
+    if (k > 0) {
+      const ahead = train[k - 1];
+      let ds = (ahead.r.s - r.s) % track.totalLength;
+      if (ds > track.totalLength * 0.5) ds -= track.totalLength;
+      if (ds < -track.totalLength * 0.5) ds += track.totalLength;
+
+      assert.ok(
+        Math.abs(ds - PACELINE_SPACING_METERS) < 0.45,
+        `${r.name} gap behind ${ahead.r.name} should stay near ${PACELINE_SPACING_METERS}m, got ${ds.toFixed(2)}m`
+      );
+      assert.ok(
+        Math.abs(ahead.r.lateralOffset - r.lateralOffset) < 0.25,
+        `${r.name} should stay aligned single-file behind ${ahead.r.name}`
+      );
+      assert.equal(r.isDrafting, true, `${r.name} should actively draft ${ahead.r.name}`);
+      assert.equal(r.draftingTargetIndex, ahead.idx);
+    }
+  }
+
+  // Player tucked 4.5m behind the 4th rider in the 60 km/h train gets a strong slipstream
+  const tail = train[3].r;
+  const fwdX = Math.sin(tail.heading);
+  const fwdZ = Math.cos(tail.heading);
+  const draftBehindTrain = computeDraftingState(
+    {
+      x: tail.x - fwdX * 4.5,
+      z: tail.z - fwdZ * 4.5,
+      heading: tail.heading,
+      speed: PACELINE_SPEED_MS,
+      onRoad: true,
+    },
+    riders
+  );
+  assert.ok(
+    draftBehindTrain.draftStrength > 0.7,
+    `expected strong draft behind 60 km/h train tail, got ${draftBehindTrain.draftStrength}`
+  );
+  assert.equal(draftBehindTrain.targetRiderId, tail.id);
 });

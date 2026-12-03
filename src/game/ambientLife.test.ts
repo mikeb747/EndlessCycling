@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { createTrackData, WALL_OFFSET } from './track';
+import { createTrackData, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET, WALL_OFFSET } from './track';
 import { computeAtmosphere } from './atmosphere';
 import { getGraphicsConfig } from './graphics';
 import { createAmbientLifeSystem, getCoastalLighthousePlacement } from './ambientLife';
@@ -259,6 +259,48 @@ test('ambientLife attaches Dales plane only on dales and Coastal lighthouse only
   assert.equal(coastalAmbient.group.getObjectByName('dales-overhead-plane'), undefined);
   coastalAmbient.update(1.0, 0.016, sunnyAtmo, 'clear', coastalTrack.spawnPoint);
   coastalAmbient.dispose();
+
+  textures.dispose();
+});
+
+test('stone brook bridge geometry never crosses or pokes above the road tarmac on every biome route', () => {
+  const textures = makeDummyTextures();
+  const graphics = getGraphicsConfig('high');
+  const v = new THREE.Vector3();
+
+  for (const routeId of ['dales', 'coastal', 'highland', 'autumn'] as const) {
+    const track = createTrackData(routeId);
+    const ambient = createAmbientLifeSystem(track, textures, graphics);
+    ambient.group.updateMatrixWorld(true);
+
+    const bridge = ambient.group.getObjectByName('StoneBrookBridge');
+    assert.ok(bridge, `expected StoneBrookBridge group on ${routeId}`);
+    const soffit = bridge.getObjectByName('BridgeDeckSoffit') as THREE.Mesh | undefined;
+    assert.ok(soffit && soffit.isMesh, `expected BridgeDeckSoffit mesh on ${routeId}`);
+
+    let checkedMeshes = 0;
+    bridge.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      checkedMeshes++;
+      const isSoffit = mesh.name === 'BridgeDeckSoffit';
+      const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+        const rq = track.queryRoad(v.x, v.z);
+        if (isSoffit || rq.distance <= ROAD_HALF_WIDTH) {
+          const roadTopY = rq.centerY + ROAD_SURFACE_OFFSET;
+          assert.ok(
+            v.y <= roadTopY - 0.25,
+            `${routeId} bridge mesh "${mesh.name || 'unnamed'}" vertex ${i} at dist=${rq.distance.toFixed(2)}m (y=${v.y.toFixed(3)}) must sit >= 0.25m below road top (${roadTopY.toFixed(3)})`
+          );
+        }
+      }
+    });
+    assert.ok(checkedMeshes >= 10, `expected full stone bridge mesh set on ${routeId}, got ${checkedMeshes}`);
+
+    ambient.dispose();
+  }
 
   textures.dispose();
 });
