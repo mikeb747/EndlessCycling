@@ -80,10 +80,11 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
 
   const pts = track.points;
   const totalPts = pts.length;
+  const limitPts = track.isClosedLoop ? totalPts : totalPts - 1;
 
-  for (let i = 0; i < totalPts; i += 2) {
+  for (let i = 0; i < limitPts; i += 2) {
     const p = pts[i];
-    const pNext = pts[(i + 1) % totalPts];
+    const pNext = pts[track.isClosedLoop ? (i + 1) % totalPts : Math.min(totalPts - 1, i + 1)];
 
     for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
       const side = sideIdx === 0 ? -1 : 1;
@@ -106,6 +107,7 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const cz = THREE.MathUtils.lerp(p.z, pNext.z, frac);
           const rx = THREE.MathUtils.lerp(p.rx, pNext.rx, frac);
           const rz = THREE.MathUtils.lerp(p.rz, pNext.rz, frac);
+          const bankAngle = THREE.MathUtils.lerp(p.bankAngle, pNext.bankAngle, frac);
           const rLen = Math.hypot(rx, rz) || 1;
           const nrx = rx / rLen;
           const nrz = rz / rLen;
@@ -115,9 +117,10 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const lateralOffset = side * latMag;
           const x = cx + nrx * lateralOffset;
           const z = cz + nrz * lateralOffset;
+          const bankLift = bankAngle !== 0 ? -lateralOffset * Math.tan(bankAngle) : 0;
           const surfaceY =
             latMag <= ROAD_HALF_WIDTH + 0.05
-              ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+              ? cy + bankLift + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
               : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
           const size = 0.075 + hash2D(sSeed, 4133) * 0.085;
@@ -152,6 +155,7 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const cz = THREE.MathUtils.lerp(p.z, pNext.z, frac);
           const rx = THREE.MathUtils.lerp(p.rx, pNext.rx, frac);
           const rz = THREE.MathUtils.lerp(p.rz, pNext.rz, frac);
+          const bankAngle = THREE.MathUtils.lerp(p.bankAngle, pNext.bankAngle, frac);
           const rLen = Math.hypot(rx, rz) || 1;
           const nrx = rx / rLen;
           const nrz = rz / rLen;
@@ -163,9 +167,10 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
           const lateralOffset = side * latMag;
           const x = cx + nrx * lateralOffset;
           const z = cz + nrz * lateralOffset;
+          const bankLift = bankAngle !== 0 ? -lateralOffset * Math.tan(bankAngle) : 0;
           const baseY =
             latMag <= ROAD_HALF_WIDTH + 0.04
-              ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+              ? cy + bankLift + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
               : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
           const baseScale = 0.65 + hash2D(sSeed, 4241) * 0.95;
@@ -196,6 +201,7 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
         const cz = THREE.MathUtils.lerp(p.z, pNext.z, frac);
         const rx = THREE.MathUtils.lerp(p.rx, pNext.rx, frac);
         const rz = THREE.MathUtils.lerp(p.rz, pNext.rz, frac);
+        const bankAngle = THREE.MathUtils.lerp(p.bankAngle, pNext.bankAngle, frac);
         const rLen = Math.hypot(rx, rz) || 1;
         const nrx = rx / rLen;
         const nrz = rz / rLen;
@@ -207,9 +213,10 @@ export function generateRoadsideShoulderDebris(track: TrackData): RoadsideShould
         const lateralOffset = side * latMag;
         const x = cx + nrx * lateralOffset;
         const z = cz + nrz * lateralOffset;
+        const bankLift = bankAngle !== 0 ? -lateralOffset * Math.tan(bankAngle) : 0;
         const baseY =
           latMag <= ROAD_HALF_WIDTH + 0.04
-            ? cy + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
+            ? cy + bankLift + ROAD_SURFACE_OFFSET + SHOULDER_DEBRIS_ROAD_CLEARANCE
             : track.groundHeightAt(x, z) + SHOULDER_DEBRIS_OFFROAD_CLEARANCE;
 
         const lengthScale = 0.72 + hash2D(sSeed, 4349) * 0.88;

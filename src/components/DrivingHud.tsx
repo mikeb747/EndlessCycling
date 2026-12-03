@@ -108,14 +108,16 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       my: offsetZ + (z - track.bounds.minZ) * scale,
     });
 
+    const ptsForMap = track.points.filter(
+      (_, idx) => idx % 4 === 0 || idx === track.points.length - 1
+    );
     const d =
-      track.points
-        .filter((_, idx) => idx % 4 === 0)
+      ptsForMap
         .map((p, idx) => {
           const { mx, my } = toMap(p.x, p.z);
           return `${idx === 0 ? 'M' : 'L'} ${mx.toFixed(1)} ${my.toFixed(1)}`;
         })
-        .join(' ') + ' Z';
+        .join(' ') + (track.isClosedLoop ? ' Z' : '');
 
     const checkpoints = track.checkpoints.map((cp) => toMap(cp.x, cp.z));
     return { size, d, checkpoints, toMap };
@@ -169,13 +171,39 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
 
           {/* Unboxed metadata line with typographic separators (no static pills) */}
           <div className="mt-2 flex items-center justify-center gap-2 text-xs text-[#ced8cf] whitespace-nowrap">
-            <span className="font-mono-num">Lap {hud.lap}</span>
+            <span className="font-mono-num">
+              {track.isClosedLoop ? `Lap ${hud.lap}` : `Ascent ${hud.lap}`}
+            </span>
             <span aria-hidden="true" className="text-[#7e9183]">·</span>
             <span className="font-mono-num">{formatLapClock(hud.lapTime)}</span>
             <span aria-hidden="true" className="text-[#7e9183]">·</span>
             <span data-testid="distance-value" className="font-mono-num">
               {hud.distanceKm.toFixed(1)} km
             </span>
+            {!track.isClosedLoop && typeof hud.gradePercent === 'number' && (
+              <>
+                <span aria-hidden="true" className="text-[#7e9183]">·</span>
+                <span
+                  data-testid="grade-value"
+                  className="font-mono-num font-semibold text-[#ff9b54]"
+                >
+                  {hud.gradePercent.toFixed(0)}% Grade
+                </span>
+              </>
+            )}
+            {!track.isClosedLoop &&
+              typeof hud.bankAngleDeg === 'number' &&
+              Math.abs(hud.bankAngleDeg) >= 2 && (
+                <>
+                  <span aria-hidden="true" className="text-[#7e9183]">·</span>
+                  <span
+                    data-testid="bank-value"
+                    className="font-mono-num font-semibold text-[#38d3ff]"
+                  >
+                    {Math.abs(hud.bankAngleDeg)}° Bank
+                  </span>
+                </>
+              )}
             <span aria-hidden="true" className="text-[#7e9183]">·</span>
             <span className="text-[#e9b44c] font-medium">{hud.zoneName}</span>
           </div>
@@ -425,6 +453,14 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
               );
             })}
             <g transform={`translate(${playerMapPos.mx.toFixed(1)}, ${playerMapPos.my.toFixed(1)}) rotate(${playerArrowDeg.toFixed(1)})`}>
+              {!track.isClosedLoop && (
+                <polygon
+                  points="0,0 -21.6,-23.6 0,-32 21.6,-23.6"
+                  fill="rgba(79,195,255,0.2)"
+                  stroke="rgba(79,195,255,0.55)"
+                  strokeWidth="0.9"
+                />
+              )}
               <polygon points="0,-6.5 4.8,5.5 0,2.8 -4.8,5.5" fill="#4fc3ff" stroke="#101a14" strokeWidth="1.3" />
             </g>
           </svg>

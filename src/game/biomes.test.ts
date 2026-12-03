@@ -13,12 +13,13 @@ import { computeAtmosphere } from './atmosphere';
 import { computeDistanceFogParams } from './distanceFog';
 import { generateSheepPlacements, getCoastalLighthousePlacement } from './ambientLife';
 
-test('all 4 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
-  assert.deepEqual(ROUTE_IDS, ['dales', 'coastal', 'highland', 'autumn']);
+test('all 5 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
+  assert.deepEqual(ROUTE_IDS, ['dales', 'coastal', 'highland', 'autumn', 'procedural']);
   assert.equal(DEFAULT_ROUTE_ID, 'dales');
   assert.equal(isRouteId('coastal'), true);
   assert.equal(isRouteId('highland'), true);
   assert.equal(isRouteId('autumn'), true);
+  assert.equal(isRouteId('procedural'), true);
   assert.equal(isRouteId('desert'), false);
 
   const peaks: Record<string, number> = {};

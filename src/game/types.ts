@@ -6,7 +6,7 @@ export type CameraMode = 'cockpit' | 'hood' | 'chase' | 'showcase' | 'orbit';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
-export type RouteId = 'dales' | 'coastal' | 'highland' | 'autumn';
+export type RouteId = 'dales' | 'coastal' | 'highland' | 'autumn' | 'procedural';
 
 export type RiderModelType = 'classic' | 'detailed';
 
@@ -117,6 +117,10 @@ export interface TrackPoint {
   rz: number; // unit right vector z
   s: number; // cumulative arc length (m)
   curvature: number; // signed horizontal curvature
+  /** Signed road superelevation banking angle in radians (+ = banked for right turn, - = banked for left turn) */
+  bankAngle: number;
+  /** Longitudinal grade dy / ds_horiz (e.g. 0.25 = 25% climb) */
+  slope: number;
   hasStoneWallLeft: boolean;
   hasStoneWallRight: boolean;
   hasFarmGateRight: boolean;
@@ -174,6 +178,10 @@ export interface RoadQueryResult {
   lateralOffset: number;
   distance: number;
   onRoad: boolean;
+  /** Signed superelevation banking angle in radians at queried road section */
+  bankAngle: number;
+  /** Longitudinal grade dy / ds_horiz at queried road section */
+  slope: number;
   hasStoneWallLeft: boolean;
   hasStoneWallRight: boolean;
   zoneName: string;
@@ -257,6 +265,10 @@ export interface HudSnapshot {
   draftTargetName: string | null;
   /** Compact world positions of AI peloton riders for the minimap */
   pelotonDots: PelotonMiniDot[];
+  /** Current road longitudinal grade percentage (e.g. 25.0 for a 25% climb) */
+  gradePercent?: number;
+  /** Current road superelevation banking angle in degrees */
+  bankAngleDeg?: number;
 }
 
 export interface RgbColor {

@@ -68,7 +68,13 @@ import { createSkyAndWeatherSystem } from './skyAndWeather';
 import { createSunFlareSystem } from './sunFlare';
 import { createProceduralTextures } from './textures';
 import { createTireSpraySystem } from './tireSpray';
-import { computeRoadSurfaceLift, ROAD_SURFACE_OFFSET, type TrackData } from './track';
+import {
+  computeRoadSurfaceLift,
+  isPointInRiderForwardFov,
+  PROCEDURAL_FORWARD_FOV_DEG,
+  ROAD_SURFACE_OFFSET,
+  type TrackData,
+} from './track';
 import type {
   AdvancedGraphicsSettings,
   CameraMode,
@@ -848,6 +854,22 @@ export function createDrivingGameEngine(
   }
 
   function computeHudSnapshot(lightActive: boolean): HudSnapshot {
+    const road = activeTrack.queryRoad(vehicleState.x, vehicleState.z);
+    const allDots = buildPelotonMiniDots(pelotonRiders);
+    const pelotonDots =
+      activeTrack.routeId === 'procedural'
+        ? allDots.filter((d) =>
+            isPointInRiderForwardFov(
+              vehicleState.x,
+              vehicleState.z,
+              vehicleState.heading,
+              d.x,
+              d.z,
+              PROCEDURAL_FORWARD_FOV_DEG,
+              1.8
+            )
+          )
+        : allDots;
     return {
       speedKmh: Math.round(Math.abs(vehicleState.speed) * 3.6),
       gear: vehicleState.gear,
@@ -868,7 +890,9 @@ export function createDrivingGameEngine(
       timeOfDay: env.timeOfDay,
       draftStrength: currentDraft.draftStrength,
       draftTargetName: currentDraft.targetRiderName,
-      pelotonDots: buildPelotonMiniDots(pelotonRiders),
+      pelotonDots,
+      gradePercent: Math.round(road.slope * 1000) / 10,
+      bankAngleDeg: Math.round((road.bankAngle * 180) / Math.PI),
     };
   }
 
@@ -1044,7 +1068,8 @@ export function createDrivingGameEngine(
       _carPos,
       vehicleState.heading,
       elapsedSeconds,
-      renderer.shadowMap.enabled
+      renderer.shadowMap.enabled,
+      activeTrack.routeId === 'procedural'
     );
 
     // Update atmosphere lights, distance-based atmospheric fog shader & tone mapping
@@ -1076,7 +1101,8 @@ export function createDrivingGameEngine(
     // Sky & clouds update is synced right after camera orientation so shooting stars align cleanly ahead
 
     // --- Camera Choreography ---
-    if (phase === 'title' || cameraMode === 'showcase') {
+    const isProceduralForwardOnly = activeTrack.routeId === 'procedural';
+    if (!isProceduralForwardOnly && (phase === 'title' || cameraMode === 'showcase')) {
       // Live World Scenic Valley Flyover (Title Screen & in-game Showcase camera):
       // smoothly orbits around the cyclist while staying strictly upright and above terrain at every heading!
       const showcasePose = computeShowcaseCameraPose(
@@ -1090,7 +1116,13 @@ export function createDrivingGameEngine(
       _camTargetPos.set(showcasePose.posX, showcasePose.posY, showcasePose.posZ);
       _camLookAt.set(showcasePose.lookX, showcasePose.lookY, showcasePose.lookZ);
 
-      const showcaseTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
+      const showcaseTargetFov = computeCameraTargetFov(
+        advancedGraphics.fov,
+        cameraMode,
+        phase,
+        0,
+        activeTrack.routeId
+      );
       if (!cameraInitialized) {
         camera.fov = showcaseTargetFov;
         camera.updateProjectionMatrix();
@@ -1120,7 +1152,7 @@ export function createDrivingGameEngine(
       camera.up.set(0, 1, 0);
       camera.position.copy(_camCurrentPos);
       camera.lookAt(_camCurrentLook);
-    } else if (cameraMode === 'orbit') {
+    } else if (!isProceduralForwardOnly && cameraMode === 'orbit') {
       // Free Orbit Camera: mouse/touch drag rotates 360° around cyclist, wheel/pinch zooms in & out
       orbitState = stepOrbitCameraState(orbitState, dt);
       const orbitPose = computeOrbitCameraPose(
@@ -1131,7 +1163,13 @@ export function createDrivingGameEngine(
         orbitState,
         activeTrack.groundHeightAt
       );
-      const orbitTargetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, 0);
+      const orbitTargetFov = computeCameraTargetFov(
+        advancedGraphics.fov,
+        cameraMode,
+        phase,
+        0,
+        activeTrack.routeId
+      );
       if (Math.abs(orbitTargetFov - camera.fov) > 0.002) {
         camera.fov += (orbitTargetFov - camera.fov) * (1 - Math.exp(-8 * dt));
         camera.updateProjectionMatrix();
@@ -1143,14 +1181,23 @@ export function createDrivingGameEngine(
       camera.position.copy(_camCurrentPos);
       camera.lookAt(_camCurrentLook);
     } else {
-      // Playing or Paused: First-Person Rider (default), Over-the-Shoulder, or Chase Cam
+      // Playing or Paused (or Procedural 85° Forward-Only mode): First-Person Rider, Over-the-Shoulder, or Chase Cam
       _forwardVec.set(Math.sin(vehicleState.heading), 0, Math.cos(vehicleState.heading));
       _rightVec.set(-_forwardVec.z, 0, _forwardVec.x);
 
-      // Subtle dynamic FOV widening at aero sprint pace around the user's configured base FoV
+      // Subtle dynamic FOV widening at aero sprint pace around the user's configured base FoV (or locked 85° on procedural)
       const speedFrac = Math.min(1, Math.abs(vehicleState.speed) / 19.5);
-      const targetFov = computeCameraTargetFov(advancedGraphics.fov, cameraMode, phase, speedFrac);
-      if (Math.abs(targetFov - camera.fov) > 0.002) {
+      const targetFov = computeCameraTargetFov(
+        advancedGraphics.fov,
+        cameraMode,
+        phase,
+        speedFrac,
+        activeTrack.routeId
+      );
+      if (!cameraInitialized) {
+        camera.fov = targetFov;
+        camera.updateProjectionMatrix();
+      } else if (Math.abs(targetFov - camera.fov) > 0.002) {
         camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6 * dt));
         camera.updateProjectionMatrix();
       }
@@ -1356,14 +1403,16 @@ export function createDrivingGameEngine(
       _camWorldForward,
       env.timeOfDay,
       _bikeLightPos,
-      _bikeLightDir
+      _bikeLightDir,
+      vehicleState.heading
     );
     ambientLife.update(
       elapsedSeconds,
       phase === 'paused' ? 0 : dt,
       atmo,
       env.weather,
-      _carPos
+      _carPos,
+      vehicleState.heading
     );
     if (measurePerf) {
       const now = performance.now();
@@ -1589,7 +1638,8 @@ export function createDrivingGameEngine(
         _carPos,
         vehicleState.heading,
         elapsedSeconds,
-        renderer.shadowMap.enabled
+        renderer.shadowMap.enabled,
+        activeTrack.routeId === 'procedural'
       );
       tireSpray.reset();
       cameraInitialized = false;

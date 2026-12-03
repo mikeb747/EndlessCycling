@@ -1,5 +1,13 @@
 import * as THREE from 'three';
-import { hash2D, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET, WALL_OFFSET, type TrackData } from './track';
+import {
+  hash2D,
+  isPointInRiderForwardFov,
+  PROCEDURAL_FORWARD_FOV_DEG,
+  ROAD_HALF_WIDTH,
+  ROAD_SURFACE_OFFSET,
+  WALL_OFFSET,
+  type TrackData,
+} from './track';
 import type { AtmosphereState, GraphicsConfig, GraphicsQuality, WeatherMode } from './types';
 import type { ProceduralTextureSet } from './textures';
 import {
@@ -15,7 +23,8 @@ export interface AmbientLifeSystem {
     dt: number,
     atmo: AtmosphereState,
     weather?: WeatherMode,
-    focusPos?: { x: number; z: number }
+    focusPos?: { x: number; z: number },
+    riderHeading?: number
   ) => void;
   dispose: () => void;
 }
@@ -1481,9 +1490,24 @@ export function createAmbientLifeSystem(
     group.add(dalesPlane.group);
   }
 
+  const isProceduralRoute = track.routeId === 'procedural';
+
   return {
     group,
-    update: (elapsed, dt, atmo, weather, focusPos) => {
+    update: (elapsed, dt, atmo, weather, focusPos, riderHeading) => {
+      // On procedural route, ignore ambient props behind the rider or outside the 85-degree forward FOV cone
+      if (isProceduralRoute && focusPos && riderHeading !== undefined) {
+        bridgeGroup.visible = isPointInRiderForwardFov(
+          focusPos.x,
+          focusPos.z,
+          riderHeading,
+          bs.x,
+          bs.z,
+          PROCEDURAL_FORWARD_FOV_DEG,
+          36
+        );
+      }
+
       // Update flowing water shader uniforms
       waterUniforms.uWaterTime.value = elapsed;
       waterUniforms.uSunDir.value.set(
@@ -1554,12 +1578,34 @@ export function createAmbientLifeSystem(
       for (let i = 0; i < birdInstances.length; i++) {
         const b = birdInstances[i];
         const isActive = i < visibleOrbitBirds;
-        b.root.visible = isActive;
-        if (!isActive) continue;
+        if (!isActive) {
+          b.root.visible = false;
+          continue;
+        }
 
         const ang = b.phase + elapsed * b.angularSpeed * birdProfile.flightSpeedScale;
         const x = b.centerX + Math.cos(ang) * b.orbitRadiusX;
         const z = b.centerZ + Math.sin(ang) * b.orbitRadiusZ;
+
+        if (
+          isProceduralRoute &&
+          focusPos &&
+          riderHeading !== undefined &&
+          !isPointInRiderForwardFov(
+            focusPos.x,
+            focusPos.z,
+            riderHeading,
+            x,
+            z,
+            PROCEDURAL_FORWARD_FOV_DEG,
+            6
+          )
+        ) {
+          b.root.visible = false;
+          continue;
+        }
+        b.root.visible = true;
+
         const y =
           b.altitude +
           birdProfile.altitudeBoost * 0.45 +

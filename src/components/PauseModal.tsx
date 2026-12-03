@@ -141,7 +141,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </div>
             <div
               data-testid="pause-route-selector"
-              className="grid grid-cols-4 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
+              className="grid grid-cols-5 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
               role="group"
               aria-label="Route and Biome"
             >

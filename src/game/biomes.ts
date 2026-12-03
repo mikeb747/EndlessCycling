@@ -63,7 +63,13 @@ export interface BiomeDefinition {
   palette: BiomePalette;
 }
 
-export const ROUTE_IDS: readonly RouteId[] = ['dales', 'coastal', 'highland', 'autumn'] as const;
+export const ROUTE_IDS: readonly RouteId[] = [
+  'dales',
+  'coastal',
+  'highland',
+  'autumn',
+  'procedural',
+] as const;
 
 export const DEFAULT_ROUTE_ID: RouteId = 'dales';
 
@@ -72,7 +78,8 @@ export function isRouteId(value: unknown): value is RouteId {
     value === 'dales' ||
     value === 'coastal' ||
     value === 'highland' ||
-    value === 'autumn'
+    value === 'autumn' ||
+    value === 'procedural'
   );
 }
 
@@ -343,6 +350,68 @@ export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
       waterDeep: '#204a5e',
       birdColor: '#453226',
       birdWingTipColor: '#261a12',
+    },
+  },
+
+  procedural: {
+    id: 'procedural',
+    name: 'Procedural Hairpin Climb',
+    shortName: 'Procedural',
+    subtitle: 'Point-to-point 25% climbs & banked hairpins (85° FOV)',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 9.2,
+    bridgeFraction: 0.08,
+    hasHayBales: false,
+    sheepFlockCount: 3,
+    birdCount: 16,
+    waterBody: null,
+    checkpointLabels: [
+      'BASE',
+      'RAMP 25%',
+      'HAIRPIN 1',
+      'HAIRPIN 2',
+      'WALL 25%',
+      'HAIRPIN 3',
+      'HAIRPIN 4',
+      'SUMMIT',
+    ],
+    controlPoints: [
+      // Reference switchback nodes (actual open point-to-point track is generated procedurally in track.ts)
+      { x: 0, z: 40, y: 2.0, zone: 'Valley Launchpad', wallL: true, wallR: true },
+      { x: 0, z: -85, y: 31.0, zone: '25% Wall Ramp I', wallL: true, wallR: true },
+      { x: 44, z: -105, y: 39.5, zone: 'Banked Hairpin I', wallL: true, wallR: false },
+      { x: 93, z: 5, y: 68.0, zone: '25% Wall Ramp II', wallL: false, wallR: true },
+      { x: 137, z: 24, y: 76.5, zone: 'Banked Hairpin II', wallL: false, wallR: true },
+      { x: 137, z: -106, y: 107.5, zone: '25% Wall Ramp III', wallL: true, wallR: false },
+      { x: 181, z: -126, y: 116.0, zone: 'Banked Hairpin III', wallL: true, wallR: false },
+      { x: 232, z: -12, y: 145.5, zone: '25% Wall Ramp IV', wallL: false, wallR: true },
+      { x: 276, z: 8, y: 154.0, zone: 'Banked Hairpin IV', wallL: false, wallR: true },
+      { x: 276, z: -127, y: 186.0, zone: '25% Wall Ramp V', wallL: true, wallR: false },
+      { x: 320, z: -147, y: 194.5, zone: 'Banked Hairpin V', wallL: true, wallR: false },
+      { x: 373, z: -28, y: 225.0, zone: 'Banked Hairpin VI', wallL: false, wallR: true },
+      { x: 417, z: -148, y: 262.0, zone: 'Summit 25% Finale', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#6ba84a',
+      clover: '#5a9442',
+      wheat: '#c7b45c',
+      woodland: '#356834',
+      fell: '#566958',
+      rock: '#4a525a',
+      treeCanopies: ['#2f7332', '#3d8639', '#275e2c', '#4c943e', '#316c34'],
+      treeCrownBoost: '#82c84b',
+      tallSageTint: '#529947',
+      tallCrownSunTint: '#9cd65a',
+      distantPineTint: [0.84, 0.95, 0.89],
+      bushHueRange: [0.24, 0.34],
+      bushSaturation: 0.48,
+      bushLightnessRange: [0.28, 0.4],
+      flowerPalette: ['#ffffff', '#ffe047', '#a6d8ff', '#fff2a6', '#f2a2c8'],
+      stoneWallTint: '#d8dde0',
+      waterShallow: '#3d92b4',
+      waterDeep: '#184b6a',
+      birdColor: '#2d363e',
+      birdWingTipColor: '#192026',
     },
   },
 };

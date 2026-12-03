@@ -379,15 +379,20 @@ export function stepPeloton(
     const nextSample = track.sampleTrackAtS(nextS);
     const x = nextSample.x + nextSample.rx * nextLat;
     const z = nextSample.z + nextSample.rz * nextLat;
-    const y = nextSample.y + computeRoadSurfaceLift(Math.abs(nextLat));
+    const bankLift =
+      nextSample.bankAngle !== 0 ? -nextLat * Math.tan(nextSample.bankAngle) : 0;
+    const y = nextSample.y + bankLift + computeRoadSurfaceLift(Math.abs(nextLat));
     const heading = Math.atan2(nextSample.tx, nextSample.tz);
     const targetPitch = Math.atan(nextSample.slope);
     const nextPitch = r.pitch + (targetPitch - r.pitch) * (1 - Math.exp(-8 * dt));
 
-    // Lean naturally into turns based on lateral centripetal acceleration
+    // Lean naturally into turns based on lateral centripetal acceleration + road superelevation banking
     const targetRoll = Math.max(
-      -0.3,
-      Math.min(0.3, -nextSample.curvature * nextSpeed * nextSpeed * 0.055)
+      -0.42,
+      Math.min(
+        0.42,
+        -nextSample.curvature * nextSpeed * nextSpeed * 0.055 - nextSample.bankAngle * 0.72
+      )
     );
     const nextRoll = r.roll + (targetRoll - r.roll) * (1 - Math.exp(-7 * dt));
 

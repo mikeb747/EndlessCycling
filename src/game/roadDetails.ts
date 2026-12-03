@@ -103,11 +103,14 @@ function interpolateTrackAtArcLength(
   tz: number;
   rx: number;
   rz: number;
+  bankAngle: number;
 } {
   const pts = track.points;
   const n = pts.length;
   const total = Math.max(0.001, track.totalLength);
-  const s = ((rawS % total) + total) % total;
+  const s = track.isClosedLoop
+    ? ((rawS % total) + total) % total
+    : Math.max(0, Math.min(total, rawS));
 
   // Binary search for segment [i, i+1] containing arc-length s
   let lo = 0;
@@ -122,8 +125,8 @@ function interpolateTrackAtArcLength(
   }
 
   const a = pts[lo];
-  const b = pts[(lo + 1) % n];
-  const segLen = lo === n - 1 ? total - a.s : b.s - a.s;
+  const b = track.isClosedLoop ? pts[(lo + 1) % n] : pts[Math.min(n - 1, lo + 1)];
+  const segLen = lo === n - 1 && track.isClosedLoop ? total - a.s : b.s - a.s;
   const t = segLen > 1e-5 ? Math.max(0, Math.min(1, (s - a.s) / segLen)) : 0;
 
   const tx = a.tx + (b.tx - a.tx) * t;
@@ -134,6 +137,7 @@ function interpolateTrackAtArcLength(
   const rx = a.rx + (b.rx - a.rx) * t;
   const rz = a.rz + (b.rz - a.rz) * t;
   const rLen = Math.hypot(rx, rz) || 1;
+  const bankAngle = a.bankAngle + (b.bankAngle - a.bankAngle) * t;
 
   return {
     s,
@@ -145,12 +149,13 @@ function interpolateTrackAtArcLength(
     tz: tz / tLen,
     rx: rx / rLen,
     rz: rz / rLen,
+    bankAngle,
   };
 }
 
 /**
  * Deterministically generates regular-interval centerline and road-edge cat-eye stud
- * placements around the entire closed-loop track.
+ * placements around the track (including superelevation banking on banked corners).
  */
 export function generateCatEyePlacements(
   track: TrackData,
@@ -173,13 +178,15 @@ export function generateCatEyePlacements(
     if (track.totalLength - s < step * 0.45 && i > 0) continue;
 
     const sample = interpolateTrackAtArcLength(track, s);
+    const tanBank = sample.bankAngle !== 0 ? Math.tan(sample.bankAngle) : 0;
     for (let r = 0; r < roles.length; r++) {
       const { role, offset } = roles[r];
+      const bankLift = -offset * tanBank;
       placements.push({
         index: placements.length,
         s: sample.s,
         x: sample.x + sample.rx * offset,
-        y: sample.y,
+        y: sample.y + bankLift,
         z: sample.z + sample.rz * offset,
         tx: sample.tx,
         ty: sample.ty,
@@ -720,21 +727,27 @@ export function createRoadVergeBlendSystem(
   const vergeMossLevels: number[] = [];
   const indices: number[] = [];
 
+  const rowCount = track.isClosedLoop ? n + 1 : n;
+  const segCount = track.isClosedLoop ? n : n - 1;
+
   for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
     const side = sideIdx === 0 ? -1 : 1; // -1 = left verge, +1 = right verge
     const baseVertexOffset = positions.length / 3;
 
-    for (let i = 0; i <= n; i++) {
+    for (let i = 0; i < rowCount; i++) {
       const p = pts[i % n];
       const s = i === n ? totalLen : p.s;
-      const vLoop = s / totalLen; // Exact [0..1] around closed loop for seamless prime repeats
+      const vLoop = s / totalLen; // Exact [0..1] around track for prime repeats
+      const tanBank = p.bankAngle !== 0 ? Math.tan(p.bankAngle) : 0;
 
       for (let j = 0; j < cols; j++) {
         const st = latStations[j];
-        const x = p.x + p.rx * side * st.lat;
-        const z = p.z + p.rz * side * st.lat;
+        const signedLat = side * st.lat;
+        const x = p.x + p.rx * signedLat;
+        const z = p.z + p.rz * signedLat;
         const groundY = sampleGround(x, z);
-        const roadY = p.y + ROAD_SURFACE_OFFSET;
+        const bankLift = -signedLat * tanBank;
+        const roadY = p.y + bankLift + ROAD_SURFACE_OFFSET;
 
         let y: number;
         if (j === 0) {
@@ -756,7 +769,7 @@ export function createRoadVergeBlendSystem(
       }
     }
 
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < segCount; i++) {
       const rowA = baseVertexOffset + i * cols;
       const rowB = baseVertexOffset + (i + 1) * cols;
       for (let j = 0; j < cols - 1; j++) {
@@ -782,23 +795,25 @@ export function createRoadVergeBlendSystem(
   geo.setIndex(indices);
   geo.computeVertexNormals();
 
-  // Weld start & end loop seam normals on both sides so shading has zero seam at s=0
-  const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute;
-  const vertsPerSide = (n + 1) * cols;
-  for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
-    const sideBase = sideIdx * vertsPerSide;
-    for (let j = 0; j < cols; j++) {
-      const i0 = sideBase + j;
-      const iN = sideBase + n * cols + j;
-      const nx = normAttr.getX(i0) + normAttr.getX(iN);
-      const ny = normAttr.getY(i0) + normAttr.getY(iN);
-      const nz = normAttr.getZ(i0) + normAttr.getZ(iN);
-      const len = Math.hypot(nx, ny, nz) || 1;
-      normAttr.setXYZ(i0, nx / len, ny / len, nz / len);
-      normAttr.setXYZ(iN, nx / len, ny / len, nz / len);
+  if (track.isClosedLoop) {
+    // Weld start & end loop seam normals on both sides so shading has zero seam at s=0
+    const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute;
+    const vertsPerSide = (n + 1) * cols;
+    for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+      const sideBase = sideIdx * vertsPerSide;
+      for (let j = 0; j < cols; j++) {
+        const i0 = sideBase + j;
+        const iN = sideBase + n * cols + j;
+        const nx = normAttr.getX(i0) + normAttr.getX(iN);
+        const ny = normAttr.getY(i0) + normAttr.getY(iN);
+        const nz = normAttr.getZ(i0) + normAttr.getZ(iN);
+        const len = Math.hypot(nx, ny, nz) || 1;
+        normAttr.setXYZ(i0, nx / len, ny / len, nz / len);
+        normAttr.setXYZ(iN, nx / len, ny / len, nz / len);
+      }
     }
+    normAttr.needsUpdate = true;
   }
-  normAttr.needsUpdate = true;
 
   const vergeUniforms = {
     uVergeGrassMap: { value: textures.vergeBlendGrassMap },

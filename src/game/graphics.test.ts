@@ -115,6 +115,11 @@ test('advanced graphics FoV clamping and camera target FoV calculation behave pr
   const titleWide = computeCameraTargetFov(95, 'cockpit', 'title', 0);
   assert.equal(titleDefault, 54);
   assert.ok(titleWide > titleDefault);
+
+  // Procedural route strictly locks camera FOV to 85 degrees in front of the rider
+  assert.equal(computeCameraTargetFov(70, 'cockpit', 'playing', 0, 'procedural'), 85);
+  assert.equal(computeCameraTargetFov(70, 'chase', 'playing', 1, 'procedural'), 85);
+  assert.equal(computeCameraTargetFov(70, 'showcase', 'title', 0, 'procedural'), 85);
 });
 
 test('motion blur and bloom intensity clamping and normalization handle bounds and legacy payloads', () => {

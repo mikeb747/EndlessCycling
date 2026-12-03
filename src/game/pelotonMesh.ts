@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { DraftingState, PelotonRiderState } from './peloton';
+import { isPointInRiderForwardFov, PROCEDURAL_FORWARD_FOV_DEG } from './track';
 
 export interface PelotonMeshSystem {
   group: THREE.Group;
@@ -9,7 +10,8 @@ export interface PelotonMeshSystem {
     playerPos: THREE.Vector3,
     playerHeading: number,
     elapsed: number,
-    shadowsEnabled: boolean
+    shadowsEnabled: boolean,
+    cullTo85DegForwardFov?: boolean
   ) => void;
   dispose: () => void;
 }
@@ -393,11 +395,34 @@ export function createPelotonMeshSystem(
 
   return {
     group,
-    update: (riders, draft, playerPos, playerHeading, elapsed, nextShadows) => {
+    update: (
+      riders,
+      draft,
+      playerPos,
+      playerHeading,
+      elapsed,
+      nextShadows,
+      cullTo85DegForwardFov = false
+    ) => {
       const count = Math.min(riders.length, instances.length);
       for (let i = 0; i < count; i++) {
         const r = riders[i];
         const inst = instances[i];
+
+        if (cullTo85DegForwardFov) {
+          inst.root.visible = isPointInRiderForwardFov(
+            playerPos.x,
+            playerPos.z,
+            playerHeading,
+            r.x,
+            r.z,
+            PROCEDURAL_FORWARD_FOV_DEG,
+            2.2
+          );
+          if (!inst.root.visible) continue;
+        } else {
+          inst.root.visible = true;
+        }
 
         inst.root.position.set(r.x, r.y, r.z);
         _euler.set(-r.pitch, r.heading, r.roll, 'YXZ');
@@ -420,7 +445,9 @@ export function createPelotonMeshSystem(
       let pStreakCursor = 0;
       for (let i = 0; i < count; i++) {
         const r = riders[i];
+        if (!instances[i].root.visible) continue;
         if (!r.isDrafting || r.draftingTargetIndex < 0 || r.draftingTargetIndex >= count) continue;
+        if (!instances[r.draftingTargetIndex].root.visible) continue;
         const ahead = riders[r.draftingTargetIndex];
         const dx = r.x - ahead.x;
         const dy = r.y - ahead.y;

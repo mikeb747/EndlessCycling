@@ -162,6 +162,333 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): 
   );
 }
 
+export const PROCEDURAL_FORWARD_FOV_DEG = 85;
+export const PROCEDURAL_MAX_CLIMB_GRADE = 0.25;
+export const DEFAULT_PROCEDURAL_SEED = 2026;
+
+/**
+ * Determines whether a world XZ point (or bounding sphere of radius `radiusMargin`)
+ * lies strictly in front of the rider and within the rider's forward-facing FOV cone
+ * (default 85° total, ±42.5° half-angle). Everything behind the rider is ignored.
+ */
+export function isPointInRiderForwardFov(
+  riderX: number,
+  riderZ: number,
+  riderHeading: number,
+  targetX: number,
+  targetZ: number,
+  fovDeg: number = PROCEDURAL_FORWARD_FOV_DEG,
+  radiusMargin: number = 0
+): boolean {
+  const dx = targetX - riderX;
+  const dz = targetZ - riderZ;
+  const distSq = dx * dx + dz * dz;
+  if (distSq <= 1e-6) {
+    return true;
+  }
+
+  const fx = Math.sin(riderHeading);
+  const fz = Math.cos(riderHeading);
+  const rx = -fz;
+  const rz = fx;
+
+  const forward = dx * fx + dz * fz;
+  if (forward + radiusMargin <= 0) {
+    return false;
+  }
+
+  const lateral = Math.abs(dx * rx + dz * rz);
+  const halfAngleRad = (fovDeg * 0.5 * Math.PI) / 180;
+  const sinHalf = Math.sin(halfAngleRad);
+  const cosHalf = Math.cos(halfAngleRad);
+
+  return lateral * cosHalf - forward * sinHalf <= radiusMargin;
+}
+
+interface ProceduralRawSample {
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  curvature: number;
+  bankAngle: number;
+  slope: number;
+  zone: string;
+  wallL: boolean;
+  wallR: boolean;
+}
+
+/**
+ * Builds an open (non-loop) procedural mountain switchback route featuring:
+ * - Sustained 25% climbing ramps (slope = dy / ds_horiz = 0.25)
+ * - 6 tight banked hairpin corners (156° heading reversals, up to ±21° superelevation banking)
+ * - Monotonic eastward switchback progression so tiers stay >= 42m apart with zero self-intersection
+ */
+function buildProceduralClimbSamples(
+  totalSamples: number,
+  seed: number
+): ProceduralRawSample[] {
+  interface SegmentSpec {
+    kind: 'climb' | 'hairpin';
+    horizLength: number;
+    turnAngleRad: number;
+    peakBankRad: number;
+    targetGrade: number;
+    zone: string;
+    wallL: boolean;
+    wallR: boolean;
+  }
+
+  const degToRad = Math.PI / 180;
+  const hairpinTurnRad = 156 * degToRad;
+  const j = (idx: number) => (hash2D(seed + idx * 17, 409) - 0.5) * 4.0;
+
+  const segments: SegmentSpec[] = [
+    {
+      kind: 'climb',
+      horizLength: 124 + j(1),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Valley Wall',
+      wallL: true,
+      wallR: true,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: -hairpinTurnRad, // Right-hand banked hairpin (curvature > 0, bankAngle > 0)
+      peakBankRad: 20.0 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin I',
+      wallL: true,
+      wallR: false,
+    },
+    {
+      kind: 'climb',
+      horizLength: 120 + j(2),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Fellside Ramp',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: +hairpinTurnRad, // Left-hand banked hairpin (curvature < 0, bankAngle < 0)
+      peakBankRad: -20.0 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin II',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'climb',
+      horizLength: 128 + j(3),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Cairn Wall',
+      wallL: true,
+      wallR: false,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: -hairpinTurnRad, // Right-hand banked hairpin
+      peakBankRad: 20.5 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin III',
+      wallL: true,
+      wallR: false,
+    },
+    {
+      kind: 'climb',
+      horizLength: 122 + j(4),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Skyline Ramp',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: +hairpinTurnRad, // Left-hand banked hairpin
+      peakBankRad: -20.5 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin IV',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'climb',
+      horizLength: 130 + j(5),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Ridge Wall',
+      wallL: true,
+      wallR: false,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: -hairpinTurnRad, // Right-hand banked hairpin
+      peakBankRad: 21.0 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin V',
+      wallL: true,
+      wallR: false,
+    },
+    {
+      kind: 'climb',
+      horizLength: 124 + j(6),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: '25% Cloudline Ramp',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'hairpin',
+      horizLength: 68,
+      turnAngleRad: +hairpinTurnRad, // Left-hand banked hairpin
+      peakBankRad: -21.0 * degToRad,
+      targetGrade: 0.12,
+      zone: 'Banked Hairpin VI',
+      wallL: false,
+      wallR: true,
+    },
+    {
+      kind: 'climb',
+      horizLength: 134 + j(7),
+      turnAngleRad: 0,
+      peakBankRad: 0,
+      targetGrade: PROCEDURAL_MAX_CLIMB_GRADE,
+      zone: 'Summit 25% Finale',
+      wallL: true,
+      wallR: true,
+    },
+  ];
+
+  const totalHorizLength = segments.reduce((acc, s) => acc + s.horizLength, 0);
+  const stepHoriz = totalHorizLength / Math.max(1, totalSamples - 1);
+
+  // Precompute cumulative horizontal start distances and starting headings for each segment
+  const segStarts: number[] = [];
+  const segStartHeadings: number[] = [];
+  let accumH = 0;
+  let headingCursor = Math.PI; // Start at (0, 40) facing due -Z (heading = PI)
+  for (const seg of segments) {
+    segStarts.push(accumH);
+    segStartHeadings.push(headingCursor);
+    accumH += seg.horizLength;
+    headingCursor += seg.turnAngleRad;
+  }
+
+  const samples: ProceduralRawSample[] = [];
+  let x = 0;
+  let y = 2.0;
+  let z = 40;
+  let prevH = 0;
+  let prevHeading = Math.PI;
+
+  for (let i = 0; i < totalSamples; i++) {
+    const h = Math.min(totalHorizLength, i * stepHoriz);
+    let segIdx = segments.length - 1;
+    for (let s = 0; s < segments.length; s++) {
+      const sStart = segStarts[s];
+      const sEnd = sStart + segments[s].horizLength;
+      if (h <= sEnd || s === segments.length - 1) {
+        segIdx = s;
+        break;
+      }
+    }
+
+    const seg = segments[segIdx];
+    const localU = Math.max(0, Math.min(seg.horizLength, h - segStarts[segIdx]));
+    const t = seg.horizLength > 1e-5 ? localU / seg.horizLength : 0;
+
+    // Clothoid raised-cosine bell profile: zero curvature & zero bank at segment boundaries
+    const bell = 0.5 * (1 - Math.cos(2 * Math.PI * t)); // 0 -> 1 -> 0
+    const headingProgress = t - Math.sin(2 * Math.PI * t) / (2 * Math.PI);
+    const heading = segStartHeadings[segIdx] + seg.turnAngleRad * headingProgress;
+
+    // Signed horizontal curvature: positive for right turn (turnAngleRad < 0), negative for left turn
+    const dHeadingDu =
+      seg.horizLength > 1e-5 ? (seg.turnAngleRad / seg.horizLength) * (2 * bell) : 0;
+    const curvature = -dHeadingDu;
+
+    // Superelevation banking angle in radians (+ = tilted into right turn, - = tilted into left turn)
+    const bankAngle = seg.kind === 'hairpin' ? seg.peakBankRad * bell : 0;
+
+    // Longitudinal grade (dy / ds_horiz): reaches sustained 0.25 (25% climb) on all climb segments
+    // with smooth C1 transitions into and out of the 0.12 hairpin turns
+    let slope: number;
+    if (seg.kind === 'climb') {
+      const rampIn =
+        segIdx === 0 ? smoothstep(0, 10, localU) : smoothstep(0, 9, localU);
+      const rampOut =
+        segIdx === segments.length - 1
+          ? 1 - 0.65 * smoothstep(seg.horizLength - 16, seg.horizLength, localU)
+          : 1 - smoothstep(seg.horizLength - 9, seg.horizLength, localU);
+      const baseGrade = segIdx === 0 ? 0.10 : 0.12;
+      const envelope = Math.min(rampIn, rampOut);
+      slope = baseGrade + (seg.targetGrade - baseGrade) * envelope;
+    } else {
+      slope = seg.targetGrade;
+    }
+
+    if (i > 0) {
+      const dh = h - prevH;
+      const midHeading = 0.5 * (prevHeading + heading);
+      x += Math.sin(midHeading) * dh;
+      z += Math.cos(midHeading) * dh;
+      y += slope * dh;
+    }
+
+    const htx = Math.sin(heading);
+    const htz = Math.cos(heading);
+    const norm3d = Math.hypot(1, slope);
+    const tx = htx / norm3d;
+    const ty = slope / norm3d;
+    const tz = htz / norm3d;
+    const rx = -htz;
+    const rz = htx;
+
+    samples.push({
+      x,
+      y,
+      z,
+      tx,
+      ty,
+      tz,
+      rx,
+      rz,
+      curvature,
+      bankAngle,
+      slope,
+      zone: seg.zone,
+      wallL: seg.wallL,
+      wallR: seg.wallR,
+    });
+
+    prevH = h;
+    prevHeading = heading;
+  }
+
+  return samples;
+}
+
 export interface BridgeSite {
   sampleIndex: number;
   s: number;
@@ -186,6 +513,7 @@ export interface TrackSampleAtS {
   rx: number;
   rz: number;
   curvature: number;
+  bankAngle: number;
   slope: number;
   nearRightGate: boolean;
   roadAging: RoadAgingProfile;
@@ -194,6 +522,10 @@ export interface TrackSampleAtS {
 export interface TrackData {
   routeId: RouteId;
   biome: BiomeDefinition;
+  /** True for closed-circuit loops ('dales', 'coastal', 'highland', 'autumn'); false for open point-to-point routes ('procedural') */
+  isClosedLoop: boolean;
+  /** Optional procedural seed for reproducible procedural route generation */
+  proceduralSeed?: number;
   points: TrackPoint[];
   totalLength: number;
   checkpoints: CheckpointDef[];
@@ -211,7 +543,8 @@ export interface TrackData {
 
 export function createTrackData(
   routeIdOrSamples?: RouteId | number,
-  samplesPerSegmentArg = 24
+  samplesPerSegmentArg = 24,
+  proceduralSeedArg = DEFAULT_PROCEDURAL_SEED
 ): TrackData {
   const routeId: RouteId = isRouteId(routeIdOrSamples)
     ? routeIdOrSamples
@@ -219,60 +552,14 @@ export function createTrackData(
   const samplesPerSegment =
     typeof routeIdOrSamples === 'number' ? routeIdOrSamples : samplesPerSegmentArg;
 
+  const isClosedLoop = routeId !== 'procedural';
   const biome = getBiomeDefinition(routeId);
   const controlPoints = biome.controlPoints;
   const checkpointLabels = biome.checkpointLabels;
   const n = controlPoints.length;
-  const totalSamples = n * samplesPerSegment;
-  const rawPts: Array<{
-    x: number;
-    y: number;
-    z: number;
-    zone: string;
-    wallL: boolean;
-    wallR: boolean;
-  }> = [];
-
-  for (let seg = 0; seg < n; seg++) {
-    const p0 = controlPoints[(seg - 1 + n) % n];
-    const p1 = controlPoints[seg];
-    const p2 = controlPoints[(seg + 1) % n];
-    const p3 = controlPoints[(seg + 2) % n];
-
-    for (let j = 0; j < samplesPerSegment; j++) {
-      const t = j / samplesPerSegment;
-      const x = catmullRom(p0.x, p1.x, p2.x, p3.x, t);
-      const y = catmullRom(p0.y, p1.y, p2.y, p3.y, t);
-      const z = catmullRom(p0.z, p1.z, p2.z, p3.z, t);
-      const ref = t < 0.5 ? p1 : p2;
-      rawPts.push({
-        x,
-        y,
-        z,
-        zone: ref.zone,
-        wallL: ref.wallL,
-        wallR: ref.wallR,
-      });
-    }
-  }
-
-  // Reserve a clean opening in dry-stone walls around the scenic brook bridge site
-  const bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
-
-  // Raise the road gently into a scenic humpback bridge (+1.28m peak over ±7 samples)
-  // so there is authentic arch clearance above the brook water and zero culvert poke-through
-  const bridgeHumpRadius = 7;
-  const bridgeHumpPeak = 1.28;
-  for (let i = 0; i < totalSamples; i++) {
-    const dist = Math.min(
-      Math.abs(i - bridgeSampleIndex),
-      totalSamples - Math.abs(i - bridgeSampleIndex)
-    );
-    if (dist < bridgeHumpRadius) {
-      const humpT = 0.5 * (1 + Math.cos((dist / bridgeHumpRadius) * Math.PI));
-      rawPts[i].y += humpT * bridgeHumpPeak;
-    }
-  }
+  const totalSamples = isClosedLoop
+    ? n * samplesPerSegment
+    : Math.max(16 * samplesPerSegment, 384);
 
   const points: TrackPoint[] = [];
   let accumS = 0;
@@ -281,85 +568,187 @@ export function createTrackData(
   let minZ = Infinity;
   let maxZ = -Infinity;
 
-  for (let i = 0; i < totalSamples; i++) {
-    const prev = rawPts[(i - 1 + totalSamples) % totalSamples];
-    const curr = rawPts[i];
-    const next = rawPts[(i + 1) % totalSamples];
+  // Reserve a clean opening in dry-stone walls around the scenic brook bridge site
+  const bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
 
-    if (i > 0) {
-      accumS += Math.hypot(curr.x - prev.x, curr.y - prev.y, curr.z - prev.z);
+  if (!isClosedLoop) {
+    const procSamples = buildProceduralClimbSamples(totalSamples, proceduralSeedArg);
+    for (let i = 0; i < totalSamples; i++) {
+      const curr = procSamples[i];
+      if (i > 0) {
+        const prev = procSamples[i - 1];
+        accumS += Math.hypot(curr.x - prev.x, curr.y - prev.y, curr.z - prev.z);
+      }
+
+      const distToBridge = Math.abs(i - bridgeSampleIndex);
+      const onBridgeSpan = distToBridge <= 4;
+      const wallL = onBridgeSpan ? false : curr.wallL;
+      const wallR = onBridgeSpan ? false : curr.wallR;
+      const hasFarmGateRight =
+        wallR && (i === 14 || i === 120 || i === 230 || i === 330);
+
+      minX = Math.min(minX, curr.x);
+      maxX = Math.max(maxX, curr.x);
+      minZ = Math.min(minZ, curr.z);
+      maxZ = Math.max(maxZ, curr.z);
+
+      points.push({
+        x: curr.x,
+        y: curr.y,
+        z: curr.z,
+        tx: curr.tx,
+        ty: curr.ty,
+        tz: curr.tz,
+        rx: curr.rx,
+        rz: curr.rz,
+        s: accumS,
+        curvature: curr.curvature,
+        bankAngle: curr.bankAngle,
+        slope: curr.slope,
+        hasStoneWallLeft: wallL,
+        hasStoneWallRight: wallR,
+        hasFarmGateRight,
+        zoneName: curr.zone,
+        roadAging: {
+          variant: 'weathered',
+          ...ROAD_AGING_PRESETS.weathered,
+        },
+      });
+    }
+  } else {
+    const rawPts: Array<{
+      x: number;
+      y: number;
+      z: number;
+      zone: string;
+      wallL: boolean;
+      wallR: boolean;
+    }> = [];
+
+    for (let seg = 0; seg < n; seg++) {
+      const p0 = controlPoints[(seg - 1 + n) % n];
+      const p1 = controlPoints[seg];
+      const p2 = controlPoints[(seg + 1) % n];
+      const p3 = controlPoints[(seg + 2) % n];
+
+      for (let j = 0; j < samplesPerSegment; j++) {
+        const t = j / samplesPerSegment;
+        const x = catmullRom(p0.x, p1.x, p2.x, p3.x, t);
+        const y = catmullRom(p0.y, p1.y, p2.y, p3.y, t);
+        const z = catmullRom(p0.z, p1.z, p2.z, p3.z, t);
+        const ref = t < 0.5 ? p1 : p2;
+        rawPts.push({
+          x,
+          y,
+          z,
+          zone: ref.zone,
+          wallL: ref.wallL,
+          wallR: ref.wallR,
+        });
+      }
     }
 
-    const dx = next.x - prev.x;
-    const dy = next.y - prev.y;
-    const dz = next.z - prev.z;
-    const len = Math.hypot(dx, dy, dz) || 1;
-    const tx = dx / len;
-    const ty = dy / len;
-    const tz = dz / len;
+    // Raise the road gently into a scenic humpback bridge (+1.28m peak over ±7 samples)
+    // so there is authentic arch clearance above the brook water and zero culvert poke-through
+    const bridgeHumpRadius = 7;
+    const bridgeHumpPeak = 1.28;
+    for (let i = 0; i < totalSamples; i++) {
+      const dist = Math.min(
+        Math.abs(i - bridgeSampleIndex),
+        totalSamples - Math.abs(i - bridgeSampleIndex)
+      );
+      if (dist < bridgeHumpRadius) {
+        const humpT = 0.5 * (1 + Math.cos((dist / bridgeHumpRadius) * Math.PI));
+        rawPts[i].y += humpT * bridgeHumpPeak;
+      }
+    }
 
-    const hLen = Math.hypot(tx, tz) || 1;
-    const htx = tx / hLen;
-    const htz = tz / hLen;
-    // Right vector in Three.js XZ plane (facing forward = (htx, htz), up = +Y): right = forward x up = (-htz, htx)
-    const rx = -htz;
-    const rz = htx;
+    for (let i = 0; i < totalSamples; i++) {
+      const prev = rawPts[(i - 1 + totalSamples) % totalSamples];
+      const curr = rawPts[i];
+      const next = rawPts[(i + 1) % totalSamples];
 
-    // Estimate curvature
-    const d1x = curr.x - prev.x;
-    const d1z = curr.z - prev.z;
-    const d2x = next.x - curr.x;
-    const d2z = next.z - curr.z;
-    const cross = d1x * d2z - d1z * d2x;
-    const segLen = Math.hypot(d2x, d2z) || 1;
-    const curvature = cross / (segLen * segLen * segLen + 1e-4);
+      if (i > 0) {
+        accumS += Math.hypot(curr.x - prev.x, curr.y - prev.y, curr.z - prev.z);
+      }
 
-    // Clear dry-stone walls within ±4 samples of the brook bridge so stone bridge parapets sit cleanly
-    const distToBridge = Math.min(
-      Math.abs(i - bridgeSampleIndex),
-      totalSamples - Math.abs(i - bridgeSampleIndex)
-    );
-    const onBridgeSpan = distToBridge <= 4;
+      const dx = next.x - prev.x;
+      const dy = next.y - prev.y;
+      const dz = next.z - prev.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      const tx = dx / len;
+      const ty = dy / len;
+      const tz = dz / len;
 
-    const wallL = onBridgeSpan ? false : curr.wallL;
-    const wallR = onBridgeSpan ? false : curr.wallR;
+      const hLen = Math.hypot(tx, tz) || 1;
+      const htx = tx / hLen;
+      const htz = tz / hLen;
+      // Right vector in Three.js XZ plane (facing forward = (htx, htz), up = +Y): right = forward x up = (-htz, htx)
+      const rx = -htz;
+      const rz = htx;
 
-    // Place scenic wooden farm gates periodically on stone-walled right sections (including near spawn!)
-    const hasFarmGateRight =
-      wallR && (i === 14 || i === 120 || i === 230 || i === 330);
+      // Estimate curvature
+      const d1x = curr.x - prev.x;
+      const d1z = curr.z - prev.z;
+      const d2x = next.x - curr.x;
+      const d2z = next.z - curr.z;
+      const cross = d1x * d2z - d1z * d2x;
+      const segLen = Math.hypot(d2x, d2z) || 1;
+      const curvature = cross / (segLen * segLen * segLen + 1e-4);
+      const horizDist = Math.hypot(dx, dz) || 1;
+      const slope = dy / horizDist;
 
-    minX = Math.min(minX, curr.x);
-    maxX = Math.max(maxX, curr.x);
-    minZ = Math.min(minZ, curr.z);
-    maxZ = Math.max(maxZ, curr.z);
+      // Clear dry-stone walls within ±4 samples of the brook bridge so stone bridge parapets sit cleanly
+      const distToBridge = Math.min(
+        Math.abs(i - bridgeSampleIndex),
+        totalSamples - Math.abs(i - bridgeSampleIndex)
+      );
+      const onBridgeSpan = distToBridge <= 4;
 
-    points.push({
-      x: curr.x,
-      y: curr.y,
-      z: curr.z,
-      tx,
-      ty,
-      tz,
-      rx,
-      rz,
-      s: accumS,
-      curvature,
-      hasStoneWallLeft: wallL,
-      hasStoneWallRight: wallR,
-      hasFarmGateRight,
-      zoneName: curr.zone,
-      roadAging: {
-        variant: 'weathered',
-        ...ROAD_AGING_PRESETS.weathered,
-      },
-    });
+      const wallL = onBridgeSpan ? false : curr.wallL;
+      const wallR = onBridgeSpan ? false : curr.wallR;
+
+      // Place scenic wooden farm gates periodically on stone-walled right sections (including near spawn!)
+      const hasFarmGateRight =
+        wallR && (i === 14 || i === 120 || i === 230 || i === 330);
+
+      minX = Math.min(minX, curr.x);
+      maxX = Math.max(maxX, curr.x);
+      minZ = Math.min(minZ, curr.z);
+      maxZ = Math.max(maxZ, curr.z);
+
+      points.push({
+        x: curr.x,
+        y: curr.y,
+        z: curr.z,
+        tx,
+        ty,
+        tz,
+        rx,
+        rz,
+        s: accumS,
+        curvature,
+        bankAngle: 0,
+        slope,
+        hasStoneWallLeft: wallL,
+        hasStoneWallRight: wallR,
+        hasFarmGateRight,
+        zoneName: curr.zone,
+        roadAging: {
+          variant: 'weathered',
+          ...ROAD_AGING_PRESETS.weathered,
+        },
+      });
+    }
   }
 
-  const last = rawPts[totalSamples - 1];
-  const first = rawPts[0];
-  const totalLength = accumS + Math.hypot(first.x - last.x, first.y - last.y, first.z - last.z);
+  const lastPt = points[totalSamples - 1];
+  const firstPt = points[0];
+  const totalLength = isClosedLoop
+    ? accumS + Math.hypot(firstPt.x - lastPt.x, firstPt.y - lastPt.y, firstPt.z - lastPt.z)
+    : accumS;
 
-  // Procedurally partition the closed circuit into contiguous road-aging variants
+  // Procedurally partition the circuit/route into contiguous road-aging variants
   // (cracks, encroaching edge moss, faded markings, weathered/fresh resurfaced stretches)
   // informed by local stone walls, woodland shade, curvature stress, slope, and biome character.
   const routeSeed =
@@ -369,7 +758,9 @@ export function createTrackData(
         ? 29
         : routeId === 'highland'
           ? 47
-          : 73;
+          : routeId === 'autumn'
+            ? 73
+            : 101;
 
   const rawAgingSegments: Array<{
     startSample: number;
@@ -406,10 +797,12 @@ export function createTrackData(
       if (pL === 'woodland' || pR === 'woodland') woodSum += 1;
       curveSum += Math.min(1, Math.abs(pt.curvature) * 18);
       slopeSum += Math.min(1, Math.abs(pt.ty) * 10);
-      const distBridge = Math.min(
-        Math.abs(k - bridgeSampleIndex),
-        totalSamples - Math.abs(k - bridgeSampleIndex)
-      );
+      const distBridge = isClosedLoop
+        ? Math.min(
+            Math.abs(k - bridgeSampleIndex),
+            totalSamples - Math.abs(k - bridgeSampleIndex)
+          )
+        : Math.abs(k - bridgeSampleIndex);
       if (distBridge <= 9) nearBridge = true;
     }
 
@@ -441,7 +834,7 @@ export function createTrackData(
         0.48 +
         curveRatio * 0.58 +
         slopeRatio * 0.44 +
-        (routeId === 'highland' ? 0.26 : 0.06) +
+        (routeId === 'highland' || routeId === 'procedural' ? 0.26 : 0.06) +
         hash2D(segIdx + routeSeed, 1033) * 0.62,
       mossy_verge:
         0.44 +
@@ -462,7 +855,9 @@ export function createTrackData(
         woodRatio * 0.34 +
         curveRatio * 0.32 +
         (nearBridge ? 0.32 : 0) +
-        (routeId === 'highland' || routeId === 'autumn' ? 0.22 : 0.1) +
+        (routeId === 'highland' || routeId === 'autumn' || routeId === 'procedural'
+          ? 0.22
+          : 0.1) +
         hash2D(segIdx + routeSeed, 1087) * 0.58,
     };
 
@@ -530,10 +925,12 @@ export function createTrackData(
       const microNoise = fbm2D(pt.x * 0.032 + routeSeed * 1.7, pt.z * 0.032 - routeSeed * 1.1);
       const wallBoost = (pt.hasStoneWallLeft ? 0.09 : 0) + (pt.hasStoneWallRight ? 0.09 : 0);
       const curveStress = Math.min(0.22, Math.abs(pt.curvature) * 6.5);
-      const distBridge = Math.min(
-        Math.abs(i - bridgeSampleIndex),
-        totalSamples - Math.abs(i - bridgeSampleIndex)
-      );
+      const distBridge = isClosedLoop
+        ? Math.min(
+            Math.abs(i - bridgeSampleIndex),
+            totalSamples - Math.abs(i - bridgeSampleIndex)
+          )
+        : Math.abs(i - bridgeSampleIndex);
       const dampBridgeBoost = distBridge <= 8 ? (1 - distBridge / 9) * 0.24 : 0;
       const woodAdj =
         patchTypeAt(pt.x - pt.rx * 13, pt.z - pt.rz * 13) === 'woodland' ||
@@ -551,8 +948,8 @@ export function createTrackData(
     }
   }
 
-  // Circular cosine-weighted smoothing (±4 samples) so transitions between road aging
-  // variants flow organically with zero hard edges anywhere on the loop (including the wrap seam)
+  // Cosine-weighted smoothing (±4 samples) so transitions between road aging
+  // variants flow organically with zero hard edges anywhere on the route
   const smoothRadius = 4;
   const weights: number[] = [];
   let weightTotal = 0;
@@ -568,7 +965,9 @@ export function createTrackData(
     let fSum = 0;
     let aSum = 0;
     for (let off = -smoothRadius; off <= smoothRadius; off++) {
-      const idx = (i + off + totalSamples) % totalSamples;
+      const idx = isClosedLoop
+        ? (i + off + totalSamples) % totalSamples
+        : Math.max(0, Math.min(totalSamples - 1, i + off));
       const w = weights[off + smoothRadius];
       cSum += rawCrack[idx] * w;
       mSum += rawMoss[idx] * w;
@@ -628,16 +1027,22 @@ export function createTrackData(
     heading: Math.atan2(bp.tx, bp.tz),
   };
 
-  // Build 8 evenly spaced checkpoints around the loop, keeping clear of the brook bridge span
+  // Build 8 evenly spaced checkpoints along the route, keeping clear of the brook bridge span
   const checkpoints: CheckpointDef[] = [];
   const cpCount = 8;
   for (let c = 0; c < cpCount; c++) {
-    // First checkpoint is ~180m ahead of spawn so player hits it shortly after starting
-    let idx = Math.floor(((c + 0.55) / cpCount) * totalSamples) % totalSamples;
-    const distToBridge = Math.min(
-      Math.abs(idx - bridgeSampleIndex),
-      totalSamples - Math.abs(idx - bridgeSampleIndex)
-    );
+    let idx = isClosedLoop
+      ? Math.floor(((c + 0.55) / cpCount) * totalSamples) % totalSamples
+      : Math.min(
+          totalSamples - 4,
+          Math.max(12, Math.floor(((c + 0.65) / (cpCount + 0.1)) * totalSamples))
+        );
+    const distToBridge = isClosedLoop
+      ? Math.min(
+          Math.abs(idx - bridgeSampleIndex),
+          totalSamples - Math.abs(idx - bridgeSampleIndex)
+        )
+      : Math.abs(idx - bridgeSampleIndex);
     if (distToBridge <= 7) {
       idx = (bridgeSampleIndex + 9) % totalSamples;
     }
@@ -685,7 +1090,13 @@ export function createTrackData(
     if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < points.length) {
       const windowRadius = 24;
       for (let off = -windowRadius; off <= windowRadius; off++) {
-        const idx = (hintIndex + off + points.length) % points.length;
+        const rawIdx = hintIndex + off;
+        if (!isClosedLoop && (rawIdx < 0 || rawIdx >= points.length)) {
+          continue;
+        }
+        const idx = isClosedLoop
+          ? (rawIdx + points.length) % points.length
+          : rawIdx;
         const p = points[idx];
         const dx = x - p.x;
         const dz = z - p.z;
@@ -732,8 +1143,12 @@ export function createTrackData(
     // Project onto BOTH incident segments (prev -> bestIdx AND bestIdx -> next) and pick the closer one.
     // This guarantees 100% C0-continuous elevation & road centerline with zero sawtooth bouncing!
     const total = points.length;
-    const prevIdx = (bestIdx - 1 + total) % total;
-    const nextIdx = (bestIdx + 1) % total;
+    const prevIdx = isClosedLoop
+      ? (bestIdx - 1 + total) % total
+      : Math.max(0, bestIdx - 1);
+    const nextIdx = isClosedLoop
+      ? (bestIdx + 1) % total
+      : Math.min(total - 1, bestIdx + 1);
 
     const projectOntoSegment = (idxA: number, idxB: number) => {
       const a = points[idxA];
@@ -779,6 +1194,8 @@ export function createTrackData(
     const dz = z - centerZ;
     const lateralOffset = dx * rx + dz * rz;
     const distance = Math.hypot(dx, dz);
+    const bankAngle = a.bankAngle + (b.bankAngle - a.bankAngle) * projT;
+    const slope = a.slope + (b.slope - a.slope) * projT;
 
     return {
       sampleIndex: bestSeg.idxA,
@@ -793,6 +1210,8 @@ export function createTrackData(
       lateralOffset,
       distance,
       onRoad: Math.abs(lateralOffset) <= ROAD_HALF_WIDTH + 0.35,
+      bankAngle,
+      slope,
       hasStoneWallLeft: projT < 0.5 ? a.hasStoneWallLeft : b.hasStoneWallLeft,
       hasStoneWallRight: projT < 0.5 ? a.hasStoneWallRight : b.hasStoneWallRight,
       zoneName: projT < 0.5 ? a.zoneName : b.zoneName,
@@ -812,6 +1231,16 @@ export function createTrackData(
 
     const rolling = (fbm2D(x * 0.0085 + 11.3, z * 0.0085 - 5.7) - 0.42) * 14.0;
     const detail = (valueNoise2D(x * 0.032, z * 0.032) - 0.5) * 2.2;
+
+    if (routeId === 'procedural') {
+      // Steep alpine massif rising along +X and -Z to support the 25% switchback climb up to ~265m
+      const eastAscent = Math.max(0, x + 12) * 0.55;
+      const northAscent = Math.max(0, 42 - z) * 0.19;
+      const alpineRidges =
+        smoothstep(210, 460, radial) *
+        (36 + 48 * fbm2D(x * 0.007 - 2.4, z * 0.007 + 5.3));
+      return 2.0 + eastAscent + northAscent + rolling * 0.85 + detail + alpineRidges;
+    }
 
     if (routeId === 'coastal') {
       // Dramatic sea-cliff drop into western turquoise ocean (x < -28), sunlit chalk downs inland east
@@ -873,25 +1302,37 @@ export function createTrackData(
 
   /**
    * Smoothly blends terrain elevation into the exact road height along the lane
-   * so tarmac, dry-stone walls, gates, and flora never clip or float, while
-   * gently carving the brook gully outside the roadbed beneath the stone bridge.
+   * (including superelevation banking on banked hairpin corners) so tarmac, dry-stone
+   * walls, gates, and flora never clip or float, while gently carving the brook gully
+   * outside the roadbed beneath the stone bridge.
    */
   function groundHeightAt(x: number, z: number): number {
     const road = queryRoad(x, z);
     const natural = baseValleyHeightAt(x, z);
 
-    // Flatten roadbed cleanly across tarmac, verge, and dry-stone wall corridor, then blend gently up to 38m
-    // so steep hillsides never ramp abruptly into the lane.
-    const flatRadius = ROAD_HALF_WIDTH + 5.8;
-    const blendOuter = 38.0;
+    // Flatten roadbed cleanly across tarmac, verge, and dry-stone wall corridor, then blend gently.
+    // On the procedural switchback climb, use a tighter blend radius (19.5m) so adjacent switchback tiers never overlap.
+    const flatRadius = isClosedLoop ? ROAD_HALF_WIDTH + 5.8 : ROAD_HALF_WIDTH + 3.0;
+    const blendOuter = isClosedLoop ? 38.0 : 19.5;
+
+    // Include superelevation banking offset (-lat * tan(bankAngle)) across the roadbed & verge
+    let targetRoadY = road.centerY;
+    if (road.bankAngle !== 0) {
+      const clampedLat = Math.max(
+        -flatRadius,
+        Math.min(flatRadius, road.lateralOffset)
+      );
+      targetRoadY -= clampedLat * Math.tan(road.bankAngle);
+    }
+
     let height: number;
     if (road.distance <= flatRadius) {
-      height = road.centerY;
+      height = targetRoadY;
     } else if (road.distance >= blendOuter) {
       height = natural;
     } else {
       const t = smoothstep(flatRadius, blendOuter, road.distance);
-      height = road.centerY * (1 - t) + natural * t;
+      height = targetRoadY * (1 - t) + natural * t;
     }
 
     // Carve a deep, wide, extended meandering brook valley passing beneath the stone bridge
@@ -907,7 +1348,10 @@ export function createTrackData(
 
     if (streamCrossDist < 15.5 && acrossAbs > ROAD_HALF_WIDTH + 0.65 && acrossAbs < 72) {
       const bankProfile = 1 - smoothstep(4.6, 15.5, streamCrossDist);
-      const roadClear = smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs);
+      const roadClear = isClosedLoop
+        ? smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs)
+        : smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs) *
+          smoothstep(flatRadius, flatRadius + 5.0, road.distance);
       const outerEnd = 1 - smoothstep(54, 72, acrossAbs);
       const channelMask = bankProfile * roadClear * outerEnd;
       const bedTargetY = bridgeSite.y - 3.45;
@@ -929,8 +1373,8 @@ export function createTrackData(
       return 'meadow';
     }
 
-    if (routeId === 'highland') {
-      // Purple heather ('clover') & russet bracken ('wheat') moors with pine stands
+    if (routeId === 'highland' || routeId === 'procedural') {
+      // Alpine heather ('clover') & bracken ('wheat') moors with pine stands
       const hNoise = valueNoise2D(x * 0.013 - 1.7, z * 0.013 + 4.2);
       if (hNoise > 0.68) return 'woodland';
       if (hNoise > 0.36) return 'clover';
@@ -965,23 +1409,25 @@ export function createTrackData(
   }
 
   /**
-   * Samples an interpolated centerline point at any arc-length s (mod totalLength)
-   * along the closed circuit, plus slope, curvature, and nearby gate check.
+   * Samples an interpolated centerline point at any arc-length s along the track,
+   * plus slope, curvature, bankAngle, and nearby gate check.
    */
   function sampleTrackAtS(rawS: number): TrackSampleAtS {
-    const sWrapped = ((rawS % totalLength) + totalLength) % totalLength;
+    const sWrapped = isClosedLoop
+      ? ((rawS % totalLength) + totalLength) % totalLength
+      : Math.max(0, Math.min(totalLength, rawS));
     const total = points.length;
-    let idxA = total - 1;
+    let idxA = isClosedLoop ? total - 1 : total - 2;
     for (let i = 0; i < total - 1; i++) {
       if (sWrapped >= points[i].s && sWrapped < points[i + 1].s) {
         idxA = i;
         break;
       }
     }
-    const idxB = (idxA + 1) % total;
+    const idxB = isClosedLoop ? (idxA + 1) % total : Math.min(total - 1, idxA + 1);
     const a = points[idxA];
     const b = points[idxB];
-    const segLen = idxB === 0 ? totalLength - a.s : b.s - a.s;
+    const segLen = idxB === 0 && isClosedLoop ? totalLength - a.s : b.s - a.s;
     const t = segLen > 1e-4 ? Math.max(0, Math.min(1, (sWrapped - a.s) / segLen)) : 0;
 
     const rawTx = a.tx + (b.tx - a.tx) * t;
@@ -991,12 +1437,20 @@ export function createTrackData(
     const tz = rawTz / tLen;
     const rx = -tz;
     const rz = tx;
-    const slope = segLen > 1e-3 ? (b.y - a.y) / segLen : 0;
+    const slope = isClosedLoop
+      ? segLen > 1e-3
+        ? (b.y - a.y) / segLen
+        : 0
+      : a.slope + (b.slope - a.slope) * t;
     const curvature = a.curvature + (b.curvature - a.curvature) * t;
+    const bankAngle = a.bankAngle + (b.bankAngle - a.bankAngle) * t;
 
     let nearRightGate = false;
     for (let off = -2; off <= 2; off++) {
-      if (points[(idxA + off + total) % total].hasFarmGateRight) {
+      const checkIdx = isClosedLoop
+        ? (idxA + off + total) % total
+        : Math.max(0, Math.min(total - 1, idxA + off));
+      if (points[checkIdx].hasFarmGateRight) {
         nearRightGate = true;
         break;
       }
@@ -1013,6 +1467,7 @@ export function createTrackData(
       rx,
       rz,
       curvature,
+      bankAngle,
       slope,
       nearRightGate,
       roadAging: lerpRoadAging(a.roadAging, b.roadAging, t),
@@ -1028,7 +1483,9 @@ export function createTrackData(
     const cp = checkpoints[c];
     const prevCp = checkpoints[(c - 1 + checkpoints.length) % checkpoints.length];
     const spanFromPrev =
-      ((cp.s - prevCp.s) % totalLength + totalLength) % totalLength || totalLength;
+      !isClosedLoop && c === 0
+        ? cp.s
+        : ((cp.s - prevCp.s) % totalLength + totalLength) % totalLength || totalLength;
 
     for (const remainingMeters of countdownDistances) {
       // Keep clean breathing room (~10m) after the previous checkpoint archway
@@ -1037,7 +1494,9 @@ export function createTrackData(
       const sample = sampleTrackAtS(cp.s - remainingMeters);
       // Do not draw roadside distance signs inside or overlapping the stone brook bridge span
       const rawBridgeDelta = Math.abs(sample.s - bridgeSite.s);
-      const bridgeArcDist = Math.min(rawBridgeDelta, totalLength - rawBridgeDelta);
+      const bridgeArcDist = isClosedLoop
+        ? Math.min(rawBridgeDelta, totalLength - rawBridgeDelta)
+        : rawBridgeDelta;
       if (bridgeArcDist < 19.5) continue;
 
       // Prefer right-hand verge (+1), switching cleanly to left verge (-1) near right-side farm gates
@@ -1073,6 +1532,8 @@ export function createTrackData(
   return {
     routeId,
     biome,
+    isClosedLoop,
+    ...(isClosedLoop ? {} : { proceduralSeed: proceduralSeedArg }),
     points,
     totalLength,
     checkpoints,
@@ -1093,4 +1554,5 @@ export function createTrackData(
     patchTypeAt,
   };
 }
+
 

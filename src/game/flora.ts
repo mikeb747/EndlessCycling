@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
   hash2D,
+  isPointInRiderForwardFov,
+  PROCEDURAL_FORWARD_FOV_DEG,
   ROAD_HALF_WIDTH,
   ROAD_SURFACE_OFFSET,
   WALL_OFFSET,
@@ -67,7 +69,8 @@ export interface WorldFloraSystem {
     cameraForward?: THREE.Vector3,
     timeOfDay?: number,
     bikeLightPos?: THREE.Vector3,
-    bikeLightDir?: THREE.Vector3
+    bikeLightDir?: THREE.Vector3,
+    riderHeading?: number
   ) => void;
   dispose: () => void;
 }
@@ -572,7 +575,15 @@ export function buildConformedTerrainHeights(
           1
         );
         const smoothInner = innerT * innerT * (3 - 2 * innerT);
-        y = Math.min(y, road.centerY - 0.14 * smoothInner);
+        const bankDrop =
+          road.bankAngle !== 0
+            ? -THREE.MathUtils.clamp(
+                road.lateralOffset,
+                -ROAD_HALF_WIDTH - 0.5,
+                ROAD_HALF_WIDTH + 0.5
+              ) * Math.tan(road.bankAngle)
+            : 0;
+        y = Math.min(y, road.centerY + bankDrop - 0.14 * smoothInner);
       }
 
       // Guarantee coarse terrain grid vertices along the extended brook channel sit cleanly below water (bs.y - 2.05)
@@ -615,18 +626,19 @@ export function buildConformedTerrainHeights(
     return heights[i11] + (1 - tx) * (heights[i01] - heights[i11]) + (1 - tz) * (heights[i10] - heights[i11]);
   }
 
-  // Pass 2: Exact triangle clearance pass across the entire closed loop (including mid-segments)
+  // Pass 2: Exact triangle clearance pass across the entire track (including mid-segments & banked hairpins)
   // Guarantees zero terrain triangles intrude above (roadSurfaceY - 0.045m) on Low, Medium, or High grids.
   const pts = track.points;
   const nPts = pts.length;
+  const segCount = track.isClosedLoop ? nPts : nPts - 1;
   const latChecks = [-ROAD_HALF_WIDTH, -3.4, -2.0, 0, 2.0, 3.4, ROAD_HALF_WIDTH];
   const clearanceMargin = 0.045;
 
   for (let pass = 0; pass < 3; pass++) {
     let adjustedAny = false;
-    for (let i = 0; i < nPts; i++) {
+    for (let i = 0; i < segCount; i++) {
       const a = pts[i];
-      const b = pts[(i + 1) % nPts];
+      const b = pts[track.isClosedLoop ? (i + 1) % nPts : i + 1];
       for (let sub = 0; sub < 2; sub++) {
         const frac = sub * 0.5;
         const px = a.x + (b.x - a.x) * frac;
@@ -634,13 +646,16 @@ export function buildConformedTerrainHeights(
         const pz = a.z + (b.z - a.z) * frac;
         const rx = a.rx + (b.rx - a.rx) * frac;
         const rz = a.rz + (b.rz - a.rz) * frac;
+        const bankAngle = a.bankAngle + (b.bankAngle - a.bankAngle) * frac;
+        const tanBank = bankAngle !== 0 ? Math.tan(bankAngle) : 0;
         const rLen = Math.hypot(rx, rz) || 1;
         const nrX = rx / rLen;
         const nrZ = rz / rLen;
-        const maxAllowedY = py + ROAD_SURFACE_OFFSET - clearanceMargin;
 
         for (let l = 0; l < latChecks.length; l++) {
           const lat = latChecks[l];
+          const bankLift = -lat * tanBank;
+          const maxAllowedY = py + bankLift + ROAD_SURFACE_OFFSET - clearanceMargin;
           const mx = px + nrX * lat;
           const mz = pz + nrZ * lat;
           const fx = (mx - x0) / step;
@@ -778,21 +793,34 @@ function buildTerrainMesh(
       temp.lerp(colFell, tFell * 0.72);
     }
 
-    // Exposed stony mountain tops (Highland & highest Dales peaks) and steep rock/chalk cliffs next to the road
+    // Exposed stony mountain tops (Highland, Procedural & highest Dales peaks) and steep rock/chalk cliffs next to the road
     const rockTarget =
       track.routeId === 'coastal'
         ? colChalk
-        : track.routeId === 'highland'
+        : track.routeId === 'highland' || track.routeId === 'procedural'
           ? colGranite
           : colRock;
     const summitStart =
-      track.routeId === 'highland' ? 40 : track.routeId === 'coastal' ? 999 : 52;
+      track.routeId === 'highland'
+        ? 40
+        : track.routeId === 'procedural'
+          ? 75
+          : track.routeId === 'coastal'
+            ? 999
+            : 52;
     if (y > summitStart) {
       const tSummit = Math.min(1, (y - summitStart) / 28);
-      temp.lerp(rockTarget, tSummit * (track.routeId === 'highland' ? 0.82 : 0.5));
+      temp.lerp(
+        rockTarget,
+        tSummit * (track.routeId === 'highland' || track.routeId === 'procedural' ? 0.82 : 0.5)
+      );
     }
     const steepStart =
-      track.routeId === 'coastal' ? 0.06 : track.routeId === 'highland' ? 0.1 : 0.14;
+      track.routeId === 'coastal'
+        ? 0.06
+        : track.routeId === 'highland' || track.routeId === 'procedural'
+          ? 0.1
+          : 0.14;
     if (steep > steepStart) {
       const tSteep = Math.min(1, (steep - steepStart) / 0.14);
       temp.lerp(rockTarget, tSteep * (track.routeId === 'coastal' ? 0.82 : 0.68));
@@ -859,12 +887,18 @@ function buildRoadMesh(
   const _right = new THREE.Vector3();
   const _roadN = new THREE.Vector3();
 
-  // 1. Main paved road ribbon with clean analytical surface normals
-  for (let i = 0; i <= n; i++) {
+  const rowCount = track.isClosedLoop ? n + 1 : n;
+  const segCount = track.isClosedLoop ? n : n - 1;
+
+  // 1. Main paved road ribbon with clean analytical surface normals (including superelevation banking on banked corners)
+  for (let i = 0; i < rowCount; i++) {
     const p = pts[i % n];
     const s = i === n ? track.totalLength : p.s;
     const roadY = p.y + ROAD_SURFACE_OFFSET;
     const v = (s / track.totalLength) * vLoopRepeats;
+    const tanBank = p.bankAngle !== 0 ? Math.tan(p.bankAngle) : 0;
+    const sinBank = p.bankAngle !== 0 ? Math.sin(p.bankAngle) : 0;
+    const cosBank = p.bankAngle !== 0 ? Math.cos(p.bankAngle) : 1;
 
     _fwd.set(p.tx, p.ty, p.tz).normalize();
     _right.set(p.rx, 0, p.rz).normalize();
@@ -876,13 +910,14 @@ function buildRoadMesh(
       const lat = (f * 2 - 1) * ROAD_HALF_WIDTH;
       const x = p.x + p.rx * lat;
       const z = p.z + p.rz * lat;
-      const y = roadY + crownLift[j];
+      const bankLift = -lat * tanBank;
+      const y = roadY + bankLift + crownLift[j];
 
-      // Gentle crown lateral tilt (at most ~0.008 slope, completely continuous across road width)
+      // Gentle crown lateral tilt + superelevation bank rotation around forward tangent
       const crownTilt = (f - 0.5) * 0.014;
-      const nx = _roadN.x + _right.x * crownTilt;
-      const ny = _roadN.y;
-      const nz = _roadN.z + _right.z * crownTilt;
+      const nx = _roadN.x * cosBank + _right.x * (sinBank + crownTilt);
+      const ny = _roadN.y * cosBank;
+      const nz = _roadN.z * cosBank + _right.z * (sinBank + crownTilt);
       const nLen = Math.hypot(nx, ny, nz) || 1;
 
       positions.push(x, y, z);
@@ -897,28 +932,19 @@ function buildRoadMesh(
     }
   }
 
-  for (let i = 0; i < n; i++) {
-    const rowA = i * roadCols;
-    const rowB = (i + 1) * roadCols;
-    for (let j = 0; j < roadCols - 1; j++) {
-      const a = rowA + j;
-      const b = rowA + j + 1;
-      const c = rowB + j;
-      const d = rowB + j + 1;
-      // Counter-clockwise from above (+Y normal)
-      indices.push(a, b, c, b, d, c);
-    }
-  }
-
   // 2. Separate left & right sloped dirt embankment skirts tucked cleanly into the grass terrain
+  const skirtBases: [number, number] = [0, 0];
   for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
     const side = sideIdx === 0 ? -1 : 1;
     const skirtBase = positions.length / 3;
+    skirtBases[sideIdx] = skirtBase;
 
-    for (let i = 0; i <= n; i++) {
+    for (let i = 0; i < rowCount; i++) {
       const p = pts[i % n];
       const s = i === n ? track.totalLength : p.s;
-      const roadY = p.y + ROAD_SURFACE_OFFSET;
+      const tanBank = p.bankAngle !== 0 ? Math.tan(p.bankAngle) : 0;
+      const edgeBankLift = -side * ROAD_HALF_WIDTH * tanBank;
+      const roadY = p.y + edgeBankLift + ROAD_SURFACE_OFFSET;
       const v = (s / track.totalLength) * vLoopRepeats;
 
       const edgeX = p.x + p.rx * side * ROAD_HALF_WIDTH;
@@ -958,11 +984,25 @@ function buildRoadMesh(
         p.roadAging.surfaceAge
       );
     }
+  }
 
-    for (let i = 0; i < n; i++) {
-      const rowA = skirtBase + i * 2;
-      const rowB = skirtBase + (i + 1) * 2;
-      indices.push(rowA, rowA + 1, rowB, rowA + 1, rowB + 1, rowB);
+  // Group triangles per longitudinal segment `i` (24 paved + 6 left skirt + 6 right skirt = 36 indices/segment)
+  // so procedural routes can dynamically cull all road & skirt segments behind the rider via setDrawRange!
+  for (let i = 0; i < segCount; i++) {
+    const rowA = i * roadCols;
+    const rowB = (i + 1) * roadCols;
+    for (let j = 0; j < roadCols - 1; j++) {
+      const a = rowA + j;
+      const b = rowA + j + 1;
+      const c = rowB + j;
+      const d = rowB + j + 1;
+      // Counter-clockwise from above (+Y normal)
+      indices.push(a, b, c, b, d, c);
+    }
+    for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+      const sRowA = skirtBases[sideIdx] + i * 2;
+      const sRowB = skirtBases[sideIdx] + (i + 1) * 2;
+      indices.push(sRowA, sRowA + 1, sRowB, sRowA + 1, sRowB + 1, sRowB);
     }
   }
 
@@ -1652,15 +1692,38 @@ export function createWorldFloraSystem(
     }
   };
 
+  const isProceduralRoute = track.routeId === 'procedural';
+  const fovCullTargets: Array<{
+    obj: THREE.Object3D;
+    x: number;
+    z: number;
+    radius: number;
+  }> = [];
+
+  const registerFovCullTarget = (
+    obj: THREE.Object3D,
+    x: number,
+    z: number,
+    radius: number
+  ) => {
+    if (isProceduralRoute) {
+      fovCullTargets.push({ obj, x, z, radius });
+    }
+  };
+
   for (let i = 0; i < track.points.length; i++) {
     const p = track.points[i];
     const yaw = Math.atan2(p.tx, p.tz);
 
     // Leave clean opening for wooden 5-bar farm gates
+    const nextPt = track.isClosedLoop
+      ? track.points[(i + 1) % track.points.length]
+      : track.points[Math.min(track.points.length - 1, i + 1)];
+    const prevPt = track.isClosedLoop
+      ? track.points[(i - 1 + track.points.length) % track.points.length]
+      : track.points[Math.max(0, i - 1)];
     const nearRightGate =
-      p.hasFarmGateRight ||
-      track.points[(i + 1) % track.points.length].hasFarmGateRight ||
-      track.points[(i - 1 + track.points.length) % track.points.length].hasFarmGateRight;
+      p.hasFarmGateRight || nextPt.hasFarmGateRight || prevPt.hasFarmGateRight;
 
     if (p.hasStoneWallLeft) {
       const wx = p.x - p.rx * WALL_OFFSET;
@@ -1692,6 +1755,7 @@ export function createWorldFloraSystem(
       gate.rotation.y = yaw + Math.PI / 2;
       freezeStaticObjectHierarchy(gate);
       roadDetailsGroup.add(gate);
+      registerFovCullTarget(gate, gx, gz, 5.5);
     }
   }
 
@@ -1704,18 +1768,35 @@ export function createWorldFloraSystem(
     castShadow: boolean,
     receiveShadow: boolean
   ) {
-    const quadIndices: [number[], number[], number[], number[]] = [[], [], [], []];
+    // On procedural routes, use a 4x4 spatial grid (16 cells) so chunks behind the rider or outside the
+    // 85-degree forward FOV cone have tight bounding spheres; keep 2x2 (4 quadrants) on existing routes.
+    const gridDim = isProceduralRoute ? 4 : 2;
+    const cellCount = gridDim * gridDim;
+    const cellBuckets: number[][] = Array.from({ length: cellCount }, () => []);
+
     for (let i = 0; i < transforms.length; i++) {
       const el = transforms[i].elements;
       const wx = el[12];
       const wz = el[14];
-      const qx = wx >= TERRAIN_CENTER_X ? 1 : 0;
-      const qz = wz >= TERRAIN_CENTER_Z ? 2 : 0;
-      quadIndices[qx + qz].push(i);
+      if (!isProceduralRoute) {
+        const qx = wx >= TERRAIN_CENTER_X ? 1 : 0;
+        const qz = wz >= TERRAIN_CENTER_Z ? 2 : 0;
+        cellBuckets[qx + qz].push(i);
+      } else {
+        const gx = Math.max(
+          0,
+          Math.min(gridDim - 1, Math.floor(((wx - (track.bounds.minX - 20)) / Math.max(40, track.bounds.maxX - track.bounds.minX + 40)) * gridDim))
+        );
+        const gz = Math.max(
+          0,
+          Math.min(gridDim - 1, Math.floor(((wz - (track.bounds.minZ - 20)) / Math.max(40, track.bounds.maxZ - track.bounds.minZ + 40)) * gridDim))
+        );
+        cellBuckets[gz * gridDim + gx].push(i);
+      }
     }
 
-    for (let q = 0; q < 4; q++) {
-      const bucket = quadIndices[q];
+    for (let q = 0; q < cellCount; q++) {
+      const bucket = cellBuckets[q];
       if (bucket.length === 0) continue;
       const inst = new THREE.InstancedMesh(geo, mat, bucket.length);
       inst.castShadow = castShadow;
@@ -1731,6 +1812,14 @@ export function createWorldFloraSystem(
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
       inst.computeBoundingSphere();
       parentGroup.add(inst);
+      if (inst.boundingSphere) {
+        registerFovCullTarget(
+          inst,
+          inst.boundingSphere.center.x,
+          inst.boundingSphere.center.z,
+          inst.boundingSphere.radius
+        );
+      }
     }
   }
 
@@ -1797,6 +1886,7 @@ export function createWorldFloraSystem(
     arch.rotation.y = Math.atan2(cp.tx, cp.tz);
     freezeStaticObjectHierarchy(arch);
     roadDetailsGroup.add(arch);
+    registerFovCullTarget(arch, cp.x, cp.z, 7.5);
   }
 
   // 3b. Procedural Roadside Distance Marker Posts
@@ -1925,6 +2015,7 @@ export function createWorldFloraSystem(
       faceMesh.updateMatrix();
       faceMesh.matrixAutoUpdate = false;
       roadDetailsGroup.add(faceMesh);
+      registerFovCullTarget(faceMesh, m.x, m.z, 2.5);
     }
 
     for (const inst of [plinthInst, shaftInst, capInst, collarInst, backingInst, reflectorInst]) {
@@ -2101,7 +2192,8 @@ export function createWorldFloraSystem(
     if (patch !== 'woodland' && hash2D(k, 229) > 0.42) continue;
 
     const ty = track.groundHeightAt(rx, rz);
-    if (ty > 42 || ty < biomeWaterLevel) continue;
+    const maxValleyTreeY = isProceduralRoute ? 275 : 42;
+    if (ty > maxValleyTreeY || ty < biomeWaterLevel) continue;
 
     const baseCol = treePalette[Math.floor(hash2D(k, 233) * treePalette.length)].clone();
     if (patch === 'woodland') {
@@ -2879,9 +2971,13 @@ export function createWorldFloraSystem(
       for (let k = 0; k < subPatches; k++) {
         // Interpolate cleanly along track.points around index i for exact tarmac position & slope
         const ptDelta = (hash2D(i * 13 + k, 907) - 0.5) * 1.9;
-        const rawIdx = ((i + ptDelta) % totalPts + totalPts) % totalPts;
+        const rawIdx = track.isClosedLoop
+          ? ((i + ptDelta) % totalPts + totalPts) % totalPts
+          : Math.max(0, Math.min(totalPts - 1.001, i + ptDelta));
         const idxA = Math.floor(rawIdx);
-        const idxB = (idxA + 1) % totalPts;
+        const idxB = track.isClosedLoop
+          ? (idxA + 1) % totalPts
+          : Math.min(totalPts - 1, idxA + 1);
         const frac = rawIdx - idxA;
         const pA = track.points[idxA];
         const pB = track.points[idxB];
@@ -2891,6 +2987,7 @@ export function createWorldFloraSystem(
         const cz = THREE.MathUtils.lerp(pA.z, pB.z, frac);
         const rxDir = THREE.MathUtils.lerp(pA.rx, pB.rx, frac);
         const rzDir = THREE.MathUtils.lerp(pA.rz, pB.rz, frac);
+        const bankAngle = THREE.MathUtils.lerp(pA.bankAngle, pB.bankAngle, frac);
         const rLen = Math.hypot(rxDir, rzDir) || 1;
         const rx = rxDir / rLen;
         const rz = rzDir / rLen;
@@ -2904,11 +3001,12 @@ export function createWorldFloraSystem(
 
         const dx = cx + rx * lat;
         const dz = cz + rz * lat;
-        const dy = cy + ROAD_SURFACE_OFFSET + TARMAC_DECAL_ROAD_CLEARANCE;
+        const bankLift = bankAngle !== 0 ? -lat * Math.tan(bankAngle) : 0;
+        const dy = cy + bankLift + ROAD_SURFACE_OFFSET + TARMAC_DECAL_ROAD_CLEARANCE;
 
         // Align decal plane cleanly with the sloped road surface to avoid any clipping or floating
         patchFwd.set(pB.x - pA.x, pB.y - pA.y, pB.z - pA.z).normalize();
-        patchRight.set(rx, 0, rz).normalize();
+        patchRight.set(rx, -Math.tan(bankAngle), rz).normalize();
         patchNormal.crossVectors(patchFwd, patchRight).normalize();
         if (patchNormal.y < 0) patchNormal.negate();
         if (patchNormal.lengthSq() < 0.01) patchNormal.copy(roadUp);
@@ -3209,12 +3307,43 @@ export function createWorldFloraSystem(
     cameraForward?: THREE.Vector3,
     timeOfDay?: number,
     bikeLightPos?: THREE.Vector3,
-    bikeLightDir?: THREE.Vector3
+    bikeLightDir?: THREE.Vector3,
+    riderHeading?: number
   ) {
     // Infer weather from roadWetness if not explicitly provided
     const effectiveWeather: WeatherMode =
       weather ?? (roadWetness >= 0.95 ? 'storm' : roadWetness >= 0.6 ? 'rain' : roadWetness >= 0.15 ? 'fog' : 'clear');
     const daylight = atmo ? atmo.daylightFactor : 1 - nightGlow;
+
+    // On the procedural route, ignore everything behind the rider and cull scene objects to the 85-degree forward FOV cone
+    if (isProceduralRoute && anchorPos) {
+      const heading =
+        riderHeading !== undefined
+          ? riderHeading
+          : cameraForward && cameraForward.lengthSq() > 1e-6
+            ? Math.atan2(cameraForward.x, cameraForward.z)
+            : track.spawnPoint.heading;
+
+      // Skip all road surface & skirt triangles behind the rider
+      const riderRoad = track.queryRoad(anchorPos.x, anchorPos.z);
+      const totalSegs = Math.max(1, track.points.length - 1);
+      const startSeg = Math.max(0, Math.min(totalSegs - 1, riderRoad.sampleIndex - 2));
+      roadMesh.geometry.setDrawRange(startSeg * 36, (totalSegs - startSeg) * 36);
+
+      // Cull spatial flora/wall chunks, checkpoint arches, farm gates, and distance signs outside the 85° forward FOV cone
+      for (let i = 0; i < fovCullTargets.length; i++) {
+        const target = fovCullTargets[i];
+        target.obj.visible = isPointInRiderForwardFov(
+          anchorPos.x,
+          anchorPos.z,
+          heading,
+          target.x,
+          target.z,
+          PROCEDURAL_FORWARD_FOV_DEG,
+          target.radius
+        );
+      }
+    }
 
     // Update procedural wind shader uniforms for all trees, trunks, bushes, grass & wildflowers
     const windState = computeProceduralWindState(effectiveWeather, windStrength, elapsed, daylight);

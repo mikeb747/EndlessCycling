@@ -1,3 +1,4 @@
+import { PROCEDURAL_FORWARD_FOV_DEG } from './track';
 import type {
   AdvancedGraphicsSettings,
   BikeModelType,
@@ -6,6 +7,7 @@ import type {
   GraphicsConfig,
   GraphicsQuality,
   RiderModelType,
+  RouteId,
 } from './types';
 
 export const GRAPHICS_PRESETS: readonly GraphicsQuality[] = ['low', 'medium', 'high'] as const;
@@ -123,13 +125,18 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
  * Pure deterministic target vertical Field of View for the active camera mode & speed.
  * Uses the user's base Rider FoV (default 70°) and derives consistent Shoulder, Chase,
  * and live Title preview FoV values with subtle speed widening.
+ * On the procedural route, strictly focuses on an 85-degree forward FOV in front of the rider.
  */
 export function computeCameraTargetFov(
   baseFov: number,
   cameraMode: CameraMode,
   phase: GamePhase,
-  speedFrac: number
+  speedFrac: number,
+  routeId?: RouteId
 ): number {
+  if (routeId === 'procedural') {
+    return PROCEDURAL_FORWARD_FOV_DEG;
+  }
   const clampedBase = clampFov(baseFov);
   const s = Math.max(0, Math.min(1, speedFrac));
   if (phase === 'title' || cameraMode === 'showcase') {

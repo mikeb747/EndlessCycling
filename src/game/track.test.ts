@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTrackData, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET, WALL_OFFSET } from './track';
+import {
+  createTrackData,
+  isPointInRiderForwardFov,
+  PROCEDURAL_FORWARD_FOV_DEG,
+  ROAD_HALF_WIDTH,
+  ROAD_SURFACE_OFFSET,
+  WALL_OFFSET,
+} from './track';
 import { buildConformedTerrainHeights } from './flora';
 
 test('track forms a closed scenic loop with valid checkpoints and spawn', () => {
@@ -255,5 +262,118 @@ test('procedural road aging variants generate diverse cracks, edge moss, and fad
     const sSample = track.sampleTrackAtS(track.totalLength * 0.37);
     assert.ok(sSample.roadAging.crackIntensity >= 0 && sSample.roadAging.crackIntensity <= 1);
   }
+});
+
+test('procedural route is a non-loop point-to-point climb with 25% climbs and banked hairpin corners while leaving existing scenes unchanged', () => {
+  // Existing 4 scenes remain closed loops with 0 banking
+  for (const id of ['dales', 'coastal', 'highland', 'autumn'] as const) {
+    const loopTrack = createTrackData(id);
+    assert.equal(loopTrack.isClosedLoop, true, `${id} must remain a closed loop`);
+    const maxLoopBank = Math.max(...loopTrack.points.map((p) => Math.abs(p.bankAngle)));
+    assert.equal(maxLoopBank, 0, `${id} must retain zero bankAngle`);
+  }
+
+  const proc = createTrackData('procedural');
+  assert.equal(proc.routeId, 'procedural');
+  assert.equal(proc.isClosedLoop, false, 'procedural route must NOT be a loop');
+
+  const first = proc.points[0];
+  const last = proc.points[proc.points.length - 1];
+  const endToStartGap = Math.hypot(last.x - first.x, last.z - first.z);
+  assert.ok(
+    endToStartGap > 150,
+    `procedural point-to-point route must not loop back to start (gap=${endToStartGap.toFixed(1)}m)`
+  );
+  assert.ok(
+    last.y - first.y > 200,
+    `procedural climb should ascend >200m vertically (climbed ${(last.y - first.y).toFixed(1)}m)`
+  );
+
+  // Verify sustained 25% climbs (slope = dy/ds >= 0.245)
+  let maxSlope = 0;
+  let steepClimbSamples = 0;
+  let maxPositiveBankDeg = 0;
+  let maxNegativeBankDeg = 0;
+  for (const pt of proc.points) {
+    if (pt.slope > maxSlope) maxSlope = pt.slope;
+    if (pt.slope >= 0.235) steepClimbSamples++;
+    const bankDeg = (pt.bankAngle * 180) / Math.PI;
+    if (bankDeg > maxPositiveBankDeg) maxPositiveBankDeg = bankDeg;
+    if (bankDeg < maxNegativeBankDeg) maxNegativeBankDeg = bankDeg;
+  }
+
+  assert.ok(
+    maxSlope >= 0.245 && maxSlope <= 0.26,
+    `expected 25% climbs (slope ~0.25), got maxSlope=${maxSlope.toFixed(4)}`
+  );
+  assert.ok(
+    steepClimbSamples >= 120,
+    `expected sustained 25% climb ramps across switchback legs, got ${steepClimbSamples} samples`
+  );
+  assert.ok(
+    maxPositiveBankDeg >= 18,
+    `expected right-hand hairpin superelevation banking >= 18 deg, got ${maxPositiveBankDeg.toFixed(1)} deg`
+  );
+  assert.ok(
+    maxNegativeBankDeg <= -18,
+    `expected left-hand hairpin superelevation banking <= -18 deg, got ${maxNegativeBankDeg.toFixed(1)} deg`
+  );
+
+  // Verify banked superelevation tilts the physical road surface across a hairpin apex
+  const bankedApex = proc.points.find((p) => Math.abs(p.bankAngle) > 0.3)!;
+  assert.ok(bankedApex, 'expected a strongly banked hairpin apex sample');
+  const innerX = bankedApex.x + bankedApex.rx * (ROAD_HALF_WIDTH * 0.8);
+  const innerZ = bankedApex.z + bankedApex.rz * (ROAD_HALF_WIDTH * 0.8);
+  const outerX = bankedApex.x - bankedApex.rx * (ROAD_HALF_WIDTH * 0.8);
+  const outerZ = bankedApex.z - bankedApex.rz * (ROAD_HALF_WIDTH * 0.8);
+  const innerY = proc.groundHeightAt(innerX, innerZ);
+  const outerY = proc.groundHeightAt(outerX, outerZ);
+  assert.ok(
+    Math.abs(outerY - innerY) > 1.2,
+    `expected banked hairpin cross-fall > 1.2m across road width, got ${Math.abs(outerY - innerY).toFixed(2)}m`
+  );
+
+  // Conformed terrain mesh must stay strictly below the banked road surface across the entire procedural climb
+  const conformed = buildConformedTerrainHeights(proc, 1040, 96);
+  let intrusions = 0;
+  for (let i = 0; i < proc.points.length; i += 2) {
+    const p = proc.points[i];
+    for (const lat of [-ROAD_HALF_WIDTH, 0, ROAD_HALF_WIDTH]) {
+      const wx = p.x + p.rx * lat;
+      const wz = p.z + p.rz * lat;
+      const bankedRoadY = p.y - lat * Math.tan(p.bankAngle) + ROAD_SURFACE_OFFSET;
+      const terrainY = conformed.sampleMeshHeight(wx, wz);
+      if (terrainY - bankedRoadY > -0.01) {
+        intrusions++;
+      }
+    }
+  }
+  assert.equal(intrusions, 0, `expected 0 terrain intrusions on banked procedural climb, got ${intrusions}`);
+});
+
+test('isPointInRiderForwardFov ignores everything behind the rider and outside the 85-degree forward cone', () => {
+  assert.equal(PROCEDURAL_FORWARD_FOV_DEG, 85);
+  // Rider at origin facing +Z (heading = 0)
+  const rx = 0;
+  const rz = 0;
+  const heading = 0;
+
+  // Dead ahead (+Z): visible
+  assert.equal(isPointInRiderForwardFov(rx, rz, heading, 0, 50, 85, 0), true);
+  // Inside 85° cone (+38° off forward, < 42.5° half-angle): visible
+  assert.equal(
+    isPointInRiderForwardFov(rx, rz, heading, Math.sin((38 * Math.PI) / 180) * 50, Math.cos((38 * Math.PI) / 180) * 50, 85, 0),
+    true
+  );
+  // Outside 85° cone (+52° off forward, > 42.5° half-angle): culled
+  assert.equal(
+    isPointInRiderForwardFov(rx, rz, heading, Math.sin((52 * Math.PI) / 180) * 50, Math.cos((52 * Math.PI) / 180) * 50, 85, 0),
+    false
+  );
+  // Directly to the side (90°): culled
+  assert.equal(isPointInRiderForwardFov(rx, rz, heading, 50, 0, 85, 0), false);
+  // Behind the rider (-Z): ignored even with a bounding radius smaller than distance behind
+  assert.equal(isPointInRiderForwardFov(rx, rz, heading, 0, -25, 85, 5), false);
+  assert.equal(isPointInRiderForwardFov(rx, rz, heading, 10, -80, 85, 10), false);
 });
 

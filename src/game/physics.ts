@@ -191,7 +191,7 @@ export function stepVehicle(
   }
 
   // Crisp bicycle turning kinematics (wheelbase ~1.08m, scaled gently for stable highway feel)
-  const effectiveWheelBase = 1.65;
+  const effectiveWheelBase = !track.isClosedLoop ? 1.38 : 1.65;
   const angularVel = (next.speed / effectiveWheelBase) * Math.tan(next.steerAngle);
   next.heading += angularVel * dt;
   next.lateralSpeed = 0;
@@ -211,6 +211,22 @@ export function stepVehicle(
   next.onRoad = road.onRoad;
   next.trackS = road.s;
   next.zoneName = road.zoneName;
+
+  // On procedural climb route: apply 25% climb gradient resistance + low-gear climbing torque & banked hairpin turn support
+  if (!track.isClosedLoop) {
+    if (road.slope > 0.005 && next.speed > 0) {
+      const climbGravityDecel = road.slope * 6.8;
+      const lowGearClimbTorque = input.throttle > 0 ? input.throttle * road.slope * 5.2 : 0;
+      next.speed = Math.max(
+        input.throttle > 0 ? 4.2 : 0,
+        next.speed + (lowGearClimbTorque - climbGravityDecel) * dt
+      );
+    }
+    if (Math.abs(road.bankAngle) > 0.005 && next.onRoad && next.speed > 0.5) {
+      // Superelevation banking naturally helps carve the bike through tight 156° hairpin turns
+      next.heading += Math.tan(road.bankAngle) * (next.speed / 13.5) * 0.36 * dt;
+    }
+  }
 
   const leftLimit = road.hasStoneWallLeft ? WALL_OFFSET - 0.85 : OUTER_DRIVE_LIMIT;
   const rightLimit = road.hasStoneWallRight ? WALL_OFFSET - 0.85 : OUTER_DRIVE_LIMIT;
@@ -252,8 +268,10 @@ export function stepVehicle(
   next.y = groundY;
   next.pitch += (slopePitch - next.pitch) * (1 - Math.exp(-10 * dt));
 
-  // Authentic bicycle lean INTO corners (negative roll leans right when turning right, left when turning left)
-  const targetLean = Math.max(-0.34, Math.min(0.34, -angularVel * Math.min(1, next.speed / 10) * 0.28));
+  // Authentic bicycle lean INTO corners + superelevated hairpin banking roll
+  const steerLean = Math.max(-0.34, Math.min(0.34, -angularVel * Math.min(1, next.speed / 10) * 0.28));
+  const bankRoll = !track.isClosedLoop ? -road.bankAngle * 0.72 : 0;
+  const targetLean = Math.max(-0.55, Math.min(0.55, steerLean + bankRoll));
   next.roll += (targetLean - next.roll) * (1 - Math.exp(-9.5 * dt));
 
   // 22-gear drivetrain & pedaling cadence
@@ -265,7 +283,7 @@ export function stepVehicle(
     next.cadenceRpm + (cadenceRpm - next.cadenceRpm) * (1 - Math.exp(-10 * dt))
   );
 
-  // Checkpoint & Lap progression
+  // Checkpoint & Lap / Open-Stage Summit progression
   let passedCheckpoint = false;
   let completedLap = false;
   const targetCp = track.checkpoints[next.nextCheckpointIndex];
@@ -282,10 +300,29 @@ export function stepVehicle(
       }
       next.lap += 1;
       next.lapTime = 0;
-      next.recentCheckpointName = `Lap ${next.lap - 1} Complete`;
+      next.recentCheckpointName = track.isClosedLoop
+        ? `Lap ${next.lap - 1} Complete`
+        : `Summit Reached · Ascent ${next.lap - 1} Complete`;
       next.recentCheckpointTimer = 3.2;
     }
     next.nextCheckpointIndex = nextIdx;
+  }
+
+  // On open point-to-point procedural climb: reset cleanly to valley start once riding past the summit finish
+  if (!track.isClosedLoop && road.sampleIndex >= track.points.length - 3) {
+    completedLap = true;
+    if (next.bestLapTime === null || next.lapTime < next.bestLapTime) {
+      next.bestLapTime = next.lapTime;
+    }
+    next.x = track.spawnPoint.x;
+    next.y = track.spawnPoint.y;
+    next.z = track.spawnPoint.z;
+    next.heading = track.spawnPoint.heading;
+    next.nextCheckpointIndex = 0;
+    next.lap += 1;
+    next.lapTime = 0;
+    next.recentCheckpointName = 'Summit Reached · Stage Complete';
+    next.recentCheckpointTimer = 3.2;
   }
 
   return { state: next, passedCheckpoint, completedLap, hitWall };
@@ -293,7 +330,7 @@ export function stepVehicle(
 
 /**
  * Smooth centerline pure-pursuit autopilot used on the live Title screen
- * so the cyclist rides naturally around the entire valley loop without hitting walls.
+ * so the cyclist rides naturally around the entire valley loop (or up the open procedural climb) without hitting walls.
  */
 export function computeTitleAutopilotInput(
   state: VehicleState,
@@ -302,10 +339,16 @@ export function computeTitleAutopilotInput(
   const road = track.queryRoad(state.x, state.z);
   const totalPts = track.points.length;
   const spacing = track.totalLength / Math.max(1, totalPts);
-  const lookAheadMeters = 13 + Math.min(7, Math.max(0, state.speed) * 0.45);
+  const lookAheadMeters = !track.isClosedLoop
+    ? 9.5 + Math.min(4.5, Math.max(0, state.speed) * 0.35)
+    : 13 + Math.min(7, Math.max(0, state.speed) * 0.45);
   const lookAheadSteps = Math.max(2, Math.round(lookAheadMeters / Math.max(0.1, spacing)));
-  const lookIdx = (road.sampleIndex + lookAheadSteps) % totalPts;
-  const farLookIdx = (road.sampleIndex + Math.round(lookAheadSteps * 1.8)) % totalPts;
+  const lookIdx = track.isClosedLoop
+    ? (road.sampleIndex + lookAheadSteps) % totalPts
+    : Math.min(totalPts - 1, road.sampleIndex + lookAheadSteps);
+  const farLookIdx = track.isClosedLoop
+    ? (road.sampleIndex + Math.round(lookAheadSteps * 1.8)) % totalPts
+    : Math.min(totalPts - 1, road.sampleIndex + Math.round(lookAheadSteps * 1.8));
   const lookPt = track.points[lookIdx];
   const farPt = track.points[farLookIdx];
 
@@ -314,7 +357,7 @@ export function computeTitleAutopilotInput(
     Math.sin(desiredHeading - state.heading),
     Math.cos(desiredHeading - state.heading)
   );
-  const steer = Math.max(-1, Math.min(1, headingErr * 2.25));
+  const steer = Math.max(-1, Math.min(1, headingErr * (!track.isClosedLoop ? 2.65 : 2.25)));
 
   // Ease cruising speed gently through sharper valley bends (~24-31 km/h scenic touring pace)
   const upcomingCurve = Math.max(Math.abs(lookPt.curvature), Math.abs(farPt.curvature));
