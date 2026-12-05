@@ -3,6 +3,7 @@ import type {
   AdvancedGraphicsSettings,
   BikeModelType,
   CameraMode,
+  EnvironmentAssetPackMode,
   GamePhase,
   GraphicsConfig,
   GraphicsQuality,
@@ -21,6 +22,10 @@ export const DEFAULT_RIDER_MODEL: RiderModelType = 'detailed';
 export const BIKE_MODELS: readonly BikeModelType[] = ['classic', 'white'] as const;
 
 export const DEFAULT_BIKE_MODEL: BikeModelType = 'classic';
+
+export const ASSET_PACK_MODES: readonly EnvironmentAssetPackMode[] = ['auto', 'procedural'] as const;
+
+export const DEFAULT_ASSET_PACK_MODE: EnvironmentAssetPackMode = 'auto';
 
 export function getDefaultRiderModelForQuality(quality: GraphicsQuality): RiderModelType {
   return quality === 'low' ? 'classic' : 'detailed';
@@ -53,6 +58,7 @@ export const DEFAULT_ADVANCED_GRAPHICS: AdvancedGraphicsSettings = {
   particles: true,
   fpsOverlay: true,
   uncappedFps: true,
+  assetPackMode: DEFAULT_ASSET_PACK_MODE,
 };
 
 export function isGraphicsQuality(value: unknown): value is GraphicsQuality {
@@ -65,6 +71,10 @@ export function isRiderModel(value: unknown): value is RiderModelType {
 
 export function isBikeModel(value: unknown): value is BikeModelType {
   return value === 'classic' || value === 'white';
+}
+
+export function isEnvironmentAssetPackMode(value: unknown): value is EnvironmentAssetPackMode {
+  return value === 'auto' || value === 'procedural';
 }
 
 export function clampFov(value: number): number {
@@ -118,6 +128,9 @@ export function normalizeAdvancedGraphics(raw: unknown): AdvancedGraphicsSetting
     particles: typeof obj.particles === 'boolean' ? obj.particles : true,
     fpsOverlay: typeof obj.fpsOverlay === 'boolean' ? obj.fpsOverlay : true,
     uncappedFps: typeof obj.uncappedFps === 'boolean' ? obj.uncappedFps : true,
+    assetPackMode: isEnvironmentAssetPackMode(obj.assetPackMode)
+      ? obj.assetPackMode
+      : DEFAULT_ASSET_PACK_MODE,
   };
 }
 

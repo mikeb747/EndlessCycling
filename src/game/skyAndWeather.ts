@@ -661,7 +661,14 @@ export function sampleMountainRingPoint(
   const northBoost = Math.max(0, -Math.cos(ang)) * 0.72;
   const basePeakH = (48 + crag * 134 + northBoost * 56) * (1 - valleyDip) * ridgeProfile;
 
-  const heightScale = routeId === 'highland' ? 1.32 : routeId === 'coastal' ? 0.72 : 1.0;
+  const heightScale =
+    routeId === 'highland'
+      ? 1.32
+      : routeId === 'coastal'
+        ? 0.72
+        : routeId === 'downtown'
+          ? 0.16
+          : 1.0;
   // Add dramatic rugged rocky ridges and serrated peaks on Highlands & high fells
   const cragLift =
     routeId === 'highland'
@@ -671,7 +678,7 @@ export function sampleMountainRingPoint(
         : 0;
 
   let peakH = (basePeakH + cragLift) * heightScale;
-  let y = -8 + peakH;
+  let y = (routeId === 'downtown' ? -10 : -8) + peakH;
 
   const x = 110 + Math.sin(ang) * rad;
   const z = -60 + Math.cos(ang) * rad;
@@ -756,6 +763,12 @@ function createMountainRing(): {
       colorMid.set('#573720');
       colorRockDark.set('#4c453e');
       colorRockLight.set('#6e675e');
+      rockStyleUniform.value = 0.0;
+    } else if (routeId === 'downtown') {
+      colorLow.set('#545d68');
+      colorMid.set('#616b78');
+      colorRockDark.set('#4b5460');
+      colorRockLight.set('#737e8c');
       rockStyleUniform.value = 0.0;
     } else {
       colorLow.set('#35632c');

@@ -6,11 +6,26 @@ export type CameraMode = 'cockpit' | 'knees' | 'hood' | 'chase' | 'showcase' | '
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
-export type RouteId = 'dales' | 'coastal' | 'highland' | 'autumn' | 'procedural';
+export type RouteId =
+  | 'dales'
+  | 'coastal'
+  | 'highland'
+  | 'autumn'
+  | 'procedural'
+  | 'downtown';
 
 export type RiderModelType = 'classic' | 'detailed';
 
 export type BikeModelType = 'classic' | 'white';
+
+export type EnvironmentAssetPackMode = 'auto' | 'procedural';
+
+export interface AssetPackCoverageSummary {
+  forestGltfCount: number;
+  forestStatus: 'loading' | 'loaded' | 'fallback';
+  downtownGltfCount: number;
+  downtownStatus: 'loading' | 'loaded' | 'fallback';
+}
 
 export interface GraphicsConfig {
   quality: GraphicsQuality;
@@ -52,6 +67,8 @@ export interface AdvancedGraphicsSettings {
   fpsOverlay: boolean;
   /** Whether to bypass browser VSync (requestAnimationFrame) during active riding to unlock >144 FPS */
   uncappedFps: boolean;
+  /** Environment 3D asset pipeline ('auto' = KayKit/Downtown GLTF packs + stylized fallbacks, 'procedural' = classic procedural meshes) */
+  assetPackMode: EnvironmentAssetPackMode;
 }
 
 export interface EnvironmentSettings {

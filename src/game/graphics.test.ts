@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ASSET_PACK_MODES,
   clampBloomIntensity,
   clampFov,
   clampMotionBlurIntensity,
   clampShadowSoftness,
   computeCameraTargetFov,
+  DEFAULT_ASSET_PACK_MODE,
   DEFAULT_BIKE_MODEL,
   DEFAULT_BLOOM_INTENSITY,
   DEFAULT_FOV,
@@ -16,6 +18,7 @@ import {
   getDefaultRiderModelForQuality,
   getGraphicsConfig,
   isBikeModel,
+  isEnvironmentAssetPackMode,
   isGraphicsQuality,
   isRiderModel,
   MAX_BLOOM_INTENSITY,
@@ -237,4 +240,22 @@ test('shadowSoftness clamps cleanly and normalizes legacy and custom settings', 
 
   const custom = normalizeAdvancedGraphics({ shadowSoftness: 85 });
   assert.equal(custom.shadowSoftness, 85);
+});
+
+test('assetPackMode defaults to auto and normalizes valid and invalid payloads safely', () => {
+  assert.equal(DEFAULT_ASSET_PACK_MODE, 'auto');
+  assert.deepEqual(ASSET_PACK_MODES, ['auto', 'procedural']);
+  assert.equal(isEnvironmentAssetPackMode('auto'), true);
+  assert.equal(isEnvironmentAssetPackMode('procedural'), true);
+  assert.equal(isEnvironmentAssetPackMode('custom'), false);
+  assert.equal(isEnvironmentAssetPackMode(null), false);
+
+  const legacy = normalizeAdvancedGraphics({ fov: 72 });
+  assert.equal(legacy.assetPackMode, 'auto');
+
+  const classic = normalizeAdvancedGraphics({ assetPackMode: 'procedural' });
+  assert.equal(classic.assetPackMode, 'procedural');
+
+  const invalid = normalizeAdvancedGraphics({ assetPackMode: 'invalid' });
+  assert.equal(invalid.assetPackMode, 'auto');
 });

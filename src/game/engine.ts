@@ -22,7 +22,10 @@ import {
   createDistanceFogUniforms,
   syncDistanceFogUniforms,
 } from './distanceFog';
+import { getCachedAssetPack, loadAssetPack } from './assetPacks';
+import { createDowntownCitySystem, type DowntownCitySystem } from './downtownCity';
 import { createWorldFloraSystem, TARMAC_DECAL_ROAD_CLEARANCE } from './flora';
+import { createKayKitForestLayer, type KayKitForestLayer } from './kaykitForestLayer';
 import {
   buildExportFilename,
   buildSanitizedExportRoot,
@@ -260,6 +263,67 @@ export function createDrivingGameEngine(
   applyDistanceFogToObject(pelotonMesh.group, distanceFogUniforms);
   applyDistanceFogToObject(vehicleRig.root, distanceFogUniforms);
 
+  let kaykitForest: KayKitForestLayer | null = null;
+  let downtownCity: DowntownCitySystem | null = null;
+  let assetPackGeneration = 0;
+
+  function rebuildAssetPackScenery() {
+    assetPackGeneration++;
+    const gen = assetPackGeneration;
+
+    if (kaykitForest) {
+      scene.remove(kaykitForest.group);
+      kaykitForest.dispose();
+      kaykitForest = null;
+    }
+    if (downtownCity) {
+      scene.remove(downtownCity.group);
+      downtownCity.dispose();
+      downtownCity = null;
+    }
+
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+
+    if (activeTrack.routeId === 'downtown') {
+      const city = createDowntownCitySystem(
+        activeTrack,
+        currentGraphics,
+        getCachedAssetPack('downtown-city')
+      );
+      downtownCity = city;
+      applyDistanceFogToObject(city.group, distanceFogUniforms);
+      scene.add(city.group);
+
+      void loadAssetPack('downtown-city', maxAniso).then((pack) => {
+        if (disposed || gen !== assetPackGeneration || downtownCity !== city) return;
+        if (pack.totalLoaded > 0) {
+          city.applyLoadedPack(pack);
+          applyDistanceFogToObject(city.group, distanceFogUniforms);
+          forceShadowRefresh = true;
+        }
+      });
+    } else {
+      const forest = createKayKitForestLayer(
+        activeTrack,
+        currentGraphics,
+        worldFlora.sampleTerrainMeshHeight,
+        getCachedAssetPack('kaykit-forest')
+      );
+      kaykitForest = forest;
+      applyDistanceFogToObject(forest.group, distanceFogUniforms);
+      scene.add(forest.group);
+
+      void loadAssetPack('kaykit-forest', maxAniso).then((pack) => {
+        if (disposed || gen !== assetPackGeneration || kaykitForest !== forest) return;
+        if (pack.totalLoaded > 0) {
+          forest.applyLoadedPack(pack);
+          applyDistanceFogToObject(forest.group, distanceFogUniforms);
+          forceShadowRefresh = true;
+        }
+      });
+    }
+  }
+
   scene.add(skyWeather.group);
   scene.add(worldFlora.group);
   scene.add(ambientLife.group);
@@ -267,6 +331,7 @@ export function createDrivingGameEngine(
   scene.add(vehicleRig.root);
   scene.add(tireSpray.group);
   scene.add(sunFlare.mesh);
+  rebuildAssetPackScenery();
 
   if (!isSoftwareGl) {
     renderer.compile(scene, camera);
@@ -385,8 +450,23 @@ export function createDrivingGameEngine(
     motionBlur.setMotionBlurIntensity(advancedGraphics.motionBlurIntensity);
     motionBlur.setBloomIntensity(perfToggles.motionBlur ? advancedGraphics.bloomIntensity : 0);
     worldFlora.setFeatureVisibility('terrain', perfToggles.terrain);
-    worldFlora.setFeatureVisibility('treesAndBushes', perfToggles.treesAndBushes);
-    worldFlora.setFeatureVisibility('grassAndFlowers', perfToggles.grassAndFlowers);
+    if (activeTrack.routeId === 'downtown') {
+      worldFlora.setFeatureVisibility('treesAndBushes', false);
+      worldFlora.setFeatureVisibility('grassAndFlowers', false);
+      if (downtownCity) {
+        downtownCity.group.visible = perfToggles.treesAndBushes;
+      }
+      kaykitForest?.setVisible(false);
+    } else if (advancedGraphics.assetPackMode === 'auto' && kaykitForest) {
+      // Stylized KayKit Forest Pack replaces heavy procedural bush/grass/tree batches for higher variety & FPS
+      worldFlora.setFeatureVisibility('treesAndBushes', false);
+      worldFlora.setFeatureVisibility('grassAndFlowers', false);
+      kaykitForest.setVisible(perfToggles.treesAndBushes);
+    } else {
+      kaykitForest?.setVisible(false);
+      worldFlora.setFeatureVisibility('treesAndBushes', perfToggles.treesAndBushes);
+      worldFlora.setFeatureVisibility('grassAndFlowers', perfToggles.grassAndFlowers);
+    }
     worldFlora.setFeatureVisibility('roadDetails', perfToggles.roadDetails);
     const particlesOn = advancedGraphics.particles && perfToggles.particles;
     worldFlora.setParticlesEnabled(particlesOn);
@@ -419,6 +499,7 @@ export function createDrivingGameEngine(
       });
     }
   }
+  applyPerfTogglesToScene();
 
   function buildPerfSnapshot(): PerfSnapshot {
     const summary = perfTracker.getSummary();
@@ -1414,6 +1495,12 @@ export function createDrivingGameEngine(
       _carPos,
       vehicleState.heading
     );
+    if (downtownCity) {
+      downtownCity.update(Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0));
+    }
+    if (kaykitForest) {
+      kaykitForest.updateFovCulling(_carPos.x, _carPos.z, vehicleState.heading);
+    }
     if (measurePerf) {
       const now = performance.now();
       cpuFloraMs = now - tMark;
@@ -1620,6 +1707,7 @@ export function createDrivingGameEngine(
       scene.add(pelotonMesh.group);
 
       audio.setTreeAnchors(worldFlora.treeAnchors);
+      rebuildAssetPackScenery();
       applyPerfTogglesToScene();
 
       vehicleState = createInitialVehicleState(activeTrack);
@@ -1676,17 +1764,20 @@ export function createDrivingGameEngine(
       scene.add(ambientLife.group);
 
       audio.setTreeAnchors(worldFlora.treeAnchors);
+      rebuildAssetPackScenery();
       applyPerfTogglesToScene();
     },
     setAdvancedGraphics: (nextAdvanced: AdvancedGraphicsSettings) => {
       const prevRiderModel = advancedGraphics.riderModel;
       const prevBikeModel = advancedGraphics.bikeModel;
       const prevShadowSoftness = advancedGraphics.shadowSoftness;
+      const prevAssetPackMode = advancedGraphics.assetPackMode;
       advancedGraphics = normalizeAdvancedGraphics(nextAdvanced);
       if (
         prevRiderModel !== advancedGraphics.riderModel ||
         prevBikeModel !== advancedGraphics.bikeModel ||
-        prevShadowSoftness !== advancedGraphics.shadowSoftness
+        prevShadowSoftness !== advancedGraphics.shadowSoftness ||
+        prevAssetPackMode !== advancedGraphics.assetPackMode
       ) {
         forceShadowRefresh = true;
       }
@@ -1816,7 +1907,10 @@ export function createDrivingGameEngine(
           rootName: `Peloton_${activeTrack.routeId}`,
         });
       } else {
-        exportRoot = buildSanitizedExportRoot([worldFlora.group, ambientLife.group], {
+        const worldRoots: THREE.Object3D[] = [worldFlora.group, ambientLife.group];
+        if (downtownCity && downtownCity.group.visible) worldRoots.push(downtownCity.group);
+        if (kaykitForest && kaykitForest.group.visible) worldRoots.push(kaykitForest.group);
+        exportRoot = buildSanitizedExportRoot(worldRoots, {
           rootName: `World_${activeTrack.routeId}`,
         });
       }
@@ -1847,6 +1941,8 @@ export function createDrivingGameEngine(
       skyWeather.dispose();
       tireSpray.dispose();
       sunFlare.dispose();
+      kaykitForest?.dispose();
+      downtownCity?.dispose();
       worldFlora.dispose();
       ambientLife.dispose();
       pelotonMesh.dispose();

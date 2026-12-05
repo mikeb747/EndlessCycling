@@ -141,7 +141,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </div>
             <div
               data-testid="pause-route-selector"
-              className="grid grid-cols-5 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
+              className="grid grid-cols-3 sm:grid-cols-6 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
               role="group"
               aria-label="Route and Biome"
             >
@@ -158,7 +158,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                       e.currentTarget.blur();
                       onChangeRoute(id);
                     }}
-                    className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`h-8 rounded-lg px-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap truncate ${
                       active
                         ? 'bg-[#e9b44c] text-[#16221b]'
                         : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'

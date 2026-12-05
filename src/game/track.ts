@@ -760,7 +760,9 @@ export function createTrackData(
           ? 47
           : routeId === 'autumn'
             ? 73
-            : 101;
+            : routeId === 'downtown'
+              ? 131
+              : 101;
 
   const rawAgingSegments: Array<{
     startSample: number;
@@ -1232,6 +1234,11 @@ export function createTrackData(
     const rolling = (fbm2D(x * 0.0085 + 11.3, z * 0.0085 - 5.7) - 0.42) * 14.0;
     const detail = (valueNoise2D(x * 0.032, z * 0.032) - 0.5) * 2.2;
 
+    if (routeId === 'downtown') {
+      // Gently graded metropolitan plateau for crisp urban avenues & flush building foundations
+      return 1.2 + (fbm2D(x * 0.004 + 2.1, z * 0.004 - 1.4) - 0.5) * 1.4;
+    }
+
     if (routeId === 'procedural') {
       // Steep alpine massif rising along +X and -Z to support the 25% switchback climb up to ~265m
       const eastAscent = Math.max(0, x + 12) * 0.55;
@@ -1346,7 +1353,7 @@ export function createTrackData(
       Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
     const streamCrossDist = Math.abs(signedAlong - meander);
 
-    if (streamCrossDist < 15.5 && acrossAbs > ROAD_HALF_WIDTH + 0.65 && acrossAbs < 72) {
+    if (routeId !== 'downtown' && streamCrossDist < 15.5 && acrossAbs > ROAD_HALF_WIDTH + 0.65 && acrossAbs < 72) {
       const bankProfile = 1 - smoothstep(4.6, 15.5, streamCrossDist);
       const roadClear = isClosedLoop
         ? smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs)

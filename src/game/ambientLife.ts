@@ -1012,7 +1012,9 @@ export function createAmbientLifeSystem(
     bridgeGroup.add(rock);
   }
 
-  group.add(bridgeGroup);
+  if (track.routeId !== 'downtown') {
+    group.add(bridgeGroup);
+  }
 
   // =========================================================================
   // 4. OPTIONAL BIOME WATER BODY (COASTAL OCEAN / HIGHLAND LOCH)

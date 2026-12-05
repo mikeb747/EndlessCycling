@@ -69,6 +69,7 @@ export const ROUTE_IDS: readonly RouteId[] = [
   'highland',
   'autumn',
   'procedural',
+  'downtown',
 ] as const;
 
 export const DEFAULT_ROUTE_ID: RouteId = 'dales';
@@ -79,7 +80,8 @@ export function isRouteId(value: unknown): value is RouteId {
     value === 'coastal' ||
     value === 'highland' ||
     value === 'autumn' ||
-    value === 'procedural'
+    value === 'procedural' ||
+    value === 'downtown'
   );
 }
 
@@ -412,6 +414,70 @@ export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
       waterDeep: '#184b6a',
       birdColor: '#2d363e',
       birdWingTipColor: '#192026',
+    },
+  },
+
+  downtown: {
+    id: 'downtown',
+    name: 'Downtown Criterium',
+    shortName: 'Downtown',
+    subtitle: 'Boston/NYC city blocks, avenues & chicanes',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 15.8,
+    bridgeFraction: 0.48,
+    hasHayBales: false,
+    sheepFlockCount: 0,
+    birdCount: 18,
+    waterBody: null,
+    checkpointLabels: [
+      'MIDTOWN',
+      'BROWNSTONE',
+      'PLAZA',
+      'BROADWAY',
+      'HARBOR',
+      'MARKET',
+      'PARKWAY',
+      'FINISH',
+    ],
+    controlPoints: [
+      // Crisp metropolitan criterium loop: fast avenues, 90° downtown corners & a boulevard chicane
+      { x: 0, z: 50, y: 1.0, zone: 'Midtown Avenue', wallL: false, wallR: false },
+      { x: 0, z: -40, y: 1.0, zone: 'Midtown Avenue', wallL: false, wallR: false },
+      { x: 2, z: -135, y: 1.4, zone: 'Brownstone Row', wallL: false, wallR: false },
+      { x: 24, z: -215, y: 2.0, zone: 'Brownstone Row', wallL: false, wallR: false },
+      { x: 96, z: -245, y: 2.4, zone: 'Financial Plaza', wallL: false, wallR: false },
+      { x: 188, z: -242, y: 2.1, zone: 'Financial Plaza', wallL: false, wallR: false },
+      { x: 262, z: -206, y: 1.6, zone: 'Broadway Corner', wallL: false, wallR: false },
+      { x: 286, z: -128, y: 1.2, zone: 'Broadway Corner', wallL: false, wallR: false },
+      { x: 274, z: -38, y: 1.0, zone: 'Harbor Boulevard', wallL: false, wallR: false },
+      { x: 246, z: 46, y: 1.2, zone: 'Harbor Boulevard', wallL: false, wallR: false },
+      { x: 204, z: 122, y: 1.5, zone: 'Market Square', wallL: false, wallR: false },
+      { x: 136, z: 174, y: 1.7, zone: 'Market Square', wallL: false, wallR: false },
+      { x: 56, z: 182, y: 1.4, zone: 'Central Park Edge', wallL: false, wallR: false },
+      { x: -6, z: 148, y: 1.1, zone: 'Central Park Edge', wallL: false, wallR: false },
+      { x: -8, z: 98, y: 1.0, zone: 'Midtown Avenue', wallL: false, wallR: false },
+    ],
+    palette: {
+      meadow: '#6e7378', // Paved concrete urban blocks & plazas
+      clover: '#5a7852', // Pocket park turf strips
+      wheat: '#808488', // Sidewalk concrete aggregate
+      woodland: '#4d6f44', // Boulevard park canopy beds
+      fell: '#5c6168',
+      rock: '#43484f',
+      treeCanopies: ['#488b3a', '#5ca342', '#3d7a34', '#69ad48', '#4b863e'],
+      treeCrownBoost: '#8ad457',
+      tallSageTint: '#63a64c',
+      tallCrownSunTint: '#9ede66',
+      distantPineTint: [0.74, 0.78, 0.84],
+      bushHueRange: [0.26, 0.34],
+      bushSaturation: 0.46,
+      bushLightnessRange: [0.28, 0.38],
+      flowerPalette: ['#ffffff', '#ffd857', '#f07167', '#a6d8ff', '#ffe9a8'],
+      stoneWallTint: '#c8cdd2',
+      waterShallow: '#3c7a96',
+      waterDeep: '#1d445c',
+      birdColor: '#66707a', // Urban pigeons & harbor gulls
+      birdWingTipColor: '#2c333a',
     },
   },
 };

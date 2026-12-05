@@ -157,7 +157,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba] px-1 whitespace-nowrap">
               ROUTE
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center justify-center gap-1">
               {ROUTE_IDS.map((id) => {
                 const active = routeId === id;
                 const biome = BIOME_CATALOG[id];

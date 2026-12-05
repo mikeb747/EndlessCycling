@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { getAssetPackCoverage, subscribeAssetPackCoverage } from '../game/assetPacks';
 import {
   DEFAULT_BLOOM_INTENSITY,
   DEFAULT_FOV,
@@ -13,7 +14,7 @@ import {
   MIN_MOTION_BLUR_INTENSITY,
   MIN_SHADOW_SOFTNESS,
 } from '../game/graphics';
-import type { AdvancedGraphicsSettings } from '../game/types';
+import type { AdvancedGraphicsSettings, AssetPackCoverageSummary } from '../game/types';
 
 interface AdvancedGraphicsPanelProps {
   idPrefix: string;
@@ -29,6 +30,22 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
   compact = false,
 }) => {
   const gapClass = compact ? 'mt-2 pt-2' : 'mt-3 pt-2.5';
+  const [packCoverage, setPackCoverage] = useState<AssetPackCoverageSummary>(() =>
+    getAssetPackCoverage()
+  );
+
+  useEffect(() => subscribeAssetPackCoverage(setPackCoverage), []);
+
+  const forestSummary =
+    packCoverage.forestStatus === 'loaded'
+      ? `KayKit Forest · ${packCoverage.forestGltfCount} GLTF models`
+      : packCoverage.forestStatus === 'loading'
+        ? 'KayKit Forest · Loading'
+        : 'KayKit Forest · Stylized fallback';
+  const downtownSummary =
+    packCoverage.downtownStatus === 'loaded'
+      ? `Downtown · ${packCoverage.downtownGltfCount} GLTF models`
+      : 'Downtown · Stylized blocks';
 
   return (
     <div className="flex flex-col text-left">
@@ -115,6 +132,56 @@ export const AdvancedGraphicsPanel: React.FC<AdvancedGraphicsPanelProps> = ({
           >
             Aero White
           </button>
+        </div>
+      </div>
+
+      {/* Environment 3D Asset Pack Mode Switch */}
+      <div className="flex flex-col gap-1 pb-2.5 mb-2.5 border-b border-[rgba(246,243,232,0.12)]">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[11px] font-semibold tracking-wider uppercase text-[#c7d4ca] whitespace-nowrap">
+            Environment Assets
+          </span>
+          <div
+            role="group"
+            aria-label="Environment Assets"
+            className="flex items-center gap-1 rounded-lg bg-[rgba(14,22,18,0.65)] p-0.5 border border-[rgba(246,243,232,0.12)]"
+          >
+            <button
+              type="button"
+              aria-pressed={advancedGraphics.assetPackMode === 'auto'}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeAdvancedGraphics({ assetPackMode: 'auto' });
+              }}
+              className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                advancedGraphics.assetPackMode === 'auto'
+                  ? 'bg-[#e9b44c] text-[#16221b]'
+                  : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+              }`}
+            >
+              Stylized Pack
+            </button>
+            <button
+              type="button"
+              aria-pressed={advancedGraphics.assetPackMode === 'procedural'}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeAdvancedGraphics({ assetPackMode: 'procedural' });
+              }}
+              className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                advancedGraphics.assetPackMode === 'procedural'
+                  ? 'bg-[#e9b44c] text-[#16221b]'
+                  : 'text-[#b7c5ba] hover:text-[#f6f3e8]'
+              }`}
+            >
+              Classic
+            </button>
+          </div>
+        </div>
+        <div className="text-[10px] text-[#9eb0a3] flex items-center justify-between gap-2">
+          <span className="truncate">{forestSummary}</span>
+          <span aria-hidden="true">·</span>
+          <span className="truncate">{downtownSummary}</span>
         </div>
       </div>
 

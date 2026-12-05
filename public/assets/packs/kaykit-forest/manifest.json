@@ -1,0 +1,29 @@
+{
+  "packId": "kaykit-forest",
+  "label": "KayKit Forest Nature Pack",
+  "license": "CC0 1.0",
+  "basePath": "assets/packs/kaykit-forest/",
+  "sharedTexture": "forest_texture.png",
+  "entries": [
+    { "id": "bush_4_b", "category": "bush", "file": "Bush_4_B_Color1.gltf", "targetHeight": 1.15 },
+    { "id": "bush_4_c", "category": "bush", "file": "Bush_4_C_Color1.gltf", "targetHeight": 1.25 },
+    { "id": "bush_4_d", "category": "bush", "file": "Bush_4_D_Color1.gltf", "targetHeight": 1.05 },
+    { "id": "bush_4_e", "category": "bush", "file": "Bush_4_E_Color1.gltf", "targetHeight": 1.32 },
+    { "id": "bush_4_f", "category": "bush", "file": "Bush_4_F_Color1.gltf", "targetHeight": 1.18 },
+    { "id": "grass_1_a", "category": "grass", "file": "Grass_1_A_Color1.gltf", "targetHeight": 0.46 },
+    { "id": "grass_1_b", "category": "grass", "file": "Grass_1_B_Color1.gltf", "targetHeight": 0.52 },
+    { "id": "grass_1_c", "category": "grass", "file": "Grass_1_C_Color1.gltf", "targetHeight": 0.44 },
+    { "id": "grass_2_a", "category": "grass", "file": "Grass_2_A_Color1.gltf", "targetHeight": 0.55 },
+    { "id": "grass_2_b", "category": "grass", "file": "Grass_2_B_Color1.gltf", "targetHeight": 0.48 },
+    { "id": "grass_2_c", "category": "grass", "file": "Grass_2_C_Color1.gltf", "targetHeight": 0.58 },
+    { "id": "rock_1_a", "category": "rock", "file": "Rock_1_A_Color1.gltf", "targetHeight": 1.35 },
+    { "id": "rock_1_d", "category": "rock", "file": "Rock_1_D_Color1.gltf", "targetHeight": 1.55 },
+    { "id": "rock_1_h", "category": "rock", "file": "Rock_1_H_Color1.gltf", "targetHeight": 1.45 },
+    { "id": "rock_2_a", "category": "rock", "file": "Rock_2_A_Color1.gltf", "targetHeight": 1.95 },
+    { "id": "rock_2_d", "category": "rock", "file": "Rock_2_D_Color1.gltf", "targetHeight": 2.2 },
+    { "id": "rock_2_g", "category": "rock", "file": "Rock_2_G_Color1.gltf", "targetHeight": 1.85 },
+    { "id": "rock_3_a", "category": "rock", "file": "Rock_3_A_Color1.gltf", "targetHeight": 2.85 },
+    { "id": "rock_3_f", "category": "rock", "file": "Rock_3_F_Color1.gltf", "targetHeight": 3.15 },
+    { "id": "rock_3_m", "category": "rock", "file": "Rock_3_M_Color1.gltf", "targetHeight": 2.65 }
+  ]
+}
