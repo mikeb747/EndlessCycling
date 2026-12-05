@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import {
   createTrackData,
   isPointInRiderForwardFov,
@@ -8,7 +9,10 @@ import {
   ROAD_SURFACE_OFFSET,
   WALL_OFFSET,
 } from './track';
-import { buildConformedTerrainHeights } from './flora';
+import {
+  buildConformedTerrainHeights,
+  computeTerrainFollowingWallSpanMatrix,
+} from './flora';
 
 test('track forms a closed scenic loop with valid checkpoints and spawn', () => {
   const track = createTrackData();
@@ -375,5 +379,91 @@ test('isPointInRiderForwardFov ignores everything behind the rider and outside t
   // Behind the rider (-Z): ignored even with a bounding radius smaller than distance behind
   assert.equal(isPointInRiderForwardFov(rx, rz, heading, 0, -25, 85, 5), false);
   assert.equal(isPointInRiderForwardFov(rx, rz, heading, 10, -80, 85, 10), false);
+});
+
+test('procedural dry-stone wall segments follow the terrain mesh slope continuously with zero gaps underneath', () => {
+  const proc = createTrackData('procedural');
+  const conformed = buildConformedTerrainHeights(proc, 1040, 112);
+  const wallSegLength = 4.38;
+  const wallBodyHeight = 1.08;
+  const wallBaseLocalY = -0.22;
+  const pt = new THREE.Vector3();
+
+  let spansTested = 0;
+  let gapsFound = 0;
+  let maxBaseAboveGround = -Infinity;
+
+  for (let i = 0; i < proc.points.length - 1; i++) {
+    const p = proc.points[i];
+    const nextPt = proc.points[i + 1];
+    const segChord = Math.hypot(nextPt.x - p.x, nextPt.z - p.z);
+    const midCenterX = 0.5 * (p.x + nextPt.x) + 0.125 * segChord * (p.tx - nextPt.tx);
+    const midCenterZ = 0.5 * (p.z + nextPt.z) + 0.125 * segChord * (p.tz - nextPt.tz);
+    const sumRx = p.rx + nextPt.rx;
+    const sumRz = p.rz + nextPt.rz;
+    const rLen = Math.hypot(sumRx, sumRz) || 1;
+    const midRx = sumRx / rLen;
+    const midRz = sumRz / rLen;
+
+    for (const side of [-1, 1]) {
+      const hasWall = side < 0 ? p.hasStoneWallLeft : p.hasStoneWallRight;
+      if (!hasWall) continue;
+
+      const x0 = p.x + side * p.rx * WALL_OFFSET;
+      const z0 = p.z + side * p.rz * WALL_OFFSET;
+      const xMid = midCenterX + side * midRx * WALL_OFFSET;
+      const zMid = midCenterZ + side * midRz * WALL_OFFSET;
+      const x1 = nextPt.x + side * nextPt.rx * WALL_OFFSET;
+      const z1 = nextPt.z + side * nextPt.rz * WALL_OFFSET;
+
+      const subSpans: Array<[number, number, number, number]> = [
+        [x0, z0, xMid, zMid],
+        [xMid, zMid, x1, z1],
+      ];
+
+      for (const [xA, zA, xB, zB] of subSpans) {
+        const { matrix } = computeTerrainFollowingWallSpanMatrix(
+          xA,
+          zA,
+          xB,
+          zB,
+          wallSegLength,
+          wallBodyHeight,
+          wallBaseLocalY,
+          wallBodyHeight,
+          1.0,
+          1.0,
+          conformed.sampleMeshHeight,
+          1.05
+        );
+        spansTested++;
+
+        for (const zFrac of [-0.5, -0.25, 0, 0.25, 0.5]) {
+          for (const xLocal of [-0.56, 0, 0.56]) {
+            pt.set(xLocal, wallBaseLocalY, zFrac * wallSegLength).applyMatrix4(matrix);
+            const groundY = conformed.sampleMeshHeight(pt.x, pt.z);
+            const diff = pt.y - groundY;
+            if (diff > maxBaseAboveGround) {
+              maxBaseAboveGround = diff;
+            }
+            if (diff > 0) {
+              gapsFound++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(spansTested >= 850, `expected >= 850 procedural wall sub-spans tested, got ${spansTested}`);
+  assert.equal(
+    gapsFound,
+    0,
+    `expected 0 gaps under dry-stone wall to terrain mesh, got ${gapsFound} (maxBaseAboveGround=${maxBaseAboveGround.toFixed(4)}m)`
+  );
+  assert.ok(
+    maxBaseAboveGround <= -0.15,
+    `wall base should remain embedded >=15cm below terrain mesh everywhere, maxBaseAboveGround=${maxBaseAboveGround.toFixed(4)}m`
+  );
 });
 

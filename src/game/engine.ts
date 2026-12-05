@@ -1207,11 +1207,11 @@ export function createDrivingGameEngine(
       const shakeY = rideFeel.camShakeY;
       const shakeRoll = rideFeel.camShakeRoll;
 
-      if (cameraMode === 'cockpit' || cameraMode === 'hood') {
-        const anchor =
-          cameraMode === 'cockpit'
-            ? vehicleRig.cockpitCameraAnchor
-            : vehicleRig.hoodCameraAnchor;
+      if (cameraMode === 'cockpit' || cameraMode === 'knees' || cameraMode === 'hood') {
+        const isCockpitLike = cameraMode === 'cockpit' || cameraMode === 'knees';
+        const anchor = isCockpitLike
+          ? vehicleRig.cockpitCameraAnchor
+          : vehicleRig.hoodCameraAnchor;
 
         _localOffset.copy(anchor);
         _localOffset.x += shakeX;
@@ -1221,7 +1221,7 @@ export function createDrivingGameEngine(
         // Look smoothly down the lane & slightly into turns
         const lookAheadDist = 24;
         const turnLookShift = -vehicleState.steerAngle * 4.5;
-        const pitchDrop = cameraMode === 'cockpit' ? -5.4 : -1.85;
+        const pitchDrop = isCockpitLike ? -5.4 : -1.85;
         _camLookAt.set(
           _camTargetPos.x + _forwardVec.x * lookAheadDist + _rightVec.x * turnLookShift,
           _camTargetPos.y + Math.sin(vehicleState.pitch) * lookAheadDist + pitchDrop,
@@ -1233,7 +1233,7 @@ export function createDrivingGameEngine(
         camera.lookAt(_camLookAt);
         // Subtle natural banking roll into turns + speed/cadence micro-roll
         camera.rotateZ(
-          -vehicleState.roll * (cameraMode === 'cockpit' ? 0.55 : 0.25) - shakeRoll
+          -vehicleState.roll * (isCockpitLike ? 0.55 : 0.25) - shakeRoll
         );
       } else {
         // Chase Cam behind cyclist with smooth exponential damping, terrain clearance & subtle speed shake

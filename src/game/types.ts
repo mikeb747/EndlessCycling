@@ -2,7 +2,7 @@ export type GamePhase = 'title' | 'playing' | 'paused';
 
 export type WeatherMode = 'sunny' | 'clear' | 'cloudy' | 'rain' | 'fog' | 'storm';
 
-export type CameraMode = 'cockpit' | 'hood' | 'chase' | 'showcase' | 'orbit';
+export type CameraMode = 'cockpit' | 'knees' | 'hood' | 'chase' | 'showcase' | 'orbit';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 

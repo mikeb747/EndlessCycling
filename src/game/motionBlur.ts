@@ -87,8 +87,9 @@ export function computeMotionBlurParams(
   maxSpeedMs = MOTION_BLUR_MAX_SPEED_MS,
   intensityPercent = 100
 ): MotionBlurTargetParams {
+  const isCockpitLike = cameraMode === 'cockpit' || cameraMode === 'knees';
   const baseCenterY =
-    cameraMode === 'cockpit' ? 0.56 : cameraMode === 'hood' ? 0.53 : 0.50;
+    isCockpitLike ? 0.56 : cameraMode === 'hood' ? 0.53 : 0.50;
   const intensityScale = clampMotionBlurIntensity(intensityPercent) / 100;
 
   if (
@@ -123,7 +124,7 @@ export function computeMotionBlurParams(
   const turnShear = clamp(steerAngle, -0.6, 0.6) * norm * 0.30 * intensityScale;
   const chromaticAmount = smoothstep(0.24, 1.0, norm) * 0.0056 * intensityScale;
   const vignetteAmount = norm * norm * 0.15 * intensityScale;
-  const cockpitProtect = cameraMode === 'cockpit' ? 1.0 : 0.0;
+  const cockpitProtect = isCockpitLike ? 1.0 : 0.0;
 
   return {
     strength,
@@ -480,7 +481,12 @@ export function createMotionBlurPostProcessor(
       elapsedSeconds: number,
       aspect: number
     ) => {
-      curCameraModeId = cameraMode === 'cockpit' ? 0.0 : cameraMode === 'hood' ? 1.0 : 2.0;
+      curCameraModeId =
+        cameraMode === 'cockpit' || cameraMode === 'knees'
+          ? 0.0
+          : cameraMode === 'hood'
+            ? 1.0
+            : 2.0;
 
       if (!enabled || motionBlurIntensity <= 0) {
         curStrength = 0;

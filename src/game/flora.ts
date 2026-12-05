@@ -595,7 +595,15 @@ export function buildConformedTerrainHeights(
       const meander = Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
       const streamCrossDist = Math.abs(signedAlong - meander);
       if (streamCrossDist < 10.5 && acrossAbs > 2.4 && acrossAbs < 68) {
+        const roadClear = track.isClosedLoop
+          ? 1
+          : THREE.MathUtils.smoothstep(
+              road.distance,
+              ROAD_HALF_WIDTH + 3.0,
+              ROAD_HALF_WIDTH + 8.0
+            );
         const clampMask =
+          roadClear *
           (1 - THREE.MathUtils.smoothstep(streamCrossDist, 5.2, 10.5)) *
           (1 - THREE.MathUtils.smoothstep(acrossAbs, 54, 68));
         const brookBedY = bs.y - 3.35;
@@ -1029,6 +1037,89 @@ function buildRoadMesh(
   mesh.receiveShadow = true;
   mesh.castShadow = false;
   return { mesh, material };
+}
+
+/**
+ * Computes a vertical-preserving shear Matrix4 for a dry-stone wall segment spanning from
+ * (xA, zA) to (xB, zB) over the rendered 3D terrain mesh (`sampleMeshHeight`).
+ * Ensures the wall crest follows the terrain slope continuously while the wall base sits
+ * strictly below the lowest terrain height across the segment's full length and width.
+ */
+export function computeTerrainFollowingWallSpanMatrix(
+  xA: number,
+  zA: number,
+  xB: number,
+  zB: number,
+  wallSegLength: number,
+  wallTopLocalY: number,
+  wallBaseLocalY: number,
+  desiredTopAboveGround: number,
+  widthScale: number,
+  heightScale: number,
+  sampleMeshHeight: (x: number, z: number) => number,
+  overlapFactor = 1.05
+): { matrix: THREE.Matrix4; yA: number; yB: number; spanLen: number; segYaw: number } {
+  const dx = xB - xA;
+  const dz = zB - zA;
+  const spanLen = Math.hypot(dx, dz) || 1;
+  const tx = dx / spanLen;
+  const tz = dz / spanLen;
+  // Right-handed local +X axis perpendicular to local +Z = (tx, 0, tz) and local +Y = (0, 1, 0)
+  const exX = tz;
+  const exZ = -tx;
+  const segYaw = Math.atan2(tx, tz);
+
+  const halfFootprintW = 0.56 * widthScale;
+  const yA = sampleMeshHeight(xA, zA);
+  const yB = sampleMeshHeight(xB, zB);
+
+  let maxRequiredDrop = 0;
+  const zFracs = [-0.5, -0.25, 0, 0.25, 0.5];
+  for (let s = 0; s < zFracs.length; s++) {
+    const u = 0.5 + overlapFactor * zFracs[s];
+    const sx = xA + dx * u;
+    const sz = zA + dz * u;
+    const lineY = yA + (yB - yA) * u;
+    const yCenter = sampleMeshHeight(sx, sz);
+    const yLeft = sampleMeshHeight(sx - exX * halfFootprintW, sz - exZ * halfFootprintW);
+    const yRight = sampleMeshHeight(sx + exX * halfFootprintW, sz + exZ * halfFootprintW);
+    const minGroundY = Math.min(yCenter, yLeft, yRight);
+    const drop = lineY - minGroundY;
+    if (drop > maxRequiredDrop) {
+      maxRequiredDrop = drop;
+    }
+  }
+
+  const reqDepth = maxRequiredDrop + 0.18;
+  const Sy = Math.max(
+    heightScale,
+    (desiredTopAboveGround + reqDepth) / Math.max(0.1, wallTopLocalY - wallBaseLocalY)
+  );
+  const Ty = 0.5 * (yA + yB) + desiredTopAboveGround - Sy * wallTopLocalY;
+  const mx = (xA + xB) * 0.5;
+  const mz = (zA + zB) * 0.5;
+
+  const matrix = new THREE.Matrix4();
+  matrix.set(
+    exX * widthScale,
+    0,
+    (dx * overlapFactor) / wallSegLength,
+    mx,
+    0,
+    Sy,
+    ((yB - yA) * overlapFactor) / wallSegLength,
+    Ty,
+    exZ * widthScale,
+    0,
+    (dz * overlapFactor) / wallSegLength,
+    mz,
+    0,
+    0,
+    0,
+    1
+  );
+
+  return { matrix, yA, yB, spanLen, segYaw };
 }
 
 /**
@@ -1625,6 +1716,25 @@ export function createWorldFloraSystem(
     new THREE.Color('#f2ebda'),
   ];
 
+  const isProceduralRoute = track.routeId === 'procedural';
+  const fovCullTargets: Array<{
+    obj: THREE.Object3D;
+    x: number;
+    z: number;
+    radius: number;
+  }> = [];
+
+  const registerFovCullTarget = (
+    obj: THREE.Object3D,
+    x: number,
+    z: number,
+    radius: number
+  ) => {
+    if (isProceduralRoute) {
+      fovCullTargets.push({ obj, x, z, radius });
+    }
+  };
+
   const placeWallSegment = (
     wx: number,
     wz: number,
@@ -1692,22 +1802,129 @@ export function createWorldFloraSystem(
     }
   };
 
-  const isProceduralRoute = track.routeId === 'procedural';
-  const fovCullTargets: Array<{
-    obj: THREE.Object3D;
-    x: number;
-    z: number;
-    radius: number;
-  }> = [];
+  const _copingEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
-  const registerFovCullTarget = (
-    obj: THREE.Object3D,
-    x: number,
-    z: number,
-    radius: number
+  /**
+   * Places a terrain-conforming dry-stone wall span from (xA, zA) to (xB, zB) using a
+   * vertical-preserving shear matrix anchored directly to the rendered 3D terrain mesh
+   * (`sampleMeshHeight`). Guarantees the wall crest flows continuously along 25% climbs
+   * and banked hairpins while the wall base sits strictly below the terrain mesh across
+   * its entire length and width with zero gaps underneath.
+   */
+  const placeTerrainFollowingWallSpan = (
+    xA: number,
+    zA: number,
+    xB: number,
+    zB: number,
+    stonesCount: number,
+    seedIdx: number,
+    sideSalt: number
   ) => {
-    if (isProceduralRoute) {
-      fovCullTargets.push({ obj, x, z, radius });
+    const dx = xB - xA;
+    const dz = zB - zA;
+    const spanLen = Math.hypot(dx, dz);
+    if (spanLen < 0.05) return;
+
+    const widthScale = isSculpted ? 0.98 + hash2D(seedIdx, sideSalt + 7) * 0.06 : 1.0;
+    const heightScale = 0.95 + hash2D(seedIdx, sideSalt) * 0.08;
+
+    if (isSculpted) {
+      const { matrix: shearMat, yA, yB, segYaw } = computeTerrainFollowingWallSpanMatrix(
+        xA,
+        zA,
+        xB,
+        zB,
+        wallSegLength,
+        wallBodyHeight,
+        -0.22,
+        wallBodyHeight * heightScale,
+        widthScale,
+        heightScale,
+        sampleMeshHeight,
+        1.05
+      );
+      wallTransforms.push(shearMat);
+      wallTints.push(
+        wallPalette[Math.floor(hash2D(seedIdx, sideSalt + 11) * wallPalette.length)]
+      );
+
+      // Place upright "cock-and-hen" coping stones pitching smoothly along the sloped wall crest
+      const slopePitch = Math.atan2(yB - yA, spanLen);
+      for (let c = 0; c < stonesCount; c++) {
+        const u = (c + 0.5) / Math.max(1, stonesCount);
+        const jitterAlong = (hash2D(seedIdx * 19 + c, sideSalt + 31) - 0.5) * 0.05;
+        const uClamped = THREE.MathUtils.clamp(u + jitterAlong / Math.max(0.5, spanLen), 0.03, 0.97);
+        const cx = xA + dx * uClamped;
+        const cz = zA + dz * uClamped;
+        const crestLineY = yA + (yB - yA) * uClamped + wallBodyHeight * heightScale + 0.015;
+        const terrainCrestY =
+          sampleMeshHeight(cx, cz) + wallBodyHeight * heightScale + 0.015;
+        const cy = (crestLineY + terrainCrestY) * 0.5;
+
+        const cant = 0.16 + hash2D(seedIdx * 23 + c, sideSalt + 37) * 0.16;
+        const wobbleZ = (hash2D(seedIdx * 29 + c, sideSalt + 41) - 0.5) * 0.1;
+        const yawJitter = (hash2D(seedIdx * 31 + c, sideSalt + 43) - 0.5) * 0.12;
+        copingDummy.position.set(cx, cy, cz);
+        _copingEuler.set(cant - slopePitch, segYaw + yawJitter, wobbleZ, 'YXZ');
+        copingDummy.quaternion.setFromEuler(_copingEuler);
+        copingDummy.scale.set(
+          0.92 + hash2D(seedIdx * 37 + c, sideSalt + 47) * 0.2,
+          0.78 + hash2D(seedIdx * 41 + c, sideSalt + 53) * 0.44,
+          0.86 + hash2D(seedIdx * 43 + c, sideSalt + 59) * 0.34
+        );
+        copingDummy.updateMatrix();
+        copingTransforms.push(copingDummy.matrix.clone());
+        copingTints.push(
+          copingPalette[Math.floor(hash2D(seedIdx * 47 + c, sideSalt + 61) * copingPalette.length)]
+        );
+      }
+    } else {
+      // Low preset: sheared box wall + moss strip following the terrain slope
+      const desiredTopAboveGround = 1.18 * heightScale;
+      const { matrix: shearMat, yA, yB } = computeTerrainFollowingWallSpanMatrix(
+        xA,
+        zA,
+        xB,
+        zB,
+        4.35,
+        0.62,
+        -0.62,
+        desiredTopAboveGround,
+        1.0,
+        heightScale,
+        sampleMeshHeight,
+        1.05
+      );
+      wallTransforms.push(shearMat);
+
+      if (hash2D(seedIdx, sideSalt + 17) > 0.36) {
+        const tx = dx / spanLen;
+        const tz = dz / spanLen;
+        const exX = tz;
+        const exZ = -tx;
+        const mx = (xA + xB) * 0.5;
+        const mz = (zA + zB) * 0.5;
+        const mossMat = new THREE.Matrix4();
+        mossMat.set(
+          exX,
+          0,
+          (dx * 1.03) / 4.38,
+          mx,
+          0,
+          1,
+          ((yB - yA) * 1.03) / 4.38,
+          0.5 * (yA + yB) + desiredTopAboveGround + 0.04,
+          exZ,
+          0,
+          (dz * 1.03) / 4.38,
+          mz,
+          0,
+          0,
+          0,
+          1
+        );
+        mossTransforms.push(mossMat);
+      }
     }
   };
 
@@ -1725,23 +1942,67 @@ export function createWorldFloraSystem(
     const nearRightGate =
       p.hasFarmGateRight || nextPt.hasFarmGateRight || prevPt.hasFarmGateRight;
 
-    if (p.hasStoneWallLeft) {
-      const wx = p.x - p.rx * WALL_OFFSET;
-      const wz = p.z - p.rz * WALL_OFFSET;
-      placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 1);
-    }
+    if (!isProceduralRoute) {
+      if (p.hasStoneWallLeft) {
+        const wx = p.x - p.rx * WALL_OFFSET;
+        const wz = p.z - p.rz * WALL_OFFSET;
+        placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 1);
+      }
 
-    if (p.hasStoneWallRight && !nearRightGate) {
-      const wx = p.x + p.rx * WALL_OFFSET;
-      const wz = p.z + p.rz * WALL_OFFSET;
-      placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 2);
+      if (p.hasStoneWallRight && !nearRightGate) {
+        const wx = p.x + p.rx * WALL_OFFSET;
+        const wz = p.z + p.rz * WALL_OFFSET;
+        placeWallSegment(wx, wz, yaw, p.tx, p.tz, i, 2);
+      }
+    } else if (i < track.points.length - 1) {
+      // On the procedural route: split each span (i -> i+1) into 2 terrain-following sub-segments
+      // so dry-stone walls curve smoothly around tight hairpins and hug the 25% terrain mesh with zero gaps
+      const segChord = Math.hypot(nextPt.x - p.x, nextPt.z - p.z);
+      const midCenterX = 0.5 * (p.x + nextPt.x) + 0.125 * segChord * (p.tx - nextPt.tx);
+      const midCenterZ = 0.5 * (p.z + nextPt.z) + 0.125 * segChord * (p.tz - nextPt.tz);
+      const sumRx = p.rx + nextPt.rx;
+      const sumRz = p.rz + nextPt.rz;
+      const rLen = Math.hypot(sumRx, sumRz) || 1;
+      const midRx = sumRx / rLen;
+      const midRz = sumRz / rLen;
+
+      const stonesA = Math.ceil(graphics.copingStonesPerSegment * 0.5);
+      const stonesB = Math.floor(graphics.copingStonesPerSegment * 0.5);
+
+      if (p.hasStoneWallLeft) {
+        const x0 = p.x - p.rx * WALL_OFFSET;
+        const z0 = p.z - p.rz * WALL_OFFSET;
+        const xMid = midCenterX - midRx * WALL_OFFSET;
+        const zMid = midCenterZ - midRz * WALL_OFFSET;
+        const x1 = nextPt.x - nextPt.rx * WALL_OFFSET;
+        const z1 = nextPt.z - nextPt.rz * WALL_OFFSET;
+        placeTerrainFollowingWallSpan(x0, z0, xMid, zMid, stonesA, i * 2, 1);
+        placeTerrainFollowingWallSpan(xMid, zMid, x1, z1, stonesB, i * 2 + 1, 1);
+      }
+
+      if (p.hasStoneWallRight && !nearRightGate) {
+        const x0 = p.x + p.rx * WALL_OFFSET;
+        const z0 = p.z + p.rz * WALL_OFFSET;
+        const xMid = midCenterX + midRx * WALL_OFFSET;
+        const zMid = midCenterZ + midRz * WALL_OFFSET;
+        const x1 = nextPt.x + nextPt.rx * WALL_OFFSET;
+        const z1 = nextPt.z + nextPt.rz * WALL_OFFSET;
+        placeTerrainFollowingWallSpan(x0, z0, xMid, zMid, stonesA, i * 2, 2);
+        placeTerrainFollowingWallSpan(xMid, zMid, x1, z1, stonesB, i * 2 + 1, 2);
+      }
     }
 
     // Place composite Wooden 5-Bar Farm Gate right on the wall line!
     if (p.hasFarmGateRight) {
       const gx = p.x + p.rx * WALL_OFFSET;
       const gz = p.z + p.rz * WALL_OFFSET;
-      const gy = track.groundHeightAt(gx, gz);
+      const gy = isProceduralRoute
+        ? Math.min(
+            sampleMeshHeight(gx, gz),
+            sampleMeshHeight(gx - p.tx * 1.9, gz - p.tz * 1.9),
+            sampleMeshHeight(gx + p.tx * 1.9, gz + p.tz * 1.9)
+          )
+        : track.groundHeightAt(gx, gz);
       const gate = createWoodenFarmGate(
         pierStoneMat,
         copingStoneMat,

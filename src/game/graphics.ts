@@ -145,7 +145,7 @@ export function computeCameraTargetFov(
   if (cameraMode === 'orbit') {
     return Math.max(44, Math.min(92, 56 + (clampedBase - DEFAULT_FOV) * 0.55));
   }
-  if (cameraMode === 'cockpit') {
+  if (cameraMode === 'cockpit' || cameraMode === 'knees') {
     return clampedBase + s * 7;
   }
   if (cameraMode === 'hood') {

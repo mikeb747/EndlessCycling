@@ -18,9 +18,10 @@ import {
   stepOrbitCameraState,
 } from './cameraModel';
 
-test('camera sequence includes Rider, Shoulder, Chase, Showcase, and Free Orbit in order', () => {
-  assert.deepEqual(CAMERA_SEQUENCE, ['cockpit', 'hood', 'chase', 'showcase', 'orbit']);
-  assert.equal(CAMERA_MODE_OPTIONS.length, 5);
+test('camera sequence includes Rider, Knees, Shoulder, Chase, Showcase, and Free Orbit in order', () => {
+  assert.deepEqual(CAMERA_SEQUENCE, ['cockpit', 'knees', 'hood', 'chase', 'showcase', 'orbit']);
+  assert.equal(CAMERA_MODE_OPTIONS.length, 6);
+  assert.equal(getCameraModeLabel('knees'), 'Knees');
   assert.equal(getCameraModeLabel('showcase'), 'Showcase');
   assert.equal(getCameraModeLabel('orbit'), 'Free Orbit');
 });

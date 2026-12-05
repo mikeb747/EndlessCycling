@@ -110,6 +110,8 @@ test('advanced graphics FoV clamping and camera target FoV calculation behave pr
   const riderSprint = computeCameraTargetFov(85, 'cockpit', 'playing', 1);
   assert.equal(riderStandstill, 85);
   assert.equal(riderSprint, 92);
+  assert.equal(computeCameraTargetFov(85, 'knees', 'playing', 0), 85);
+  assert.equal(computeCameraTargetFov(85, 'knees', 'playing', 1), 92);
 
   const titleDefault = computeCameraTargetFov(DEFAULT_FOV, 'cockpit', 'title', 0);
   const titleWide = computeCameraTargetFov(95, 'cockpit', 'title', 0);
@@ -118,6 +120,7 @@ test('advanced graphics FoV clamping and camera target FoV calculation behave pr
 
   // Procedural route strictly locks camera FOV to 85 degrees in front of the rider
   assert.equal(computeCameraTargetFov(70, 'cockpit', 'playing', 0, 'procedural'), 85);
+  assert.equal(computeCameraTargetFov(70, 'knees', 'playing', 0, 'procedural'), 85);
   assert.equal(computeCameraTargetFov(70, 'chase', 'playing', 1, 'procedural'), 85);
   assert.equal(computeCameraTargetFov(70, 'showcase', 'title', 0, 'procedural'), 85);
 });

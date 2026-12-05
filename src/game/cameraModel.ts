@@ -8,6 +8,7 @@ export interface CameraModeOption {
 
 export const CAMERA_MODE_OPTIONS: readonly CameraModeOption[] = [
   { id: 'cockpit', label: 'Rider', description: 'First-person handlebars' },
+  { id: 'knees', label: 'Knees', description: 'Rider view with pedaling knees' },
   { id: 'hood', label: 'Shoulder', description: 'Over-the-shoulder view' },
   { id: 'chase', label: 'Chase', description: 'Follow behind cyclist' },
   { id: 'showcase', label: 'Showcase', description: 'Title screen scenic orbit' },

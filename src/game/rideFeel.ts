@@ -93,9 +93,10 @@ export function computeBikeSwayAndCameraShake(
 
   // 2. Speed-Scaled Camera Shake (road chatter + aero buffeting + cadence pulse + trauma + off-road)
   const isCinematicOrOrbit = input.cameraMode === 'showcase' || input.cameraMode === 'orbit';
+  const isCockpitLike = input.cameraMode === 'cockpit' || input.cameraMode === 'knees';
   const modeScale = isCinematicOrOrbit
     ? 0
-    : input.cameraMode === 'cockpit'
+    : isCockpitLike
       ? 1.0
       : input.cameraMode === 'hood'
         ? 0.68
@@ -132,7 +133,7 @@ export function computeBikeSwayAndCameraShake(
   const swayRollCoupling = isCinematicOrOrbit
     ? 0
     : frameSwayRoll *
-      (input.cameraMode === 'cockpit' ? 0.38 : input.cameraMode === 'hood' ? 0.16 : 0.05);
+      (isCockpitLike ? 0.38 : input.cameraMode === 'hood' ? 0.16 : 0.05);
   const camShakeRoll = isCinematicOrOrbit
     ? 0
     : clamp(swayRollCoupling + rollBuzz + Math.sin(t * 39) * traumaSq * 0.025, -0.055, 0.055);
