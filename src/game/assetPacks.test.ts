@@ -63,7 +63,11 @@ test('computeNormalizedPivotScale grounds bottom-center at origin and scales hei
   assert.equal(t.normalizedDepth, 4.0);
 });
 
-test('resolvePackAssetUrl handles root and subpath Vite BASE_URL cleanly', () => {
+test('resolvePackAssetUrl handles root, empty basePath, and subpath Vite BASE_URL cleanly', () => {
+  assert.equal(
+    resolvePackAssetUrl('/', '', 'assets/packs/kaykit-forest/manifest.json'),
+    '/assets/packs/kaykit-forest/manifest.json'
+  );
   assert.equal(
     resolvePackAssetUrl('/', 'assets/packs/kaykit-forest/', 'Bush_4_B_Color1.gltf'),
     '/assets/packs/kaykit-forest/Bush_4_B_Color1.gltf'
@@ -71,6 +75,10 @@ test('resolvePackAssetUrl handles root and subpath Vite BASE_URL cleanly', () =>
   assert.equal(
     resolvePackAssetUrl('/endless-cycling/', '/assets/packs/downtown-city/', 'manifest.json'),
     '/endless-cycling/assets/packs/downtown-city/manifest.json'
+  );
+  assert.equal(
+    resolvePackAssetUrl('/endless-cycling/', '', 'assets/packs/kaykit-forest/manifest.json'),
+    '/endless-cycling/assets/packs/kaykit-forest/manifest.json'
   );
 });
 

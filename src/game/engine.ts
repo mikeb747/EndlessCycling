@@ -143,6 +143,8 @@ export function createDrivingGameEngine(
   const isSoftwareGl = detectSoftwareWebGL();
   let currentGraphics: GraphicsConfig = getGraphicsConfig(initialGraphics);
   let advancedGraphics: AdvancedGraphicsSettings = normalizeAdvancedGraphics(initialAdvanced);
+  let forceShadowRefresh = true;
+  let disposed = false;
 
   // 1. Renderer setup (Three.js studio PBR + Software-WebGL guard + Graphics Quality)
   // preserveDrawingBuffer prevents compositor blank/black frame flickering when uncappedFps renders outside rAF
@@ -887,7 +889,6 @@ export function createDrivingGameEngine(
   let timeSyncAccum = 0;
   let fpsFrames = 0;
   let fpsWindowStartMs = lastTimeMs;
-  let forceShadowRefresh = true;
   let lastShadowTexelU = Number.NaN;
   let lastShadowTexelV = Number.NaN;
   let lastShadowCarX = Number.NaN;
@@ -900,7 +901,6 @@ export function createDrivingGameEngine(
   let lastWallThudTime = -10;
   let rafId = 0;
   let timerId = 0;
-  let disposed = false;
 
   function readDrivingInput(): DrivingInput {
     const up = keysPressed.has('KeyW') || keysPressed.has('ArrowUp');

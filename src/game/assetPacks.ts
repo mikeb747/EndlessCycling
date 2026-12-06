@@ -190,10 +190,11 @@ export function resolvePackAssetUrl(
   basePath: string,
   filename: string
 ): string {
-  const cleanBase = (baseUrl || '/').replace(/\/+$/, '');
+  const cleanBase = (baseUrl || '/').replace(/^\/+/, '').replace(/\/+$/, '');
   const cleanPath = basePath.replace(/^\/+/, '').replace(/\/+$/, '');
   const cleanFile = filename.replace(/^\/+/, '');
-  return `${cleanBase}/${cleanPath}/${cleanFile}`;
+  const segments = [cleanBase, cleanPath, cleanFile].filter(Boolean);
+  return `/${segments.join('/')}`;
 }
 
 function createEmptyCategoryMap(): Record<AssetPropCategory, LoadedGltfPrototype[]> {
@@ -484,7 +485,7 @@ export async function loadAssetPack(
           for (const mat of mats) {
             if (!mat || mat === sharedMaterial) continue;
             const std = mat as THREE.MeshStandardMaterial;
-            if (std.map && std.map !== sharedTexture) {
+            if (sharedMaterial && std.map && std.map !== sharedTexture) {
               std.map.dispose();
             }
             mat.dispose();
