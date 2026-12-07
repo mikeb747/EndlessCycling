@@ -82,6 +82,75 @@ export function computeSkyCloudLayerParams(
   };
 }
 
+export interface WinterSnowfallParams {
+  /** Active fraction of snowflake pool in [0, 1] */
+  density: number;
+  /** Vertical fall speed in m/s */
+  fallSpeed: number;
+  /** Gentle swirling turbulence frequency multiplier */
+  swirlSpeed: number;
+  /** Horizontal wind drift speed in m/s */
+  windDrift: number;
+  /** Overall flake opacity in [0, 1] */
+  opacity: number;
+}
+
+/**
+ * Pure weather-to-snowfall mapping for the Alpine Winter Valley route.
+ * Keeps crisp Clear/Sunny daylight magical with gentle drifting snowflakes,
+ * stepping smoothly up to brisk snow showers (Rain) and swirling blizzard flurries (Storm).
+ */
+export function computeWinterSnowfallParams(
+  weather: WeatherMode | undefined,
+  windStrength: number
+): WinterSnowfallParams {
+  const w = Math.max(0, Math.min(1, windStrength));
+  switch (weather) {
+    case 'storm':
+      return {
+        density: 1.0,
+        fallSpeed: 4.1 + w * 1.1,
+        swirlSpeed: 2.35,
+        windDrift: 4.8 + w * 2.6,
+        opacity: 0.96,
+      };
+    case 'rain':
+      return {
+        density: 0.86,
+        fallSpeed: 3.05 + w * 0.75,
+        swirlSpeed: 1.6,
+        windDrift: 2.8 + w * 1.8,
+        opacity: 0.92,
+      };
+    case 'cloudy':
+      return {
+        density: 0.66,
+        fallSpeed: 2.1 + w * 0.5,
+        swirlSpeed: 1.15,
+        windDrift: 1.5 + w * 1.1,
+        opacity: 0.88,
+      };
+    case 'fog':
+      return {
+        density: 0.56,
+        fallSpeed: 1.5 + w * 0.35,
+        swirlSpeed: 0.75,
+        windDrift: 0.75 + w * 0.65,
+        opacity: 0.78,
+      };
+    case 'sunny':
+    case 'clear':
+    default:
+      return {
+        density: 0.44,
+        fallSpeed: 1.65 + w * 0.35,
+        swirlSpeed: 0.88,
+        windDrift: 0.85 + w * 0.85,
+        opacity: 0.84,
+      };
+  }
+}
+
 /**
  * Returns true between 20:00 and 03:00 (inclusive, wrapping cleanly across midnight)
  * when shooting stars appear in the night sky.
@@ -664,18 +733,22 @@ export function sampleMountainRingPoint(
   const heightScale =
     routeId === 'highland'
       ? 1.32
-      : routeId === 'coastal'
-        ? 0.72
-        : routeId === 'downtown'
-          ? 0.16
-          : 1.0;
-  // Add dramatic rugged rocky ridges and serrated peaks on Highlands & high fells
+      : routeId === 'winter'
+        ? 1.24
+        : routeId === 'coastal'
+          ? 0.72
+          : routeId === 'downtown'
+            ? 0.16
+            : 1.0;
+  // Add dramatic rugged rocky ridges and serrated peaks on Highlands, Alpine Winter & high fells
   const cragLift =
     routeId === 'highland'
       ? (sharpPeak * 28 + subRidge * 14) * Math.pow(ridgeProfile, 1.35)
-      : routeId === 'dales'
-        ? sharpPeak * 12 * Math.pow(ridgeProfile, 1.4)
-        : 0;
+      : routeId === 'winter'
+        ? (sharpPeak * 24 + subRidge * 11) * Math.pow(ridgeProfile, 1.35)
+        : routeId === 'dales'
+          ? sharpPeak * 12 * Math.pow(ridgeProfile, 1.4)
+          : 0;
 
   let peakH = (basePeakH + cragLift) * heightScale;
   let y = (routeId === 'downtown' ? -10 : -8) + peakH;
@@ -740,11 +813,13 @@ function createMountainRing(): {
   const rockCol = new THREE.Color();
 
   const rockStyleUniform = { value: 0.0 }; // 0 = granite/slate, 1 = chalk/limestone
+  const snowStyleUniform = { value: 0.0 }; // 1 = alpine snow-draped winter peaks
 
   function applyBiome(biome?: BiomeDefinition) {
     const posAttr = geo.attributes.position as THREE.BufferAttribute;
     const colAttr = geo.attributes.color as THREE.BufferAttribute;
     const routeId = biome?.id ?? 'dales';
+    snowStyleUniform.value = routeId === 'winter' ? 1.0 : 0.0;
 
     if (routeId === 'coastal') {
       colorLow.set('#3d663e');
@@ -757,6 +832,12 @@ function createMountainRing(): {
       colorMid.set('#4d4347'); // Heather & russet moor slopes
       colorRockDark.set('#34393f'); // Dark Scottish granite crags (Buachaille Etive Mor)
       colorRockLight.set('#63696f'); // Exposed stony summit granite & scree
+      rockStyleUniform.value = 0.0;
+    } else if (routeId === 'winter') {
+      colorLow.set('#bed4e8'); // Shaded snow-draped lower alpine slopes
+      colorMid.set('#dceaf7'); // Sunlit powdery snow flanks
+      colorRockDark.set('#414c5a'); // Dramatic dark alpine granite ridges
+      colorRockLight.set('#f1f7fe'); // Gleaming snow-capped alpine peaks
       rockStyleUniform.value = 0.0;
     } else if (routeId === 'autumn') {
       colorLow.set('#6c4724');
@@ -835,10 +916,11 @@ function createMountainRing(): {
     flatShading: false,
   });
 
-  // Procedural world-space stony granite crags, horizontal rock strata & scree ridges on distant mountain summits
-  mat.customProgramCacheKey = () => 'mountain-ring-rock-v1';
+  // Procedural world-space stony granite crags, horizontal rock strata, alpine snow peaks & scree ridges
+  mat.customProgramCacheKey = () => 'mountain-ring-rock-v2';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uMountainRockStyle = rockStyleUniform;
+    shader.uniforms.uMountainSnowStyle = snowStyleUniform;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -858,6 +940,7 @@ function createMountainRing(): {
         '#include <common>',
         `#include <common>
          uniform float uMountainRockStyle;
+         uniform float uMountainSnowStyle;
          varying vec3 vMtnWorldPos;
          varying vec3 vMtnWorldNormal;
 
@@ -899,7 +982,14 @@ function createMountainRing(): {
          );
          // Crevice darkening inside gullies so peaks have crisp rocky relief
          float crevice = mix(0.74, 1.15, smoothstep(0.15, 0.85, cragB));
-         diffuseColor.rgb = mix(diffuseColor.rgb * mix(0.84, 1.12, cragA), rockBase * crevice, rockMask * 0.72);`
+         if (uMountainSnowStyle > 0.5) {
+           // Alpine Winter peaks: bright snow-blanketed faces with exposed dark granite cliffs on sheer slopes
+           float cliffFace = smoothstep(0.26, 0.48, mtnSlope + (cragB - 0.5) * 0.14);
+           vec3 alpineSnow = mix(vec3(0.56, 0.68, 0.80), vec3(0.84, 0.90, 0.97), smoothstep(0.2, 0.85, cragA + mtnAlt * 0.25));
+           diffuseColor.rgb = mix(alpineSnow, rockBase * crevice * 1.12, cliffFace * 0.78);
+         } else {
+           diffuseColor.rgb = mix(diffuseColor.rgb * mix(0.84, 1.12, cragA), rockBase * crevice, rockMask * 0.72);
+         }`
       );
   };
 
@@ -1048,6 +1138,151 @@ export function createSkyAndWeatherSystem(
   rainLines.frustumCulled = false;
   group.add(rainLines);
   disposables.push(rainGeo, rainMat);
+
+  // 4. Camera-Anchored GPU Drifting Snowflakes (Alpine Winter route, zero per-frame CPU loop!)
+  let activeRouteId: RouteId = 'dales';
+  const MAX_SNOWFLAKES = 1300;
+  const SNOW_BOX_X = 48;
+  const SNOW_BOX_Y = 22;
+  const SNOW_BOX_Z = 48;
+
+  const snowBaseQuad = new THREE.PlaneGeometry(1, 1);
+  const snowInstGeo = new THREE.InstancedBufferGeometry();
+  snowInstGeo.index = snowBaseQuad.index;
+  snowInstGeo.attributes.position = snowBaseQuad.attributes.position;
+  snowInstGeo.attributes.uv = snowBaseQuad.attributes.uv;
+  snowBaseQuad.dispose();
+
+  const snowOffsets = new Float32Array(MAX_SNOWFLAKES * 3);
+  const snowSeeds = new Float32Array(MAX_SNOWFLAKES * 4);
+  for (let i = 0; i < MAX_SNOWFLAKES; i++) {
+    const h0 = Math.abs(Math.sin(i * 12.9898 + 1.13) * 43758.5453) % 1;
+    const h1 = Math.abs(Math.sin(i * 78.233 + 3.71) * 43758.5453) % 1;
+    const h2 = Math.abs(Math.sin(i * 37.719 + 7.29) * 43758.5453) % 1;
+    const h3 = Math.abs(Math.sin(i * 93.173 + 5.17) * 43758.5453) % 1;
+    snowOffsets[i * 3] = (h0 - 0.5) * SNOW_BOX_X;
+    snowOffsets[i * 3 + 1] = (h1 - 0.5) * SNOW_BOX_Y;
+    snowOffsets[i * 3 + 2] = (h2 - 0.5) * SNOW_BOX_Z;
+    // x: fall speed multiplier, y: flake size (m), z: swirl phase, w: spin rate
+    snowSeeds[i * 4] = 0.72 + h3 * 0.62;
+    snowSeeds[i * 4 + 1] = 0.055 + Math.pow(h1, 1.45) * 0.095;
+    snowSeeds[i * 4 + 2] = h0 * Math.PI * 2;
+    snowSeeds[i * 4 + 3] = (h2 - 0.5) * 3.2;
+  }
+  snowInstGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(snowOffsets, 3));
+  snowInstGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(snowSeeds, 4));
+  snowInstGeo.instanceCount = 0;
+
+  const snowUniforms = {
+    uAnchor: { value: new THREE.Vector3() },
+    uSnowTravel: { value: new THREE.Vector3() },
+    uBoxSize: { value: new THREE.Vector3(SNOW_BOX_X, SNOW_BOX_Y, SNOW_BOX_Z) },
+    uTime: { value: 0 },
+    uSwirl: { value: 1.0 },
+    uOpacity: { value: 0.0 },
+    uSnowColor: { value: new THREE.Color(0xf6fbff) },
+  };
+
+  const SNOW_VERT = /* glsl */ `
+    attribute vec3 aOffset;
+    attribute vec4 aSeed;
+
+    uniform vec3 uAnchor;
+    uniform vec3 uSnowTravel;
+    uniform vec3 uBoxSize;
+    uniform float uTime;
+    uniform float uSwirl;
+
+    varying vec2 vUv;
+    varying float vFade;
+    varying float vSpin;
+
+    void main() {
+      vUv = uv;
+      vSpin = uTime * aSeed.w + aSeed.z;
+
+      vec3 halfBox = uBoxSize * 0.5;
+      vec3 drift = vec3(
+        uSnowTravel.x * (0.78 + aSeed.x * 0.36),
+        -uSnowTravel.y * aSeed.x,
+        uSnowTravel.z * (0.78 + aSeed.x * 0.36)
+      );
+      vec3 rel = aOffset + drift - uAnchor;
+      rel.x += sin(uTime * 1.15 * uSwirl + aSeed.z) * 0.92 + cos(uTime * 0.62 + aSeed.z * 2.1) * 0.42;
+      rel.z += cos(uTime * 0.98 * uSwirl + aSeed.z * 1.41) * 0.92;
+      vec3 wrapped = mod(rel + halfBox, uBoxSize) - halfBox;
+      vec3 worldCenter = uAnchor + wrapped;
+
+      // Smooth fade at outer box rim and right next to camera lens so flakes never pop
+      float edgeDist = max(abs(wrapped.x) / halfBox.x, abs(wrapped.z) / halfBox.z);
+      float yEdge = abs(wrapped.y) / halfBox.y;
+      float boxFade = (1.0 - smoothstep(0.76, 1.0, edgeDist)) * (1.0 - smoothstep(0.78, 1.0, yEdge));
+      float camDist = length(cameraPosition - worldCenter);
+      float nearFade = smoothstep(1.15, 2.85, camDist);
+      vFade = boxFade * nearFade;
+
+      // View-aligned billboard quad
+      vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+      vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+      float sz = aSeed.y;
+      vec3 worldPos = worldCenter + (camRight * position.x + camUp * position.y) * sz;
+
+      gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+    }
+  `;
+
+  const SNOW_FRAG = /* glsl */ `
+    uniform float uOpacity;
+    uniform vec3 uSnowColor;
+
+    varying vec2 vUv;
+    varying float vFade;
+    varying float vSpin;
+
+    void main() {
+      vec2 p = vUv - 0.5;
+      float r = length(p);
+      if (r > 0.5) discard;
+
+      // Soft powder halo + delicate 6-fold crystalline snowflake star glint
+      float c = cos(vSpin);
+      float s = sin(vSpin);
+      vec2 rp = mat2(c, -s, s, c) * p;
+      float ang = atan(rp.y, rp.x);
+      float hexStar = 0.5 + 0.5 * cos(ang * 6.0);
+      float core = 1.0 - smoothstep(0.06, 0.34, r);
+      float rays = (1.0 - smoothstep(0.14, 0.48, r)) * pow(hexStar, 2.2) * 0.65;
+      float softBokeh = (1.0 - smoothstep(0.0, 0.5, r)) * 0.55;
+
+      float alpha = clamp(core + rays + softBokeh, 0.0, 1.0) * vFade * uOpacity;
+      if (alpha < 0.015) discard;
+
+      gl_FragColor = vec4(uSnowColor, alpha);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }
+  `;
+
+  const snowMat = new THREE.ShaderMaterial({
+    vertexShader: SNOW_VERT,
+    fragmentShader: SNOW_FRAG,
+    uniforms: snowUniforms,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.DoubleSide,
+  });
+  const snowMesh = new THREE.Mesh(snowInstGeo, snowMat);
+  snowMesh.name = 'AlpineDriftingSnowflakes';
+  snowMesh.visible = false;
+  snowMesh.frustumCulled = false;
+  snowMesh.renderOrder = 14;
+  group.add(snowMesh);
+  disposables.push(snowInstGeo, snowMat);
+
+  let snowTravelX = 0;
+  let snowTravelY = 0;
+  let snowTravelZ = 0;
 
   // 5. Night-Sky Shooting Star Pool (spawns every 30 in-game minutes between 20:00 and 03:00)
   // Uses a custom additive GLSL tapered light-trail ribbon with an incandescent star head.
@@ -1214,6 +1449,19 @@ export function createSkyAndWeatherSystem(
     // Keep sky dome centered on car so horizon never shifts
     skyMesh.position.set(carPos.x, carPos.y * 0.1, carPos.z);
 
+    // On the 24.5km straight Test Route, keep the encircling horizon hills centered on the rider
+    if (activeRouteId === 'test') {
+      mountainMesh.position.set(carPos.x - 110, carPos.y - 14, carPos.z + 40);
+      mountainMesh.updateMatrix();
+    } else if (
+      mountainMesh.position.x !== 0 ||
+      mountainMesh.position.y !== 0 ||
+      mountainMesh.position.z !== 0
+    ) {
+      mountainMesh.position.set(0, 0, 0);
+      mountainMesh.updateMatrix();
+    }
+
     const skyCloudParams = computeSkyCloudLayerParams(
       weather,
       atmo.windStrength,
@@ -1281,39 +1529,74 @@ export function createSkyAndWeatherSystem(
     );
 
 
-    // Rain particle update
-    if (atmo.rainIntensity > 0.02) {
-      rainLines.visible = true;
-      rainMat.opacity = Math.min(0.62, atmo.rainIntensity * 0.56);
-      const streakLen = 0.65 + atmo.rainIntensity * 0.55 + Math.abs(carSpeed) * 0.015;
-      const slantX = atmo.windStrength * 0.45;
-      const slantZ = atmo.windStrength * 0.25;
-
-      const arr = rainPosAttr.array as Float32Array;
-      for (let i = 0; i < rainCount; i++) {
-        let oy = rainSeeds[i * 4 + 1];
-        const spd = rainSeeds[i * 4 + 3] * (0.8 + atmo.rainIntensity * 0.5);
-        oy -= spd * dt;
-        if (oy < -1.5) {
-          oy += 26;
-        }
-        rainSeeds[i * 4 + 1] = oy;
-
-        const wx = carPos.x + rainSeeds[i * 4];
-        const wy = carPos.y + oy;
-        const wz = carPos.z + rainSeeds[i * 4 + 2];
-
-        const base = i * 6;
-        arr[base] = wx;
-        arr[base + 1] = wy;
-        arr[base + 2] = wz;
-        arr[base + 3] = wx + slantX * streakLen;
-        arr[base + 4] = wy - streakLen;
-        arr[base + 5] = wz + slantZ * streakLen;
-      }
-      rainPosAttr.needsUpdate = true;
-    } else {
+    // Precipitation update: Alpine Winter uses camera-anchored drifting snowflakes instead of liquid rain
+    if (activeRouteId === 'winter') {
       rainLines.visible = false;
+      const snowParams = computeWinterSnowfallParams(weather, atmo.windStrength);
+      const qualityCap =
+        currentQuality === 'high' ? 1300 : currentQuality === 'medium' ? 820 : 420;
+      const targetFlakes = Math.round(qualityCap * snowParams.density);
+      snowInstGeo.instanceCount = targetFlakes;
+      snowMesh.visible = targetFlakes > 0;
+
+      if (targetFlakes > 0) {
+        snowTravelX += snowParams.windDrift * 0.82 * dt;
+        snowTravelY += snowParams.fallSpeed * dt;
+        snowTravelZ += snowParams.windDrift * 0.52 * dt;
+        // Keep floating-point travel bounded smoothly inside wrap periods
+        if (Math.abs(snowTravelX) > SNOW_BOX_X * 16) snowTravelX %= SNOW_BOX_X;
+        if (Math.abs(snowTravelY) > SNOW_BOX_Y * 32) snowTravelY %= SNOW_BOX_Y;
+        if (Math.abs(snowTravelZ) > SNOW_BOX_Z * 16) snowTravelZ %= SNOW_BOX_Z;
+
+        snowUniforms.uAnchor.value.set(carPos.x, carPos.y + 4.5, carPos.z);
+        snowUniforms.uSnowTravel.value.set(snowTravelX, snowTravelY, snowTravelZ);
+        snowUniforms.uTime.value = elapsed;
+        snowUniforms.uSwirl.value = snowParams.swirlSpeed;
+        snowUniforms.uOpacity.value = snowParams.opacity;
+        // Tint snowflakes subtly cool-blue under moonlight/dusk vs crisp bright white in winter daylight
+        const daySnow = THREE.MathUtils.clamp(atmo.daylightFactor, 0.28, 1.0);
+        snowUniforms.uSnowColor.value.setRGB(
+          THREE.MathUtils.lerp(0.62, 0.98, daySnow),
+          THREE.MathUtils.lerp(0.74, 0.99, daySnow),
+          THREE.MathUtils.lerp(0.92, 1.0, daySnow)
+        );
+      }
+    } else {
+      snowMesh.visible = false;
+      // Rain particle update on non-winter routes
+      if (atmo.rainIntensity > 0.02) {
+        rainLines.visible = true;
+        rainMat.opacity = Math.min(0.62, atmo.rainIntensity * 0.56);
+        const streakLen = 0.65 + atmo.rainIntensity * 0.55 + Math.abs(carSpeed) * 0.015;
+        const slantX = atmo.windStrength * 0.45;
+        const slantZ = atmo.windStrength * 0.25;
+
+        const arr = rainPosAttr.array as Float32Array;
+        for (let i = 0; i < rainCount; i++) {
+          let oy = rainSeeds[i * 4 + 1];
+          const spd = rainSeeds[i * 4 + 3] * (0.8 + atmo.rainIntensity * 0.5);
+          oy -= spd * dt;
+          if (oy < -1.5) {
+            oy += 26;
+          }
+          rainSeeds[i * 4 + 1] = oy;
+
+          const wx = carPos.x + rainSeeds[i * 4];
+          const wy = carPos.y + oy;
+          const wz = carPos.z + rainSeeds[i * 4 + 2];
+
+          const base = i * 6;
+          arr[base] = wx;
+          arr[base + 1] = wy;
+          arr[base + 2] = wz;
+          arr[base + 3] = wx + slantX * streakLen;
+          arr[base + 4] = wy - streakLen;
+          arr[base + 5] = wz + slantZ * streakLen;
+        }
+        rainPosAttr.needsUpdate = true;
+      } else {
+        rainLines.visible = false;
+      }
     }
 
     // Shooting star spawning (every 30 in-game minutes between 20:00 and 03:00) & trail animation
@@ -1409,6 +1692,7 @@ export function createSkyAndWeatherSystem(
       }
     },
     setBiome: (biome: BiomeDefinition) => {
+      activeRouteId = biome.id;
       applyMountainBiome(biome);
     },
     setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => {

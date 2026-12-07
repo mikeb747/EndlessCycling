@@ -23,9 +23,15 @@ interface DrivingHudProps {
   onToggleDock: () => void;
   onToggleGraph: () => void;
   onSelectCamera: (mode: CameraMode) => void;
+  onShiftUp: () => void;
+  onShiftDown: () => void;
+  onSkipWorkoutInterval?: (delta: -1 | 1) => void;
+  onToggleWorkoutErg?: (enabled: boolean) => void;
+  onOpenWorkouts?: () => void;
   onToggleMute: () => void;
   onResetToRoad: () => void;
   onPause: () => void;
+  onEndRide: () => void;
 }
 
 function formatLapClock(sec: number): string {
@@ -64,9 +70,15 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
   onToggleDock,
   onToggleGraph,
   onSelectCamera,
+  onShiftUp,
+  onShiftDown,
+  onSkipWorkoutInterval,
+  onToggleWorkoutErg,
+  onOpenWorkouts,
   onToggleMute,
   onResetToRoad,
   onPause,
+  onEndRide,
 }) => {
   const [cameraMenuOpen, setCameraMenuOpen] = useState(false);
   const cameraSelectorRef = useRef<HTMLDivElement | null>(null);
@@ -136,62 +148,157 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
       <div className="fixed top-4 sm:top-5 inset-x-0 mx-auto w-fit max-w-[calc(100vw-2rem)] pointer-events-none flex flex-col items-center gap-2">
         <div
           data-testid="telemetry-cluster"
-          className="pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-3 text-[#f6f3e8] hud-enter-top-center"
+          className="pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.4)] px-4 py-2.5 text-[#f6f3e8] hud-enter-top-center"
         >
-          <div className="flex items-baseline justify-center gap-4">
-            <div className="flex items-baseline gap-1.5">
+          <div className="flex items-center justify-center gap-3.5 sm:gap-4">
+            <div className="flex flex-col leading-none">
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  data-testid="speed-value"
+                  className="font-mono-num text-3xl sm:text-4xl font-bold leading-none text-[#f6f3e8]"
+                >
+                  {hud.speedKmh}
+                </span>
+                <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
+                  KM/H
+                </span>
+              </div>
               <span
-                data-testid="speed-value"
-                className="font-mono-num text-3xl sm:text-4xl font-bold leading-none text-[#f6f3e8]"
+                data-testid="speed-mph-value"
+                className="mt-0.5 font-mono-num text-[10px] font-medium text-[#95a899]"
               >
-                {hud.speedKmh}
-              </span>
-              <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
-                KM/H
+                {hud.speedMph.toFixed(1)} mph
               </span>
             </div>
 
             <div className="h-7 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
 
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-[11px] font-semibold tracking-wider text-[#b7c5ba]">
-                GEAR
-              </span>
-              <span
-                data-testid="gear-value"
-                className="font-mono-num text-xl font-bold leading-none text-[#e9b44c]"
+            {/* 24-Speed Virtual Shifter + 52/36 x 11-36 Ring/Cassette Readout */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="shift-down-button"
+                aria-label="Shift gear down"
+                title="Shift down [- or ↓]"
+                disabled={hud.virtualGear <= 1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onShiftDown();
+                }}
+                className="w-6 h-6 rounded-md bg-[rgba(246,243,232,0.08)] hover:bg-[rgba(246,243,232,0.18)] disabled:opacity-35 border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] text-xs font-bold leading-none flex items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
               >
-                {hud.gear}
-              </span>
-              <span className="font-mono-num text-[11px] font-medium text-[#8ba090]">
-                /22
-              </span>
+                −
+              </button>
+              <div className="flex flex-col items-center leading-none min-w-[54px]">
+                <div className="flex items-baseline gap-0.5">
+                  <span className="text-[10px] font-semibold tracking-wider text-[#b7c5ba] mr-0.5">
+                    G
+                  </span>
+                  <span
+                    data-testid="gear-value"
+                    className="font-mono-num text-xl font-bold leading-none text-[#e9b44c]"
+                  >
+                    {hud.gear}
+                  </span>
+                  <span className="font-mono-num text-[11px] font-medium text-[#8ba090]">
+                    /24
+                  </span>
+                </div>
+                <span
+                  data-testid="drivetrain-label"
+                  className="mt-0.5 font-mono-num text-[10px] font-semibold text-[#9fc7b0] tracking-tight"
+                >
+                  {hud.drivetrainLabel}
+                </span>
+              </div>
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="shift-up-button"
+                aria-label="Shift gear up"
+                title="Shift up [= or ↑]"
+                disabled={hud.virtualGear >= 24}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onShiftUp();
+                }}
+                className="w-6 h-6 rounded-md bg-[rgba(246,243,232,0.08)] hover:bg-[rgba(246,243,232,0.18)] disabled:opacity-35 border border-[rgba(246,243,232,0.18)] text-[#f6f3e8] text-xs font-bold leading-none flex items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
+              >
+                +
+              </button>
+            </div>
+
+            <div className="hidden sm:block h-7 w-px bg-[rgba(246,243,232,0.16)]" aria-hidden="true" />
+
+            {/* Live Cadence (RPM) & Simulated/Trainer Output (W) */}
+            <div className="hidden sm:flex items-baseline gap-2.5">
+              <div className="flex items-baseline gap-1">
+                <span
+                  data-testid="cadence-value"
+                  className="font-mono-num text-lg font-bold leading-none text-[#9fe2ff]"
+                >
+                  {hud.cadenceRpm}
+                </span>
+                <span className="text-[10px] font-semibold tracking-wider text-[#8fa8b2]">
+                  RPM
+                </span>
+              </div>
+              <div className="flex items-baseline gap-1">
+                <span
+                  data-testid="power-value"
+                  className="font-mono-num text-lg font-bold leading-none text-[#8be39a]"
+                >
+                  {hud.powerWatts}
+                </span>
+                <span className="text-[10px] font-semibold tracking-wider text-[#8ba893]">
+                  W
+                </span>
+              </div>
             </div>
           </div>
 
           {/* Unboxed metadata line with typographic separators (no static pills) */}
-          <div className="mt-2 flex items-center justify-center gap-2 text-xs text-[#ced8cf] whitespace-nowrap">
+          <div className="mt-1.5 flex items-center justify-center gap-2 text-xs text-[#ced8cf] whitespace-nowrap">
             <span className="font-mono-num">
-              {track.isClosedLoop ? `Lap ${hud.lap}` : `Ascent ${hud.lap}`}
+              {hud.workout
+                ? `Sec ${hud.workout.sectionIndex + 1}/${hud.workout.totalSections}`
+                : track.isClosedLoop
+                  ? `Lap ${hud.lap}`
+                  : `Ascent ${hud.lap}`}
             </span>
             <span aria-hidden="true" className="text-[#7e9183]">·</span>
             <span className="font-mono-num">{formatLapClock(hud.lapTime)}</span>
             <span aria-hidden="true" className="text-[#7e9183]">·</span>
             <span data-testid="distance-value" className="font-mono-num">
-              {hud.distanceKm.toFixed(1)} km
+              {hud.distanceKm.toFixed(2)} km
             </span>
-            {!track.isClosedLoop && typeof hud.gradePercent === 'number' && (
-              <>
-                <span aria-hidden="true" className="text-[#7e9183]">·</span>
-                <span
-                  data-testid="grade-value"
-                  className="font-mono-num font-semibold text-[#ff9b54]"
-                >
-                  {hud.gradePercent.toFixed(0)}% Grade
-                </span>
-              </>
-            )}
+            <span aria-hidden="true" className="text-[#7e9183]">·</span>
+            <span data-testid="elevation-gain-value" className="font-mono-num text-[#c7d6ca]">
+              +{hud.elevationGainM} m
+            </span>
+            {typeof hud.gradePercent === 'number' &&
+              (!track.isClosedLoop || Math.abs(hud.gradePercent) >= 1) && (
+                <>
+                  <span aria-hidden="true" className="text-[#7e9183]">·</span>
+                  <span
+                    data-testid="grade-value"
+                    className={`font-mono-num font-semibold ${
+                      hud.gradePercent >= 15
+                        ? 'text-[#f07a6a]'
+                        : hud.gradePercent >= 4
+                          ? 'text-[#ff9b54]'
+                          : hud.gradePercent <= -2
+                            ? 'text-[#7fe6ff]'
+                            : 'text-[#d9e5dc]'
+                    }`}
+                  >
+                    {hud.gradePercent > 0 ? `+${hud.gradePercent.toFixed(0)}` : hud.gradePercent.toFixed(0)}% Grade
+                  </span>
+                </>
+              )}
             {!track.isClosedLoop &&
+              !hud.workout &&
               typeof hud.bankAngleDeg === 'number' &&
               Math.abs(hud.bankAngleDeg) >= 2 && (
                 <>
@@ -204,10 +311,180 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
                   </span>
                 </>
               )}
-            <span aria-hidden="true" className="text-[#7e9183]">·</span>
-            <span className="text-[#e9b44c] font-medium">{hud.zoneName}</span>
+            {!hud.workout && (
+              <>
+                <span aria-hidden="true" className="text-[#7e9183]">·</span>
+                <span className="text-[#e9b44c] font-medium">{hud.zoneName}</span>
+              </>
+            )}
           </div>
+
+          {/* Martin et al. Resistive Power Breakdown (Aero · Rolling · Gravity) */}
+          {(hud.speedKmh > 0 || Boolean(hud.workout)) && (
+            <div
+              data-testid="power-breakdown"
+              className="mt-1 pt-1 border-t border-[rgba(246,243,232,0.1)] flex items-center justify-center gap-2.5 text-[10px] text-[#9fb1a3] font-mono-num whitespace-nowrap"
+            >
+              <span>
+                Aero <strong className="text-[#9fe2ff] font-semibold">{Math.round(hud.powerBreakdown.aeroWatts)}W</strong>
+              </span>
+              <span aria-hidden="true" className="text-[#5e7163]">·</span>
+              <span>
+                Roll <strong className="text-[#d6e0d8] font-semibold">{Math.round(hud.powerBreakdown.rollingWatts)}W</strong>
+              </span>
+              <span aria-hidden="true" className="text-[#5e7163]">·</span>
+              <span>
+                Grav <strong className={hud.powerBreakdown.gravityWatts > 1 ? 'text-[#ff9b54] font-semibold' : hud.powerBreakdown.gravityWatts < -1 ? 'text-[#7ee288] font-semibold' : 'text-[#d6e0d8] font-semibold'}>
+                  {hud.powerBreakdown.gravityWatts > 0 ? '+' : ''}
+                  {Math.round(hud.powerBreakdown.gravityWatts)}W
+                </strong>
+              </span>
+            </div>
+          )}
         </div>
+
+        {/* Straight FTP Workout Test Route Interval Telemetry Strip */}
+        {hud.workout && (
+          <div
+            data-testid="workout-hud-bar"
+            className="pointer-events-auto rounded-xl bg-[rgba(20,31,25,0.9)] border border-[rgba(246,243,232,0.18)] shadow-[0_6px_20px_rgba(8,14,10,0.42)] px-3.5 py-2 text-[#f6f3e8] w-fit max-w-[min(680px,calc(100vw-2rem))]"
+          >
+            <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 gap-y-1.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  data-testid="workout-zone-label"
+                  className="font-mono-num text-xs font-bold tracking-wide shrink-0"
+                  style={{ color: hud.workout.zoneColor }}
+                >
+                  {hud.workout.zoneId}
+                </span>
+                <span aria-hidden="true" className="text-[#697c6e]">·</span>
+                <span className="text-xs font-semibold text-[#f6f3e8] truncate">
+                  {hud.workout.sectionTitle}
+                </span>
+                {hud.workout.repLabel && (
+                  <>
+                    <span aria-hidden="true" className="text-[#697c6e]">·</span>
+                    <span className="font-mono-num text-[11px] font-medium text-[#b7c5ba] whitespace-nowrap shrink-0">
+                      {hud.workout.repLabel}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onOpenWorkouts && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="workout-switch-button"
+                    aria-label="Switch or edit workout"
+                    title={`Active: ${hud.workout.workoutName} — Switch or edit workout`}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onOpenWorkouts();
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-[rgba(233,180,76,0.16)] hover:bg-[#e9b44c] border border-[rgba(233,180,76,0.45)] text-[11px] font-semibold text-[#f3cf7a] hover:text-[#16221b] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    Workouts
+                  </button>
+                )}
+                {onSkipWorkoutInterval && (
+                  <>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      data-testid="workout-prev-button"
+                      aria-label="Previous workout section"
+                      disabled={hud.workout.sectionIndex <= 0}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onSkipWorkoutInterval(-1);
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-[rgba(246,243,232,0.08)] hover:bg-[rgba(246,243,232,0.18)] disabled:opacity-35 border border-[rgba(246,243,232,0.16)] text-[11px] font-semibold text-[#e6eee7] cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      Prev
+                    </button>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      data-testid="workout-next-button"
+                      aria-label="Next workout section"
+                      disabled={hud.workout.sectionIndex >= hud.workout.totalSections - 1}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onSkipWorkoutInterval(1);
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-[rgba(246,243,232,0.08)] hover:bg-[rgba(246,243,232,0.18)] disabled:opacity-35 border border-[rgba(246,243,232,0.16)] text-[11px] font-semibold text-[#e6eee7] cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                {onToggleWorkoutErg && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="workout-erg-toggle"
+                    aria-pressed={hud.workout.ergAutoEnabled}
+                    title="Auto-hold workout target watts (ERG mode) or pedal manually with W"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onToggleWorkoutErg(!hud.workout!.ergAutoEnabled);
+                    }}
+                    className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                      hud.workout.ergAutoEnabled
+                        ? 'bg-[#e9b44c] border-[#e9b44c] text-[#16221b]'
+                        : 'bg-[rgba(246,243,232,0.08)] border-[rgba(246,243,232,0.18)] text-[#ced8cf] hover:text-white'
+                    }`}
+                  >
+                    {hud.workout.ergAutoEnabled ? 'ERG Auto' : 'Manual'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] font-mono-num text-[#ced8cf] whitespace-nowrap">
+              <div className="flex items-center gap-2">
+                <span className="text-[#8be39a] font-semibold">
+                  {hud.workout.targetWatts} W ({hud.workout.targetFtpPct}% FTP)
+                </span>
+                <span aria-hidden="true" className="text-[#697c6e]">·</span>
+                <span>
+                  {hud.workout.targetGradePercent > 0 ? `+${hud.workout.targetGradePercent}%` : '0%'} Grade
+                </span>
+                <span aria-hidden="true" className="text-[#697c6e]">·</span>
+                <span className="text-[#f6f3e8]">
+                  {formatLapClock(hud.workout.intervalRemainingSec)} left
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-[#a7b9ab]">
+                <span>
+                  Est {hud.workout.predictedSpeedKmh.toFixed(1)} km/h ({hud.workout.predictedSpeedMph.toFixed(1)} mph)
+                </span>
+                <span aria-hidden="true" className="text-[#697c6e]">·</span>
+                <span>
+                  Seg {hud.workout.predictedIntervalDistKm.toFixed(2)} km
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-1.5 h-1 w-full rounded-full bg-[rgba(246,243,232,0.12)] overflow-hidden">
+              <div
+                className="h-full transition-[width] duration-150"
+                style={{
+                  width: `${Math.round(
+                    Math.min(
+                      1,
+                      hud.workout.elapsedSec / Math.max(1, hud.workout.totalDurationSec)
+                    ) * 100
+                  )}%`,
+                  backgroundColor: hud.workout.zoneColor,
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Active Slipstream Drafting Indicator (positioned cleanly beneath centered speed box) */}
         {hud.draftStrength > 0.1 && hud.draftTargetName && (
@@ -300,6 +577,24 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
               <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" strokeLinecap="round" />
             </svg>
           )}
+        </button>
+
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="end-ride-button"
+          aria-label="End ride"
+          title="End ride and view stats"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            onEndRide();
+          }}
+          className="h-10 px-3 rounded-lg bg-[rgba(20,31,25,0.88)] hover:bg-[rgba(145,48,42,0.92)] border border-[rgba(246,243,232,0.18)] hover:border-[rgba(240,122,106,0.65)] text-[#f6f3e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-[0_6px_18px_rgba(8,14,10,0.38)] transition-colors focus-visible:outline-2 focus-visible:outline-[#e9b44c]"
+        >
+          <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 shrink-0" fill="currentColor" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          </svg>
+          <span>End Ride</span>
         </button>
       </div>
 

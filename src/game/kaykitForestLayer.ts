@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   createStylizedForestFallbackGeometries,
   type LoadedAssetPack,
@@ -12,13 +13,24 @@ import {
   WALL_OFFSET,
   type TrackData,
 } from './track';
+import {
+  computeBoulderPlacement,
+  computeRouteRoadsideEdgeProfile,
+  evaluateSmallFloraPlacement,
+  type RouteRoadsideEdgeProfile,
+} from './terrainPlacementRules';
 import type { GraphicsConfig, RouteId } from './types';
 
 export interface KayKitForestLayer {
   group: THREE.Group;
   applyLoadedPack: (pack: LoadedAssetPack) => void;
   setVisible: (visible: boolean) => void;
-  updateFovCulling: (riderX: number, riderZ: number, riderHeading: number) => void;
+  updateFovCulling: (
+    riderX: number,
+    riderZ: number,
+    riderHeading: number,
+    disableFovCulling?: boolean
+  ) => void;
   getStats: () => {
     gltfInstances: number;
     stylizedTreeInstances: number;
@@ -27,12 +39,16 @@ export interface KayKitForestLayer {
   dispose: () => void;
 }
 
-interface PlacementSample {
+export interface PlacementSample {
   x: number;
   y: number;
   z: number;
   yaw: number;
   scale: number;
+  scaleX?: number;
+  scaleY?: number;
+  scaleZ?: number;
+  quaternion?: THREE.Quaternion;
   variantSeed: number;
   tintHex: number;
   nearRoad: boolean;
@@ -103,23 +119,47 @@ const BIOME_TINT_PROFILES: Record<RouteId, BiomeForestTintProfile> = {
     birchTints: [0x64ad4a],
     logTint: 0x68503c,
   },
+  winter: {
+    bushTints: [0xeaf4fc, 0xdcebf7, 0xf2f8ff, 0xd4e5f2],
+    grassTints: [0xe6f1fa, 0xd8e8f5, 0xf0f7fc],
+    rockTints: [0xdce5ee, 0xc8d5e2, 0xe8f0f7],
+    pineTints: [0x1c4534, 0x24543f, 0x153628],
+    oakTints: [0x3c584e, 0x4d6b5f, 0x2e4a42],
+    birchTints: [0x6f8b88, 0x829d9a, 0x5d7a77],
+    logTint: 0x5c5048,
+  },
+  test: {
+    bushTints: [0xe2f2d6, 0xd4e8c6, 0xeaf4dc],
+    grassTints: [0xe4f0d2, 0xd8e8c4, 0xecf4da],
+    rockTints: [0xd6dce2, 0xc8d0d8, 0xe2e6ea],
+    pineTints: [0x2a6634, 0x35783c, 0x22562b],
+    oakTints: [0x3e8c3c, 0x4e9e44, 0x347a34],
+    birchTints: [0x64b04c, 0x76c056, 0x549c40],
+    logTint: 0x664d38,
+  },
 };
 
 /**
- * Generates deterministic, road-cleared placements for KayKit bushes, grass tufts,
- * rocks/boulders, multi-species stylized trees, and fallen logs across countryside routes.
+ * Generates deterministic, terrain-rule-compliant placements for KayKit bushes, grass tufts,
+ * grounded rocks/boulders, multi-species stylized trees, and fallen logs across countryside routes.
  */
-function generateCountrysidePlacements(
+export function generateCountrysidePlacements(
   track: TrackData,
   graphics: GraphicsConfig,
-  sampleMeshHeight: (x: number, z: number) => number
+  sampleMeshHeight: (x: number, z: number) => number,
+  providedEdgeProfile?: RouteRoadsideEdgeProfile
 ) {
   const density = graphics.floraDensity;
   const isProcedural = track.routeId === 'procedural';
   const isCoastal = track.routeId === 'coastal';
+  const isDales = track.routeId === 'dales';
+  const isWinter = track.routeId === 'winter';
+  const waterMinY = track.biome.waterBody ? track.biome.waterBody.waterLevelY + 0.6 : -999;
   const tints = BIOME_TINT_PROFILES[track.routeId] ?? BIOME_TINT_PROFILES.dales;
   const pts = track.points;
   const n = pts.length;
+  const edgeProfile =
+    providedEdgeProfile ?? computeRouteRoadsideEdgeProfile(track, sampleMeshHeight);
 
   const bushes: PlacementSample[] = [];
   const grasses: PlacementSample[] = [];
@@ -135,59 +175,121 @@ function generateCountrysidePlacements(
     return rq.distance >= minClearance;
   };
 
-  // 1. Roadside & outer verge KayKit Bushes, Grass Clusters, and Boulders along the route
+  // 1. Roadside & outer verge KayKit Bushes, Grass Clusters, and Grounded Boulders along the route
   const step = isProcedural ? 2 : Math.max(2, Math.round(3 / Math.max(0.55, density)));
   for (let i = 0; i < n; i += step) {
     const pt = pts[i];
     for (const side of [-1, 1] as const) {
       const salt = side < 0 ? 17 : 53;
       const r0 = hash2D(i * 1.37, salt);
-      const hasWall = side < 0 ? pt.hasStoneWallLeft : pt.hasStoneWallRight;
-      const baseOffset = hasWall ? WALL_OFFSET + 1.45 : ROAD_HALF_WIDTH + 1.85;
+      const edge = side < 0 ? edgeProfile.left[i] : edgeProfile.right[i];
+      const hasWall = edge.mode === 'wall';
+      const hasNarrowBarrier = edge.mode === 'narrow-barrier';
 
-      // KayKit Bush cluster
-      if (r0 < 0.68 * density) {
-        const dist = baseOffset + hash2D(i, salt + 3) * 14.5;
+      // KayKit Bush cluster:
+      // - Never placed on sheer cliff barriers or hidden small behind a stone wall!
+      // - Behind stone walls: only taller hedgerow-scale shrubs (rising visibly above 1.28m coping stones)
+      //   tucked tight behind the wall line.
+      // - On open wall-free verges: varied bushes strictly within near-road visibility range.
+      if (!hasNarrowBarrier && r0 < 0.68 * density) {
+        const scale = hasWall
+          ? 1.52 + hash2D(i, salt + 11) * 0.42 // ~1.82m..2.38m tall hedgerow crowning over stone wall
+          : 0.85 + hash2D(i, salt + 11) * 0.72;
+        const dist = hasWall
+          ? edge.offset + 1.05 + hash2D(i, salt + 3) * (isDales ? 1.2 : 1.9)
+          : ROAD_HALF_WIDTH + 1.45 + hash2D(i, salt + 3) * (isDales ? 3.8 : 5.4);
         const bx = pt.x + pt.rx * side * dist;
         const bz = pt.z + pt.rz * side * dist;
-        if (isClearOfRoad(bx, bz, ROAD_HALF_WIDTH + 1.45)) {
-          bushes.push({
-            x: bx,
-            y: sampleMeshHeight(bx, bz) - 0.04,
-            z: bz,
-            yaw: hash2D(i, salt + 7) * Math.PI * 2,
-            scale: 0.85 + hash2D(i, salt + 11) * 0.85,
-            variantSeed: hash2D(i, salt + 13),
-            tintHex:
-              tints.bushTints[Math.floor(hash2D(i, salt + 19) * tints.bushTints.length)],
-            nearRoad: dist < 16,
-          });
+        if (!(isCoastal && bx < -26)) {
+          const rq = track.queryRoad(bx, bz);
+          const actualLat = Math.abs(rq.lateralOffset);
+          const actualEdge =
+            rq.lateralOffset < 0
+              ? edgeProfile.left[rq.sampleIndex]
+              : edgeProfile.right[rq.sampleIndex];
+          if (rq.distance >= ROAD_HALF_WIDTH + 1.35) {
+            const minBushY = Math.min(
+              sampleMeshHeight(bx, bz),
+              sampleMeshHeight(bx + 0.65, bz),
+              sampleMeshHeight(bx - 0.65, bz),
+              sampleMeshHeight(bx, bz + 0.65),
+              sampleMeshHeight(bx, bz - 0.65)
+            );
+            const bushDecision = evaluateSmallFloraPlacement({
+              assetClass: actualEdge.mode === 'wall' ? 'hedgerow' : 'small',
+              routeId: track.routeId,
+              lateralDistance: actualLat,
+              edgeMode: actualEdge.mode,
+              edgeOffset: actualEdge.offset,
+              assetHeightMeters: scale * 1.18,
+              dropBelowRoad: actualEdge.roadEdgeY - minBushY,
+            });
+            if (bushDecision.allowed && minBushY >= waterMinY) {
+              bushes.push({
+                x: bx,
+                y: minBushY - 0.08,
+                z: bz,
+                yaw: hash2D(i, salt + 7) * Math.PI * 2,
+                scale,
+                variantSeed: hash2D(i, salt + 13),
+                tintHex:
+                  tints.bushTints[Math.floor(hash2D(i, salt + 19) * tints.bushTints.length)],
+                nearRoad: true,
+              });
+            }
+          }
         }
       }
 
-      // KayKit Grass tufts right along verges & meadows (2 per side on medium/high)
-      const grassPerStep = graphics.quality === 'low' ? 1 : 2;
-      for (let g = 0; g < grassPerStep; g++) {
-        if (hash2D(i * 3 + g, salt + 23) > 0.78 * density) continue;
-        const dist = ROAD_HALF_WIDTH + 0.95 + hash2D(i * 3 + g, salt + 29) * 11.5;
-        const gx = pt.x + pt.rx * side * dist + pt.tx * (hash2D(i + g, salt + 31) - 0.5) * 4.5;
-        const gz = pt.z + pt.rz * side * dist + pt.tz * (hash2D(i + g, salt + 37) - 0.5) * 4.5;
-        if (isClearOfRoad(gx, gz, ROAD_HALF_WIDTH + 0.85)) {
-          grasses.push({
-            x: gx,
-            y: sampleMeshHeight(gx, gz) - 0.03,
-            z: gz,
-            yaw: hash2D(i * 5 + g, salt + 41) * Math.PI * 2,
-            scale: 0.75 + hash2D(i * 5 + g, salt + 43) * 0.85,
-            variantSeed: hash2D(i * 5 + g, salt + 47),
-            tintHex:
-              tints.grassTints[Math.floor(hash2D(i + g, salt + 53) * tints.grassTints.length)],
-            nearRoad: false,
+      // KayKit Grass tufts:
+      // - Strictly on the visible road-side verge when a stone wall is present (NEVER behind walls!).
+      // - Tightly near the road on open verges (never scattered far into distant fields!).
+      // - Skipped on Winter (snowbanks & frosted verge replace green summer grass tufts).
+      const grassPerStep = isWinter ? 0 : graphics.quality === 'low' ? 1 : 2;
+      const maxGrassLat =
+        hasWall || hasNarrowBarrier
+          ? edge.offset - (hasWall ? 0.68 : 0.45)
+          : ROAD_HALF_WIDTH + (isDales ? 3.4 : 4.0);
+      const minGrassLat = ROAD_HALF_WIDTH + 0.48;
+      if (grassPerStep > 0 && maxGrassLat > minGrassLat + 0.15) {
+        for (let g = 0; g < grassPerStep; g++) {
+          if (hash2D(i * 3 + g, salt + 23) > 0.78 * density) continue;
+          const dist = minGrassLat + hash2D(i * 3 + g, salt + 29) * (maxGrassLat - minGrassLat);
+          const gx = pt.x + pt.rx * side * dist + pt.tx * (hash2D(i + g, salt + 31) - 0.5) * 3.2;
+          const gz = pt.z + pt.rz * side * dist + pt.tz * (hash2D(i + g, salt + 37) - 0.5) * 3.2;
+          const rq = track.queryRoad(gx, gz);
+          if (isCoastal && gx < -26) continue;
+          const actualLat = Math.abs(rq.lateralOffset);
+          const actualEdge =
+            rq.lateralOffset < 0
+              ? edgeProfile.left[rq.sampleIndex]
+              : edgeProfile.right[rq.sampleIndex];
+          const gy = sampleMeshHeight(gx, gz);
+          const grassDecision = evaluateSmallFloraPlacement({
+            assetClass: 'micro',
+            routeId: track.routeId,
+            lateralDistance: actualLat,
+            edgeMode: actualEdge.mode,
+            edgeOffset: actualEdge.offset,
+            dropBelowRoad: actualEdge.roadEdgeY - gy,
           });
+          if (grassDecision.allowed) {
+            grasses.push({
+              x: gx,
+              y: gy - 0.04,
+              z: gz,
+              yaw: hash2D(i * 5 + g, salt + 41) * Math.PI * 2,
+              scale: 0.75 + hash2D(i * 5 + g, salt + 43) * 0.75,
+              variantSeed: hash2D(i * 5 + g, salt + 47),
+              tintHex:
+                tints.grassTints[Math.floor(hash2D(i + g, salt + 53) * tints.grassTints.length)],
+              nearRoad: true,
+            });
+          }
         }
       }
 
-      // KayKit Rocks & Boulders (denser on Highland, Coastal cliffs, and Procedural 25% climbs!)
+      // KayKit Rocks & Boulders (multi-point footprint grounding + deep settling + slope tilt!)
       const rockChance =
         track.routeId === 'highland' || isProcedural
           ? 0.62 * density
@@ -195,26 +297,52 @@ function generateCountrysidePlacements(
             ? 0.48 * density
             : 0.30 * density;
       if (hash2D(i, salt + 61) < rockChance) {
-        const dist = baseOffset + 1.2 + hash2D(i, salt + 67) * 24.0;
+        const rockBaseOffset = hasWall
+          ? edge.offset + 2.1
+          : hasNarrowBarrier
+            ? edge.offset + 3.2
+            : ROAD_HALF_WIDTH + 3.0;
+        const dist = rockBaseOffset + hash2D(i, salt + 67) * 23.0;
         const rx = pt.x + pt.rx * side * dist;
         const rz = pt.z + pt.rz * side * dist;
-        if (isClearOfRoad(rx, rz, ROAD_HALF_WIDTH + 2.2)) {
-          rocks.push({
+        if (isClearOfRoad(rx, rz, Math.max(ROAD_HALF_WIDTH + 2.4, edge.offset + 1.6))) {
+          const variantSeed = hash2D(i, salt + 79);
+          const scale = 0.68 + hash2D(i, salt + 73) * 1.08;
+          const yaw = hash2D(i, salt + 71) * Math.PI * 2;
+          // KayKit rock variants in manifest span 1.35m (Rock_1) to 3.15m (Rock_3) sorted by index
+          const nominalHeight = 1.4 + variantSeed * 1.75;
+          const nominalRadius = nominalHeight * 0.56;
+          const boulder = computeBoulderPlacement({
             x: rx,
-            y: sampleMeshHeight(rx, rz) - 0.12,
             z: rz,
-            yaw: hash2D(i, salt + 71) * Math.PI * 2,
-            scale: 0.65 + hash2D(i, salt + 73) * 1.15,
-            variantSeed: hash2D(i, salt + 79),
-            tintHex:
-              tints.rockTints[Math.floor(hash2D(i, salt + 83) * tints.rockTints.length)],
-            nearRoad: dist < 18,
+            yaw,
+            scale,
+            nominalHeight,
+            nominalRadius,
+            sampleHeight: sampleMeshHeight,
           });
+          if (boulder.valid && boulder.y >= waterMinY - 0.4) {
+            rocks.push({
+              x: boulder.x,
+              y: boulder.y,
+              z: boulder.z,
+              yaw,
+              scale,
+              scaleX: boulder.scaleX,
+              scaleY: boulder.scaleY,
+              scaleZ: boulder.scaleZ,
+              quaternion: boulder.quaternion,
+              variantSeed,
+              tintHex:
+                tints.rockTints[Math.floor(hash2D(i, salt + 83) * tints.rockTints.length)],
+              nearRoad: dist < 18,
+            });
+          }
         }
       }
 
-      // Stylized multi-species forest trees (Pines, Broad Oaks, Silver Birches) & Fallen Logs
-      const treeChance = isProcedural ? 0.56 * density : 0.62 * density;
+      // Stylized multi-species forest trees (Pines, Broad Oaks, Silver Birches)
+      const treeChance = isWinter ? 0.72 * density : isProcedural ? 0.56 * density : 0.62 * density;
       if (hash2D(i, salt + 97) < treeChance) {
         const dist = WALL_OFFSET + 3.2 + hash2D(i, salt + 101) * 34.0;
         const tx = pt.x + pt.rx * side * dist;
@@ -223,17 +351,21 @@ function generateCountrysidePlacements(
           const speciesRoll = hash2D(i, salt + 107);
           const scale = 0.85 + hash2D(i, salt + 109) * 0.65;
           const yaw = hash2D(i, salt + 113) * Math.PI * 2;
-          const ty = sampleMeshHeight(tx, tz) - 0.08;
+          const ty = sampleMeshHeight(tx, tz) - 0.14;
+          if (ty < waterMinY) continue;
           const nearRoad = dist < 24;
 
-          // Highland & Procedural favor pines; Autumn favors oaks & golden birches; Dales balances all 3
+          // Winter favors alpine pines; Highland & Switchbacks favor pines; Autumn favors oaks & golden birches
           const pineThreshold =
-            track.routeId === 'highland' || isProcedural
-              ? 0.58
-              : track.routeId === 'autumn'
-                ? 0.22
-                : 0.36;
-          const birchThreshold = pineThreshold + (track.routeId === 'autumn' ? 0.32 : 0.26);
+            isWinter
+              ? 0.68
+              : track.routeId === 'highland' || isProcedural
+                ? 0.58
+                : track.routeId === 'autumn'
+                  ? 0.22
+                  : 0.36;
+          const birchThreshold =
+            pineThreshold + (isWinter ? 0.18 : track.routeId === 'autumn' ? 0.32 : 0.26);
 
           if (speciesRoll < pineThreshold) {
             pines.push({
@@ -272,21 +404,50 @@ function generateCountrysidePlacements(
               nearRoad,
             });
           }
+        }
+      }
 
-          // Occasional fallen mossy woodland log near trees
-          if (hash2D(i, salt + 163) < 0.14) {
-            const lx = tx + Math.cos(yaw) * 2.4;
-            const lz = tz + Math.sin(yaw) * 2.4;
-            if (isClearOfRoad(lx, lz, WALL_OFFSET + 2.2)) {
+      // Occasional fallen mossy woodland log: small low prop, ONLY on visible open wall-free verges
+      // near the road (never hidden behind stone walls or scattered 35m away in distant meadows!)
+      if (edge.mode === 'none' && hash2D(i, salt + 163) < 0.12 * density) {
+        const logDist = ROAD_HALF_WIDTH + 2.1 + hash2D(i, salt + 167) * (isDales ? 3.6 : 4.6);
+        const lx = pt.x + pt.rx * side * logDist;
+        const lz = pt.z + pt.rz * side * logDist;
+        if (!(isCoastal && lx < -26)) {
+          const rq = track.queryRoad(lx, lz);
+          const actualLat = Math.abs(rq.lateralOffset);
+          const actualEdge =
+            rq.lateralOffset < 0
+              ? edgeProfile.left[rq.sampleIndex]
+              : edgeProfile.right[rq.sampleIndex];
+          if (rq.distance >= ROAD_HALF_WIDTH + 1.9) {
+            const logYaw = hash2D(i, salt + 173) * Math.PI * 2;
+            const logScale = 0.8 + hash2D(i, salt + 179) * 0.42;
+            const halfSpan = 1.15 * logScale;
+            const ly = Math.min(
+              sampleMeshHeight(lx, lz),
+              sampleMeshHeight(lx + Math.cos(logYaw) * halfSpan, lz + Math.sin(logYaw) * halfSpan),
+              sampleMeshHeight(lx - Math.cos(logYaw) * halfSpan, lz - Math.sin(logYaw) * halfSpan)
+            );
+            const logDecision = evaluateSmallFloraPlacement({
+              assetClass: 'small',
+              routeId: track.routeId,
+              lateralDistance: actualLat,
+              edgeMode: actualEdge.mode,
+              edgeOffset: actualEdge.offset,
+              assetHeightMeters: 0.45 * logScale,
+              dropBelowRoad: actualEdge.roadEdgeY - ly,
+            });
+            if (logDecision.allowed && ly >= waterMinY) {
               logs.push({
                 x: lx,
-                y: sampleMeshHeight(lx, lz) - 0.04,
+                y: ly - 0.08,
                 z: lz,
-                yaw: yaw + 0.7,
-                scale: 0.8 + hash2D(i, salt + 167) * 0.5,
-                variantSeed: hash2D(i, salt + 173),
+                yaw: logYaw,
+                scale: logScale,
+                variantSeed: hash2D(i, salt + 181),
                 tintHex: tints.logTint,
-                nearRoad: false,
+                nearRoad: true,
               });
             }
           }
@@ -335,8 +496,16 @@ function buildInstancedBatchesFromPrototypes(
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       dummy.position.set(s.x, s.y, s.z);
-      dummy.rotation.set(0, s.yaw, 0);
-      dummy.scale.setScalar(s.scale);
+      if (s.quaternion) {
+        dummy.quaternion.copy(s.quaternion);
+      } else {
+        dummy.rotation.set(0, s.yaw, 0);
+      }
+      dummy.scale.set(
+        s.scaleX ?? s.scale,
+        s.scaleY ?? s.scale,
+        s.scaleZ ?? s.scale
+      );
       dummy.updateMatrix();
       inst.setMatrixAt(i, dummy.matrix);
       color.setHex(s.tintHex);
@@ -371,13 +540,19 @@ export function createKayKitForestLayer(
   track: TrackData,
   graphics: GraphicsConfig,
   sampleMeshHeight: (x: number, z: number) => number,
-  initialPack: LoadedAssetPack | null
+  initialPack: LoadedAssetPack | null,
+  roadsideEdgeProfile?: RouteRoadsideEdgeProfile
 ): KayKitForestLayer {
   const group = new THREE.Group();
   group.name = `KayKitForestLayer_${track.routeId}`;
 
   const isProcedural = track.routeId === 'procedural';
-  const placements = generateCountrysidePlacements(track, graphics, sampleMeshHeight);
+  const placements = generateCountrysidePlacements(
+    track,
+    graphics,
+    sampleMeshHeight,
+    roadsideEdgeProfile
+  );
   const ownedGeometries: THREE.BufferGeometry[] = [];
   const ownedMaterials: THREE.Material[] = [];
   const gltfMeshes: THREE.InstancedMesh[] = [];
@@ -408,6 +583,7 @@ export function createKayKitForestLayer(
     treeGeos.fallenLog
   );
 
+  const isWinter = track.routeId === 'winter';
   const darkBarkMat = new THREE.MeshStandardMaterial({
     color: 0x5d4330,
     roughness: 0.92,
@@ -434,6 +610,99 @@ export function createKayKitForestLayer(
   });
   ownedMaterials.push(darkBarkMat, birchBarkMat, foliageMat, logMat);
 
+  // On Winter route: drape crisp upward-facing frost on foliage/logs AND perch sculpted physical snow caps
+  // atop Pine, Birch, and Oak crowns so every tree top unmistakably carries winter snowfall!
+  let winterSnowCapMat: THREE.MeshStandardMaterial | null = null;
+  let pineSnowCapGeo: THREE.BufferGeometry | null = null;
+  let birchSnowCapGeo: THREE.BufferGeometry | null = null;
+  let oakSnowCapGeo: THREE.BufferGeometry | null = null;
+
+  if (isWinter) {
+    foliageMat.customProgramCacheKey = () => 'kaykit-winter-foliage-frost-v1';
+    foliageMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vKkWorldNormal;`
+        )
+        .replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+           vec3 kkN = objectNormal;
+           #ifdef USE_INSTANCING
+             kkN = mat3(instanceMatrix) * kkN;
+           #endif
+           vKkWorldNormal = normalize(mat3(modelMatrix) * kkN);`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vKkWorldNormal;`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           float kkSnow = smoothstep(0.28, 0.72, normalize(vKkWorldNormal).y);
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.94, 1.0), kkSnow * 0.86);`
+        );
+    };
+
+    winterSnowCapMat = new THREE.MeshStandardMaterial({
+      color: 0xf4f9ff,
+      roughness: 0.84,
+      metalness: 0.0,
+      flatShading: true,
+    });
+    ownedMaterials.push(winterSnowCapMat);
+
+    // Sculpted 3-tier alpine pine snow caps perched over each spruce bough tier
+    const pCap1 = new THREE.ConeGeometry(1.48, 1.25, 7, 1).toNonIndexed();
+    pCap1.translate(0, 3.48, 0);
+    const pCap2 = new THREE.ConeGeometry(1.18, 1.22, 7, 1).toNonIndexed();
+    pCap2.rotateY(0.45);
+    pCap2.translate(0, 4.92, 0);
+    const pCap3 = new THREE.ConeGeometry(0.84, 1.32, 7, 1).toNonIndexed();
+    pCap3.rotateY(0.9);
+    pCap3.translate(0, 6.12, 0);
+    pineSnowCapGeo = mergeGeometries([pCap1, pCap2, pCap3], false)!;
+    pCap1.dispose();
+    pCap2.dispose();
+    pCap3.dispose();
+    pineSnowCapGeo.computeVertexNormals();
+
+    // Sculpted snow pillow caps atop Birch twin crowns
+    const bCap1 = new THREE.SphereGeometry(1.18, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.52).toNonIndexed();
+    bCap1.scale(1.06, 0.62, 0.98);
+    bCap1.translate(0, 5.98, 0);
+    const bCap2 = new THREE.SphereGeometry(0.82, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.52).toNonIndexed();
+    bCap2.scale(1.02, 0.58, 0.96);
+    bCap2.translate(0.75, 4.86, 0.2);
+    birchSnowCapGeo = mergeGeometries([bCap1, bCap2], false)!;
+    bCap1.dispose();
+    bCap2.dispose();
+    birchSnowCapGeo.computeVertexNormals();
+
+    // Sculpted snow dome caps atop Broad Oak 3-lobe crown
+    const oCapA = new THREE.SphereGeometry(1.62, 8, 5, 0, Math.PI * 2, 0, Math.PI * 0.5).toNonIndexed();
+    oCapA.scale(1.18, 0.54, 1.12);
+    oCapA.translate(0.08, 4.92, 0);
+    const oCapB = new THREE.SphereGeometry(1.08, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.5).toNonIndexed();
+    oCapB.scale(1.08, 0.52, 1.04);
+    oCapB.translate(-1.12, 4.02, 0.25);
+    const oCapC = new THREE.SphereGeometry(1.04, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.5).toNonIndexed();
+    oCapC.scale(1.06, 0.52, 1.04);
+    oCapC.translate(1.05, 4.14, -0.35);
+    oakSnowCapGeo = mergeGeometries([oCapA, oCapB, oCapC], false)!;
+    oCapA.dispose();
+    oCapB.dispose();
+    oCapC.dispose();
+    oakSnowCapGeo.computeVertexNormals();
+
+    ownedGeometries.push(pineSnowCapGeo, birchSnowCapGeo, oakSnowCapGeo);
+  }
+
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
 
@@ -443,7 +712,8 @@ export function createKayKitForestLayer(
     trunkGeo: THREE.BufferGeometry,
     trunkMat: THREE.Material,
     canopyGeo: THREE.BufferGeometry,
-    canopyMat: THREE.Material
+    canopyMat: THREE.Material,
+    snowCapGeo: THREE.BufferGeometry | null = null
   ) => {
     if (list.length === 0) return;
     const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, list.length);
@@ -455,6 +725,16 @@ export function createKayKitForestLayer(
     canopyInst.castShadow = graphics.treeCastShadow;
     canopyInst.receiveShadow = true;
 
+    const snowInst =
+      snowCapGeo && winterSnowCapMat
+        ? new THREE.InstancedMesh(snowCapGeo, winterSnowCapMat, list.length)
+        : null;
+    if (snowInst) {
+      snowInst.name = `${name}_SnowCaps`;
+      snowInst.castShadow = false;
+      snowInst.receiveShadow = true;
+    }
+
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       dummy.position.set(s.x, s.y, s.z);
@@ -463,6 +743,7 @@ export function createKayKitForestLayer(
       dummy.updateMatrix();
       trunkInst.setMatrixAt(i, dummy.matrix);
       canopyInst.setMatrixAt(i, dummy.matrix);
+      if (snowInst) snowInst.setMatrixAt(i, dummy.matrix);
       color.setHex(s.tintHex);
       canopyInst.setColorAt(i, color);
     }
@@ -478,6 +759,14 @@ export function createKayKitForestLayer(
 
     treeSubGroup.add(trunkInst, canopyInst);
     stylizedTreeMeshes.push(trunkInst, canopyInst);
+    if (snowInst) {
+      snowInst.instanceMatrix.needsUpdate = true;
+      snowInst.computeBoundingSphere();
+      snowInst.matrixAutoUpdate = false;
+      snowInst.updateMatrix();
+      treeSubGroup.add(snowInst);
+      stylizedTreeMeshes.push(snowInst);
+    }
     stylizedTreeInstanceCount += list.length;
   };
 
@@ -487,7 +776,8 @@ export function createKayKitForestLayer(
     treeGeos.pineTrunk,
     darkBarkMat,
     treeGeos.pineCanopy,
-    foliageMat
+    foliageMat,
+    pineSnowCapGeo
   );
   populatePairedTreeSpecies(
     'StylizedBirch',
@@ -495,7 +785,8 @@ export function createKayKitForestLayer(
     treeGeos.birchTrunk,
     birchBarkMat,
     treeGeos.birchCanopy,
-    foliageMat
+    foliageMat,
+    birchSnowCapGeo
   );
   populatePairedTreeSpecies(
     'StylizedOak',
@@ -503,7 +794,8 @@ export function createKayKitForestLayer(
     treeGeos.oakTrunk,
     darkBarkMat,
     treeGeos.oakCanopy,
-    foliageMat
+    foliageMat,
+    oakSnowCapGeo
   );
 
   if (placements.logs.length > 0) {
@@ -632,19 +924,26 @@ export function createKayKitForestLayer(
     setVisible: (visible: boolean) => {
       group.visible = visible;
     },
-    updateFovCulling: (riderX: number, riderZ: number, riderHeading: number) => {
+    updateFovCulling: (
+      riderX: number,
+      riderZ: number,
+      riderHeading: number,
+      disableFovCulling = false
+    ) => {
       if (!isProcedural || !group.visible) return;
       for (let i = 0; i < fovTargets.length; i++) {
         const t = fovTargets[i];
-        t.obj.visible = isPointInRiderForwardFov(
-          riderX,
-          riderZ,
-          riderHeading,
-          t.x,
-          t.z,
-          PROCEDURAL_FORWARD_FOV_DEG,
-          t.radius
-        );
+        t.obj.visible = disableFovCulling
+          ? true
+          : isPointInRiderForwardFov(
+              riderX,
+              riderZ,
+              riderHeading,
+              t.x,
+              t.z,
+              PROCEDURAL_FORWARD_FOV_DEG,
+              t.radius
+            );
       }
     },
     getStats: () => ({

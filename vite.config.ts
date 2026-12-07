@@ -62,7 +62,8 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          // VitePWA dev SW registration calls import.meta.hot.send(), which throws SendBeforeConnectError when HMR is disabled
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),

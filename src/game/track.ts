@@ -4,6 +4,15 @@ import {
   isRouteId,
   type BiomeDefinition,
 } from './biomes';
+import type { PowerBalanceConfig } from '../physics/powerBalance';
+import {
+  buildWorkoutRouteProfile,
+  DEFAULT_TEST_WORKOUT_FTP_WATTS,
+  type WorkoutDefinition,
+  type WorkoutPathLayout,
+  type WorkoutRouteProfile,
+} from './workoutRoute';
+import { createWorkoutHorizontalPathMapper } from './workoutPath';
 import type {
   CheckpointDef,
   DistanceMarkerDef,
@@ -85,6 +94,7 @@ function lerpRoadAging(
 }
 
 export const ROAD_HALF_WIDTH = 4.4; // Generous ~8.8m two-lane country tarmac feel so driving is joyful & navigable
+export const MIN_ROAD_EDGE_WIDTH = 1.65; // Guaranteed minimum stable roadside edge/shoulder outside tarmac on both sides
 export const ROAD_SURFACE_OFFSET = 0.18; // Raised country lane crown above roadbed to keep tarmac cleanly clear of terrain
 export const VERGE_WIDTH = 4.5; // Grassy wildflower shoulder before stone walls / fences
 export const WALL_OFFSET = ROAD_HALF_WIDTH + 2.6; // 7.0m from centerline
@@ -522,10 +532,12 @@ export interface TrackSampleAtS {
 export interface TrackData {
   routeId: RouteId;
   biome: BiomeDefinition;
-  /** True for closed-circuit loops ('dales', 'coastal', 'highland', 'autumn'); false for open point-to-point routes ('procedural') */
+  /** True for closed-circuit loops ('dales', 'coastal', 'highland', 'autumn', 'downtown', 'winter'); false for open point-to-point routes ('procedural', 'test') */
   isClosedLoop: boolean;
   /** Optional procedural seed for reproducible procedural route generation */
   proceduralSeed?: number;
+  /** Structured FTP workout distance/elevation profile for the straight Test Route */
+  workoutProfile?: WorkoutRouteProfile;
   points: TrackPoint[];
   totalLength: number;
   checkpoints: CheckpointDef[];
@@ -541,10 +553,27 @@ export interface TrackData {
   patchTypeAt: (x: number, z: number) => 'meadow' | 'clover' | 'wheat' | 'woodland';
 }
 
+/** Smooth vertical curve length (meters) spread across each gradient transition on the Test Route (1–2 m range) */
+export const TEST_ROUTE_GRADE_TRANSITION_SPAN_M = 1.8;
+/** Number of subdivided road & terrain cross-section segments across each 1.8 m vertical curve */
+export const TEST_ROUTE_GRADE_TRANSITION_SUBDIVS = 8;
+
+export interface CreateTrackWorkoutOptions {
+  ftpWatts?: number;
+  physicsConfig?: Partial<PowerBalanceConfig>;
+  /** Custom, imported, or built-in workout definition to build the 3D workout road from */
+  workout?: WorkoutDefinition;
+  /** Optional 2D horizontal centerline path layout (defaults to straight road; extensible for curved/drawn maps) */
+  pathLayout?: WorkoutPathLayout;
+  /** Optional Trainer Difficulty fraction in [0, 1] scaling steady-state workout pace */
+  trainerDifficulty?: number;
+}
+
 export function createTrackData(
   routeIdOrSamples?: RouteId | number,
   samplesPerSegmentArg = 24,
-  proceduralSeedArg = DEFAULT_PROCEDURAL_SEED
+  proceduralSeedArg = DEFAULT_PROCEDURAL_SEED,
+  workoutOptions?: CreateTrackWorkoutOptions
 ): TrackData {
   const routeId: RouteId = isRouteId(routeIdOrSamples)
     ? routeIdOrSamples
@@ -552,12 +581,16 @@ export function createTrackData(
   const samplesPerSegment =
     typeof routeIdOrSamples === 'number' ? routeIdOrSamples : samplesPerSegmentArg;
 
-  const isClosedLoop = routeId !== 'procedural';
+  const isWorkoutTestRoute = routeId === 'test';
+  let isStrictlyStraightTestRoute = isWorkoutTestRoute;
+  const isClosedLoop = routeId !== 'procedural' && !isWorkoutTestRoute;
   const biome = getBiomeDefinition(routeId);
   const controlPoints = biome.controlPoints;
   const checkpointLabels = biome.checkpointLabels;
   const n = controlPoints.length;
-  const totalSamples = isClosedLoop
+
+  let workoutProfile: WorkoutRouteProfile | undefined;
+  let totalSamples = isClosedLoop
     ? n * samplesPerSegment
     : Math.max(16 * samplesPerSegment, 384);
 
@@ -569,9 +602,203 @@ export function createTrackData(
   let maxZ = -Infinity;
 
   // Reserve a clean opening in dry-stone walls around the scenic brook bridge site
-  const bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
+  let bridgeSampleIndex = Math.floor(biome.bridgeFraction * totalSamples) % totalSamples;
 
-  if (!isClosedLoop) {
+  if (isWorkoutTestRoute) {
+    // Build dynamic workout road whose vertical elevation & 1.8m C2 smooth gradient transitions
+    // match the selected WorkoutDefinition, mapped onto a pluggable 2D horizontal centerline path.
+    workoutProfile = buildWorkoutRouteProfile(
+      workoutOptions?.ftpWatts ?? DEFAULT_TEST_WORKOUT_FTP_WATTS,
+      workoutOptions?.physicsConfig,
+      workoutOptions?.workout,
+      workoutOptions?.trainerDifficulty ?? 1.0
+    );
+    const horizontalPath = createWorkoutHorizontalPathMapper(
+      workoutOptions?.pathLayout ?? workoutProfile.pathLayout
+    );
+    isStrictlyStraightTestRoute = horizontalPath.isStrictlyStraight;
+    const tl = workoutProfile.timeline;
+
+    // 1. Group consecutive timeline steps with identical slope into piecewise-constant grade runs
+    interface SlopeRun {
+      hStart: number;
+      hEnd: number;
+      yStart: number;
+      yEnd: number;
+      slope: number;
+      zoneName: string;
+    }
+    const runs: SlopeRun[] = [];
+    for (let i = 0; i < tl.length - 1; i++) {
+      const curr = tl[i];
+      const next = tl[i + 1];
+      if (next.horizDistM <= curr.horizDistM + 1e-6) continue;
+      const prevRun = runs[runs.length - 1];
+      if (prevRun && Math.abs(prevRun.slope - curr.slope) < 1e-5) {
+        prevRun.hEnd = next.horizDistM;
+        prevRun.yEnd = next.y;
+      } else {
+        runs.push({
+          hStart: curr.horizDistM,
+          hEnd: next.horizDistM,
+          yStart: curr.y,
+          yEnd: next.y,
+          slope: curr.slope,
+          zoneName: curr.zoneName,
+        });
+      }
+    }
+
+    // 2. Define exact elevation-preserving C2 vertical fillets (span ~1.8 m) centered on every grade change
+    interface GradeFillet {
+      hCenter: number;
+      yCenter: number;
+      hStart: number;
+      hEnd: number;
+      halfSpan: number;
+      slopeBefore: number;
+      slopeAfter: number;
+      zoneBefore: string;
+      zoneAfter: string;
+    }
+    const targetHalfSpan = TEST_ROUTE_GRADE_TRANSITION_SPAN_M * 0.5;
+    const fillets: Array<GradeFillet | null> = new Array(Math.max(0, runs.length - 1)).fill(null);
+    for (let k = 1; k < runs.length; k++) {
+      const prev = runs[k - 1];
+      const next = runs[k];
+      const prevLen = prev.hEnd - prev.hStart;
+      const nextLen = next.hEnd - next.hStart;
+      const halfSpan = Math.min(targetHalfSpan, prevLen * 0.45, nextLen * 0.45);
+      if (halfSpan >= 0.05) {
+        fillets[k - 1] = {
+          hCenter: next.hStart,
+          yCenter: next.yStart,
+          hStart: next.hStart - halfSpan,
+          hEnd: next.hStart + halfSpan,
+          halfSpan,
+          slopeBefore: prev.slope,
+          slopeAfter: next.slope,
+          zoneBefore: prev.zoneName,
+          zoneAfter: next.zoneName,
+        };
+      }
+    }
+
+    // 3. Emit dense subdivided stations across every 1.8 m curve + regular 24 m stations on straight stretches
+    const straightStepM = 24;
+    const subdivs = TEST_ROUTE_GRADE_TRANSITION_SUBDIVS;
+    const rawStations: Array<{ h: number; y: number; slope: number; zoneName: string }> = [];
+
+    const pushStation = (h: number, y: number, slope: number, zoneName: string) => {
+      const prev = rawStations[rawStations.length - 1];
+      if (prev && h <= prev.h + 1e-3) {
+        return;
+      }
+      rawStations.push({ h, y, slope, zoneName });
+    };
+
+    for (let rIdx = 0; rIdx < runs.length; rIdx++) {
+      const run = runs[rIdx];
+      const prevFillet = rIdx > 0 ? fillets[rIdx - 1] : null;
+      const nextFillet = rIdx < fillets.length ? fillets[rIdx] : null;
+
+      const interiorStart = prevFillet ? prevFillet.hEnd : run.hStart;
+      const interiorEnd = nextFillet ? nextFillet.hStart : run.hEnd;
+
+      // Ensure crisp spawn anchors near the start of the route (h = 0, 2, 4)
+      if (rIdx === 0) {
+        for (const anchorH of [0, 2, 4]) {
+          if (anchorH < interiorEnd - 0.5) {
+            pushStation(
+              anchorH,
+              run.yStart + run.slope * (anchorH - run.hStart),
+              run.slope,
+              run.zoneName
+            );
+          }
+        }
+      }
+
+      // Straight interior samples spaced at most 24 m apart
+      const span = Math.max(0, interiorEnd - interiorStart);
+      const interiorSteps = Math.max(1, Math.ceil(span / straightStepM));
+      for (let s = 0; s <= interiorSteps; s++) {
+        const h = interiorStart + (s / interiorSteps) * span;
+        const y = run.yStart + run.slope * (h - run.hStart);
+        pushStation(h, y, run.slope, run.zoneName);
+      }
+
+      // Subdivided C2 raised-cosine vertical curve across [hCenter - R, hCenter + R]
+      if (nextFillet) {
+        const f = nextFillet;
+        const yFilletStart = f.yCenter - f.slopeBefore * f.halfSpan;
+        const dSlope = f.slopeAfter - f.slopeBefore;
+        const fullSpan = 2 * f.halfSpan;
+        for (let s = 0; s <= subdivs; s++) {
+          const u = s / subdivs;
+          const localH = u * fullSpan;
+          const h = f.hStart + localH;
+          const slope = f.slopeBefore + dSlope * 0.5 * (1 - Math.cos(Math.PI * u));
+          const y =
+            yFilletStart +
+            f.slopeBefore * localH +
+            dSlope * f.halfSpan * (u - Math.sin(Math.PI * u) / Math.PI);
+          pushStation(h, y, slope, u < 0.5 ? f.zoneBefore : f.zoneAfter);
+        }
+      }
+    }
+
+    totalSamples = rawStations.length;
+    bridgeSampleIndex = totalSamples - 1;
+
+    for (let k = 0; k < totalSamples; k++) {
+      const st = rawStations[k];
+      const hSample = horizontalPath.sampleAtHorizontalDist(st.h);
+      const x = hSample.x;
+      const z = hSample.z;
+      const y = st.y;
+      if (k > 0) {
+        const prev = points[k - 1];
+        accumS += Math.hypot(x - prev.x, y - prev.y, z - prev.z);
+      }
+
+      const slope = st.slope;
+      const hyp = Math.hypot(1, slope) || 1;
+      const tx = hSample.htx / hyp;
+      const ty = slope / hyp;
+      const tz = hSample.htz / hyp;
+      const rx = hSample.rx;
+      const rz = hSample.rz;
+
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z);
+      maxZ = Math.max(maxZ, z);
+
+      points.push({
+        x,
+        y,
+        z,
+        tx,
+        ty,
+        tz,
+        rx,
+        rz,
+        s: accumS,
+        curvature: hSample.curvature,
+        bankAngle: hSample.bankAngle,
+        slope,
+        hasStoneWallLeft: false,
+        hasStoneWallRight: false,
+        hasFarmGateRight: false,
+        zoneName: st.zoneName,
+        roadAging: {
+          variant: 'fresh',
+          ...ROAD_AGING_PRESETS.fresh,
+        },
+      });
+    }
+  } else if (!isClosedLoop) {
     const procSamples = buildProceduralClimbSamples(totalSamples, proceduralSeedArg);
     for (let i = 0; i < totalSamples; i++) {
       const curr = procSamples[i];
@@ -762,7 +989,9 @@ export function createTrackData(
             ? 73
             : routeId === 'downtown'
               ? 131
-              : 101;
+              : routeId === 'winter'
+                ? 157
+                : 101;
 
   const rawAgingSegments: Array<{
     startSample: number;
@@ -843,7 +1072,7 @@ export function createTrackData(
         wallRatio * 0.46 +
         woodRatio * 0.52 +
         (nearBridge ? 0.48 : 0) +
-        (routeId === 'autumn' ? 0.28 : routeId === 'dales' ? 0.14 : 0) +
+        (routeId === 'autumn' || routeId === 'winter' ? 0.34 : routeId === 'dales' ? 0.14 : 0) +
         hash2D(segIdx + routeSeed, 1049) * 0.60,
       faded_lane:
         0.46 +
@@ -1085,6 +1314,65 @@ export function createTrackData(
   }
 
   function queryRoad(x: number, z: number, hintIndex?: number): RoadQueryResult {
+    // Fast O(log N) exact projection for strictly straight -Z Test Route
+    if (isStrictlyStraightTestRoute) {
+      const lastIdx = points.length - 1;
+      let segIdx = 0;
+      if (z >= points[0].z) {
+        segIdx = 0;
+      } else if (z <= points[lastIdx].z) {
+        segIdx = Math.max(0, lastIdx - 1);
+      } else {
+        let lo = 0;
+        let hi = lastIdx - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (z > points[mid].z) {
+            hi = mid - 1;
+          } else if (z < points[mid + 1].z) {
+            lo = mid + 1;
+          } else {
+            segIdx = mid;
+            break;
+          }
+        }
+      }
+
+      const a = points[segIdx];
+      const b = points[Math.min(lastIdx, segIdx + 1)];
+      const dzSeg = b.z - a.z;
+      const projT =
+        Math.abs(dzSeg) > 1e-6 ? Math.max(0, Math.min(1, (z - a.z) / dzSeg)) : 0;
+      const centerZ = a.z + dzSeg * projT;
+      const centerY = a.y + (b.y - a.y) * projT;
+      const segS = b.s - a.s;
+      const lateralOffset = x; // rx = 1, rz = 0 along straight -Z road
+      const dzErr = z - centerZ;
+      const distance = Math.hypot(lateralOffset, dzErr);
+      const slope = a.slope + (b.slope - a.slope) * projT;
+
+      return {
+        sampleIndex: segIdx,
+        s: a.s + projT * segS,
+        centerX: 0,
+        centerY,
+        centerZ,
+        tx: 0,
+        tz: -1,
+        rx: 1,
+        rz: 0,
+        lateralOffset,
+        distance,
+        onRoad: Math.abs(lateralOffset) <= ROAD_HALF_WIDTH + 0.35,
+        bankAngle: 0,
+        slope,
+        hasStoneWallLeft: false,
+        hasStoneWallRight: false,
+        zoneName: projT < 0.5 ? a.zoneName : b.zoneName,
+        roadAging: lerpRoadAging(a.roadAging, b.roadAging, projT),
+      };
+    }
+
     let bestIdx = 0;
     let bestDistSq = Infinity;
 
@@ -1234,6 +1522,18 @@ export function createTrackData(
     const rolling = (fbm2D(x * 0.0085 + 11.3, z * 0.0085 - 5.7) - 0.42) * 14.0;
     const detail = (valueNoise2D(x * 0.032, z * 0.032) - 0.5) * 2.2;
 
+    if (routeId === 'test') {
+      // Rising valley corridor tracking the straight workout road elevation with gentle flanking hills
+      const roadRef = queryRoad(0, z);
+      const absX = Math.abs(x);
+      const bankRise =
+        smoothstep(18, 125, absX) *
+        (10 + 22 * fbm2D(x * 0.008 + 4.2, z * 0.008 - 3.1));
+      const gentleUndulation =
+        smoothstep(12, 48, absX) * (rolling * 0.35 + detail * 0.55);
+      return roadRef.centerY + bankRise + gentleUndulation;
+    }
+
     if (routeId === 'downtown') {
       // Gently graded metropolitan plateau for crisp urban avenues & flush building foundations
       return 1.2 + (fbm2D(x * 0.004 + 2.1, z * 0.004 - 1.4) - 0.5) * 1.4;
@@ -1293,6 +1593,26 @@ export function createTrackData(
       return 2.4 + rolling * 0.95 + detail + forestHills + eastRidge + westSlope;
     }
 
+    if (routeId === 'winter') {
+      // Cozy snow-blanketed alpine valley ringed by dramatic winter ridges & a carved central frozen lake at (132, -28)
+      const rimFactor = smoothstep(188, 410, radial);
+      const alpinePeaks =
+        rimFactor * (48 + 56 * fbm2D(x * 0.0072 - 3.6, z * 0.0072 + 5.8));
+      const eastAlps =
+        smoothstep(238, 405, x) * (26 + 30 * fbm2D(x * 0.0095 + 1.8, z * 0.0095));
+      const westAlps =
+        smoothstep(-62, -242, x) * (24 + 28 * fbm2D(x * 0.01 + 4.9, z * 0.01));
+
+      // Carve central frozen lake basin centered at (132, -28) below waterLevelY = 1.0
+      const lx = (x - 132) / 86;
+      const lz = (z + 28) / 96;
+      const lakeDist = Math.hypot(lx, lz);
+      const lakeBasin = 1 - smoothstep(0.42, 1.04, lakeDist);
+
+      const rawY = 3.2 + rolling * 1.0 + detail * 0.95 + alpinePeaks + eastAlps + westAlps;
+      return rawY * (1 - lakeBasin) + (-2.1) * lakeBasin;
+    }
+
     // Default 'dales': exact original Yorkshire Dales / Lake District terrain
     const rimFactor = smoothstep(205, 420, radial);
     const fellRidges =
@@ -1317,9 +1637,12 @@ export function createTrackData(
     const road = queryRoad(x, z);
     const natural = baseValleyHeightAt(x, z);
 
-    // Flatten roadbed cleanly across tarmac, verge, and dry-stone wall corridor, then blend gently.
-    // On the procedural switchback climb, use a tighter blend radius (19.5m) so adjacent switchback tiers never overlap.
-    const flatRadius = isClosedLoop ? ROAD_HALF_WIDTH + 5.8 : ROAD_HALF_WIDTH + 3.0;
+    // Flatten roadbed cleanly across tarmac, guaranteed minimum road edge shoulder, and dry-stone wall corridor.
+    // On Switchbacks ('procedural'), use a tighter blend radius (19.5m) so adjacent switchback tiers never overlap.
+    const flatRadius = Math.max(
+      ROAD_HALF_WIDTH + MIN_ROAD_EDGE_WIDTH + 1.35,
+      isClosedLoop ? ROAD_HALF_WIDTH + 5.8 : ROAD_HALF_WIDTH + 3.0
+    );
     const blendOuter = isClosedLoop ? 38.0 : 19.5;
 
     // Include superelevation banking offset (-lat * tan(bankAngle)) across the roadbed & verge
@@ -1353,7 +1676,13 @@ export function createTrackData(
       Math.sin(signedAcross * 0.065) * 3.0 * Math.min(1, acrossAbs / 14);
     const streamCrossDist = Math.abs(signedAlong - meander);
 
-    if (routeId !== 'downtown' && streamCrossDist < 15.5 && acrossAbs > ROAD_HALF_WIDTH + 0.65 && acrossAbs < 72) {
+    if (
+      routeId !== 'downtown' &&
+      routeId !== 'test' &&
+      streamCrossDist < 15.5 &&
+      acrossAbs > ROAD_HALF_WIDTH + 0.65 &&
+      acrossAbs < 72
+    ) {
       const bankProfile = 1 - smoothstep(4.6, 15.5, streamCrossDist);
       const roadClear = isClosedLoop
         ? smoothstep(ROAD_HALF_WIDTH + 0.65, ROAD_HALF_WIDTH + 3.2, acrossAbs)
@@ -1377,6 +1706,15 @@ export function createTrackData(
       const wNoise = valueNoise2D(x * 0.011 + 3.4, z * 0.011 - 2.1);
       if (wNoise > 0.42) return 'woodland';
       if (wNoise < 0.24) return 'wheat';
+      return 'meadow';
+    }
+
+    if (routeId === 'winter') {
+      // Snowy pine valley: dense spruce woodland groves framing crisp open snowfields & drifts
+      const wNoise = valueNoise2D(x * 0.012 - 2.3, z * 0.012 + 3.7);
+      if (wNoise > 0.50) return 'woodland';
+      if (wNoise > 0.28) return 'clover';
+      if (wNoise > 0.14) return 'wheat';
       return 'meadow';
     }
 
@@ -1540,7 +1878,8 @@ export function createTrackData(
     routeId,
     biome,
     isClosedLoop,
-    ...(isClosedLoop ? {} : { proceduralSeed: proceduralSeedArg }),
+    ...(isClosedLoop || isWorkoutTestRoute ? {} : { proceduralSeed: proceduralSeedArg }),
+    ...(workoutProfile ? { workoutProfile } : {}),
     points,
     totalLength,
     checkpoints,

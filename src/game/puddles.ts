@@ -300,9 +300,11 @@ export function syncRoadPuddleUniforms(
  */
 export function attachRoadWetnessAndPuddleShader(
   material: THREE.MeshStandardMaterial,
-  uniforms: RoadPuddleShaderUniforms
+  uniforms: RoadPuddleShaderUniforms,
+  isWinter = false
 ): void {
-  material.customProgramCacheKey = () => 'road-wetness-puddles-aging-v3';
+  material.customProgramCacheKey = () =>
+    isWinter ? 'road-wetness-puddles-aging-v3-winter' : 'road-wetness-puddles-aging-v3';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uPuddleTime = uniforms.uPuddleTime;
     shader.uniforms.uRoadWetness = uniforms.uRoadWetness;
@@ -571,9 +573,15 @@ export function attachRoadWetnessAndPuddleShader(
             roadEdgeMossMask = clamp(max(edgeMossGrowth * 0.86, crackMossGrowth), 0.0, 0.90);
 
             if (roadEdgeMossMask > 0.005) {
-              vec3 mossDeep = vec3(0.055, 0.115, 0.028);
+              ${
+                isWinter
+                  ? `vec3 mossDeep = vec3(0.54, 0.64, 0.76);
+              vec3 mossVelvet = vec3(0.76, 0.85, 0.94);
+              vec3 mossTip = vec3(0.92, 0.96, 1.0);`
+                  : `vec3 mossDeep = vec3(0.055, 0.115, 0.028);
               vec3 mossVelvet = vec3(0.125, 0.235, 0.046);
-              vec3 mossTip = vec3(0.185, 0.275, 0.062);
+              vec3 mossTip = vec3(0.185, 0.275, 0.062);`
+              }
               vec3 mossCol = mix(mossDeep, mossVelvet, smoothstep(0.25, 0.75, colonyField));
               mossCol = mix(mossCol, mossTip, smoothstep(0.62, 0.92, agingSampleB.g) * 0.45);
               diffuseColor.rgb = mix(diffuseColor.rgb, mossCol, roadEdgeMossMask);
@@ -608,15 +616,22 @@ export function attachRoadWetnessAndPuddleShader(
          diffuseColor.rgb *= roadCrownAO;
 
          // Deep soaked-charcoal asphalt darkening when wet + darker damp shore ring around puddles
-         float porousDarken = mix(1.0, 0.56, uRoadWetness) * mix(1.0, 0.76, roadWetRim);
+         float porousDarken = mix(${isWinter ? '0.84' : '1.0'}, 0.56, uRoadWetness) * mix(1.0, 0.76, roadWetRim);
          diffuseColor.rgb *= porousDarken;
-         // Subtle non-repeating mossy/grassy breakup along the outermost dirt edges to erase straight seams
-         float outerDirtEdge = 1.0 - smoothstep(0.0, 0.075, min(latU, 1.0 - latU));
+         // Subtle non-repeating mossy/grassy (or snowy frost on Winter) breakup along the outermost road edges
+         float outerDirtEdge = 1.0 - smoothstep(0.0, ${isWinter ? '0.165' : '0.075'}, min(latU, 1.0 - latU));
          if (outerDirtEdge > 0.005) {
            float edgeMossNoise = roadFbm(vRoadWorldPos.xz * 0.42 + vec2(3.1, -7.4));
-           float edgePatch = smoothstep(0.36, 0.78, edgeMossNoise) * outerDirtEdge;
+           ${
+             isWinter
+               ? `float edgePatch = smoothstep(0.22, 0.74, edgeMossNoise + outerDirtEdge * 0.38) * outerDirtEdge;
+           float frostGlint = smoothstep(0.76, 0.97, roadNoise2D(vRoadWorldPos.xz * 6.5));
+           vec3 vergeMossTint = mix(vec3(0.70, 0.79, 0.89), vec3(0.93, 0.97, 1.0), edgeMossNoise) + vec3(0.10, 0.12, 0.16) * frostGlint;
+           diffuseColor.rgb = mix(diffuseColor.rgb, vergeMossTint, edgePatch * 0.92);`
+               : `float edgePatch = smoothstep(0.36, 0.78, edgeMossNoise) * outerDirtEdge;
            vec3 vergeMossTint = vec3(0.11, 0.21, 0.048) * mix(1.0, 0.68, uRoadWetness);
-           diffuseColor.rgb = mix(diffuseColor.rgb, vergeMossTint, edgePatch * 0.58);
+           diffuseColor.rgb = mix(diffuseColor.rgb, vergeMossTint, edgePatch * 0.58);`
+           }
          }
          // Subtle cool dark-slate water tint in standing puddle basins
          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.76, 0.82, 0.90), roadPuddleMask * 0.45);`

@@ -255,8 +255,11 @@ export function attachDistanceFogShader(
   if (matAny.fog === false || material.userData?.distanceFogAttached) {
     return;
   }
-  // Skip custom ShaderMaterials that do not include Three.js built-in fog chunks
-  if ((material as THREE.ShaderMaterial).isShaderMaterial) {
+  // Skip custom ShaderMaterials and SpriteMaterials (SpriteMaterial vertex shader does not declare `transformed`)
+  if (
+    (material as THREE.ShaderMaterial).isShaderMaterial ||
+    (material as THREE.SpriteMaterial).isSpriteMaterial
+  ) {
     return;
   }
 
@@ -288,6 +291,9 @@ export function attachDistanceFogShader(
     shader.uniforms.uAtmoFogMaxOpacity = fogUniforms.uAtmoFogMaxOpacity;
     shader.uniforms.uAtmoFogCameraY = fogUniforms.uAtmoFogCameraY;
 
+    const hasTransformed = shader.vertexShader.includes('#include <begin_vertex>');
+    const localPosExpr = hasTransformed ? 'transformed' : 'position';
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <fog_pars_vertex>',
@@ -302,7 +308,7 @@ export function attachDistanceFogShader(
         `#include <fog_vertex>
          #ifdef USE_FOG
            vAtmoDist = length( mvPosition.xyz );
-           vec4 atmoWp = vec4( transformed, 1.0 );
+           vec4 atmoWp = vec4( ${localPosExpr}, 1.0 );
            #ifdef USE_INSTANCING
              atmoWp = instanceMatrix * atmoWp;
            #endif

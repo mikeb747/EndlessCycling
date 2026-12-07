@@ -9,9 +9,9 @@ interface TelemetryGraphProps {
   samples: TelemetrySample[];
 }
 
-const MAX_SPEED_KMH = 75;
+const MAX_SPEED_KMH = 85;
 const MIN_GEAR = 1;
-const MAX_GEAR = 22;
+const MAX_GEAR = 24;
 const PLOT_W = 420;
 const PLOT_H = 88;
 const PAD_L = 28;
@@ -23,7 +23,7 @@ const INNER_H = PLOT_H - PAD_T - PAD_B;
 const MAX_POINTS = 140;
 
 export const TelemetryGraph: React.FC<TelemetryGraphProps> = ({ samples }) => {
-  const safeSamples = samples.length > 0 ? samples : [{ speedKmh: 0, gear: 1 }];
+  const safeSamples = samples.length > 0 ? samples : [{ speedKmh: 0, gear: 12 }];
   const latest = safeSamples[safeSamples.length - 1];
   const count = safeSamples.length;
   const xStep = INNER_W / Math.max(1, MAX_POINTS - 1);
@@ -78,7 +78,7 @@ export const TelemetryGraph: React.FC<TelemetryGraphProps> = ({ samples }) => {
             <span className="inline-block w-3 h-[3px] rounded-full bg-[#22c8ff]" aria-hidden="true" />
             <span className="text-[#cfd9d1]">Gear</span>
             <span className="font-mono-num text-[#38d3ff] font-bold">
-              {latest.gear}/22
+              {latest.gear}/24
             </span>
           </span>
         </div>
@@ -111,21 +111,21 @@ export const TelemetryGraph: React.FC<TelemetryGraphProps> = ({ samples }) => {
 
         {/* Left axis: Speed km/h (red) */}
         <text x={PAD_L - 4} y={PAD_T + 3} textAnchor="end" fontSize="9" fill="#ff746c" className="font-mono-num">
-          75
+          85
         </text>
         <text x={PAD_L - 4} y={PAD_T + INNER_H * 0.5 + 3} textAnchor="end" fontSize="9" fill="#ff746c" className="font-mono-num">
-          38
+          42
         </text>
         <text x={PAD_L - 4} y={PAD_T + INNER_H + 3} textAnchor="end" fontSize="9" fill="#ff746c" className="font-mono-num">
           0
         </text>
 
-        {/* Right axis: Gear 1..22 (bright blue) */}
+        {/* Right axis: Gear 1..24 (bright blue) */}
         <text x={PAD_L + INNER_W + 4} y={PAD_T + 3} textAnchor="start" fontSize="9" fill="#38d3ff" className="font-mono-num">
-          22
+          24
         </text>
         <text x={PAD_L + INNER_W + 4} y={PAD_T + INNER_H * 0.5 + 3} textAnchor="start" fontSize="9" fill="#38d3ff" className="font-mono-num">
-          11
+          12
         </text>
         <text x={PAD_L + INNER_W + 4} y={PAD_T + INNER_H + 3} textAnchor="start" fontSize="9" fill="#38d3ff" className="font-mono-num">
           1

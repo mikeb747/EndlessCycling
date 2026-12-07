@@ -1,7 +1,7 @@
 import * as THREE from 'three';
-import type { AtmosphereState, WeatherMode } from './types';
+import type { AtmosphereState, RouteId, WeatherMode } from './types';
 
-export type TireSprayMode = 'none' | 'water' | 'dirt' | 'mud';
+export type TireSprayMode = 'none' | 'water' | 'dirt' | 'mud' | 'snow';
 
 export interface TireSprayProfileInput {
   speedMs: number;
@@ -11,6 +11,7 @@ export interface TireSprayProfileInput {
   onRoad: boolean;
   distanceFromRoadCenter: number;
   daylightFactor?: number;
+  routeId?: RouteId;
 }
 
 export interface TireSprayColorRgb {
@@ -102,6 +103,38 @@ export function computeTireSprayProfile(input: TireSprayProfileInput): TireSpray
 
   // Ambient brightness multiplier keeps spray readable at night/dusk without glowing unnaturally
   const lightLift = lerp(0.38, 1.0, daylight);
+
+  // 0. Alpine Winter route -> crisp white powder snow & frosty slush spray along verges or damp winter tarmac
+  if (input.routeId === 'winter') {
+    const nearFrostEdge = dist >= ROAD_ASPHALT_HALF_WIDTH - 0.55;
+    if (isLooseGround || nearFrostEdge || isWet) {
+      const snowBoost = isOffRoad ? 1.0 : isDirtShoulder ? 0.92 : nearFrostEdge ? 0.68 : 0.52 + wetness * 0.42;
+      const intensity = clamp(speedCurve * snowBoost, 0, 1);
+      const snowLightLift = lerp(0.56, 1.0, daylight);
+      return {
+        mode: 'snow',
+        intensity,
+        dropletRate: lerp(24, 155, intensity),
+        mistRate: lerp(14, 52, intensity),
+        launchSpeed: lerp(1.35, 4.9, speedNorm) * (0.82 + snowBoost * 0.22),
+        spread: lerp(0.32, 0.96, intensity),
+        dropletScale: lerp(0.82, 1.42, intensity),
+        mistScale: lerp(0.28, 0.66, intensity),
+        mistOpacity: lerp(0.2, 0.48, intensity),
+        dropletColor: {
+          r: 0.92 * snowLightLift,
+          g: 0.96 * snowLightLift,
+          b: 1.0 * snowLightLift,
+        },
+        mistColor: {
+          r: 0.88 * snowLightLift,
+          g: 0.94 * snowLightLift,
+          b: 1.0 * snowLightLift,
+        },
+        wetSheen: 0.48,
+      };
+    }
+  }
 
   // 1. Wet off-road / wet dirt shoulder -> muddy slurry + earthy water spray
   if (isLooseGround && isWet) {
@@ -238,6 +271,7 @@ export interface TireSprayUpdateParams {
   atmo: AtmosphereState;
   cameraQuaternion: THREE.Quaternion;
   active: boolean;
+  routeId?: RouteId;
 }
 
 export interface TireSpraySystem {
@@ -623,6 +657,7 @@ export function createTireSpraySystem(): TireSpraySystem {
           onRoad: params.onRoad,
           distanceFromRoadCenter: params.distanceFromRoadCenter,
           daylightFactor: params.atmo.daylightFactor,
+          routeId: params.routeId,
         })
       : computeTireSprayProfile({
           speedMs: 0,
@@ -631,6 +666,7 @@ export function createTireSpraySystem(): TireSpraySystem {
           rainIntensity: 0,
           onRoad: true,
           distanceFromRoadCenter: 0,
+          routeId: params.routeId,
         });
 
     const fwdX = Math.sin(params.heading);

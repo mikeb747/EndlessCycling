@@ -359,6 +359,7 @@ export interface MotionBlurPostProcessor {
   setEnabled: (enabled: boolean) => void;
   setMotionBlurIntensity: (intensityPercent: number) => void;
   setBloomIntensity: (intensityPercent: number) => void;
+  prewarm: () => void;
   getCurrentStrength: () => number;
   getBloomStrength: () => number;
   dispose: () => void;
@@ -589,6 +590,22 @@ export function createMotionBlurPostProcessor(
     setBloomIntensity: (intensityPercent: number) => {
       bloomParams = computeBloomParams(intensityPercent);
       syncBloomPass();
+    },
+
+    prewarm: () => {
+      if (isSoftwareGl) return;
+      try {
+        const tmpScene = new THREE.Scene();
+        const tmpCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        const tmpGeo = new THREE.PlaneGeometry(2, 2);
+        const blurQuad = new THREE.Mesh(tmpGeo, blurPass.material);
+        const outQuad = new THREE.Mesh(tmpGeo, outputPass.material);
+        tmpScene.add(blurQuad, outQuad);
+        renderer.compile(tmpScene, tmpCam);
+        tmpGeo.dispose();
+      } catch {
+        // Ignore if WebGL context is unavailable
+      }
     },
 
     getCurrentStrength: () => curStrength,

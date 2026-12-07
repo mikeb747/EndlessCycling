@@ -33,7 +33,7 @@ export interface BiomePalette {
 }
 
 export interface BiomeWaterBody {
-  kind: 'ocean' | 'loch';
+  kind: 'ocean' | 'loch' | 'frozen_lake';
   centerX: number;
   centerZ: number;
   width: number;
@@ -70,6 +70,8 @@ export const ROUTE_IDS: readonly RouteId[] = [
   'autumn',
   'procedural',
   'downtown',
+  'winter',
+  'test',
 ] as const;
 
 export const DEFAULT_ROUTE_ID: RouteId = 'dales';
@@ -81,7 +83,9 @@ export function isRouteId(value: unknown): value is RouteId {
     value === 'highland' ||
     value === 'autumn' ||
     value === 'procedural' ||
-    value === 'downtown'
+    value === 'downtown' ||
+    value === 'winter' ||
+    value === 'test'
   );
 }
 
@@ -357,9 +361,9 @@ export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
 
   procedural: {
     id: 'procedural',
-    name: 'Procedural Hairpin Climb',
-    shortName: 'Procedural',
-    subtitle: 'Point-to-point 25% climbs & banked hairpins (85° FOV)',
+    name: 'Switchbacks',
+    shortName: 'Switchbacks',
+    subtitle: 'Point-to-point 25% climbs & banked hairpins',
     defaultWeather: 'clear',
     defaultTimeOfDay: 9.2,
     bridgeFraction: 0.08,
@@ -478,6 +482,139 @@ export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
       waterDeep: '#1d445c',
       birdColor: '#66707a', // Urban pigeons & harbor gulls
       birdWingTipColor: '#2c333a',
+    },
+  },
+
+  winter: {
+    id: 'winter',
+    name: 'Alpine Winter Valley',
+    shortName: 'Winter',
+    subtitle: 'Snowy pine valley, frozen lake & cabins',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 10.2,
+    bridgeFraction: 0.52,
+    hasHayBales: false,
+    sheepFlockCount: 0,
+    birdCount: 8,
+    waterBody: {
+      kind: 'frozen_lake',
+      centerX: 132,
+      centerZ: -28,
+      width: 176,
+      depth: 196,
+      waterLevelY: 1.0,
+    },
+    checkpointLabels: [
+      'PINECREST',
+      'TARN',
+      'SPRUCE',
+      'GLACIER',
+      'LANTERN',
+      'CHALET',
+      'FROST',
+      'VILLAGE',
+    ],
+    controlPoints: [
+      // Cozy alpine valley loop circling the frozen central lake, climbing snow-clad pine ridges & passing lantern-lit cabin hamlets
+      { x: 0, z: 46, y: 2.6, zone: 'Pinecrest Village', wallL: true, wallR: false },
+      { x: -2, z: -26, y: 2.4, zone: 'Pinecrest Village', wallL: true, wallR: false },
+      { x: 10, z: -108, y: 4.8, zone: 'Frozen Tarn Shore', wallL: true, wallR: false },
+      { x: 46, z: -188, y: 9.2, zone: 'Spruce Ridge Climb', wallL: false, wallR: false },
+      { x: 118, z: -248, y: 14.4, zone: 'Spruce Ridge Climb', wallL: true, wallR: false },
+      { x: 204, z: -260, y: 16.2, zone: 'Glacier Overlook', wallL: true, wallR: true },
+      { x: 282, z: -212, y: 13.6, zone: 'Glacier Overlook', wallL: true, wallR: true },
+      { x: 312, z: -128, y: 9.4, zone: 'Lantern Hollow', wallL: false, wallR: true },
+      { x: 292, z: -38, y: 5.6, zone: 'Lantern Hollow', wallL: false, wallR: true },
+      { x: 252, z: 48, y: 3.4, zone: 'Chalet Brook', wallL: false, wallR: false },
+      { x: 198, z: 126, y: 2.6, zone: 'Chalet Brook', wallL: false, wallR: false },
+      { x: 138, z: 184, y: 4.2, zone: 'Frostwall Bend', wallL: true, wallR: true },
+      { x: 64, z: 186, y: 4.6, zone: 'Frostwall Bend', wallL: true, wallR: true },
+      { x: 2, z: 138, y: 3.4, zone: 'Pinecrest Village', wallL: true, wallR: true },
+      { x: -6, z: 92, y: 2.8, zone: 'Pinecrest Village', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#ebf3fa', // Powdery fresh valley snow
+      clover: '#dde9f4', // Cool blue-shaded alpine snowdrifts
+      wheat: '#f4f8fc', // Sunlit crisp snowfields
+      woodland: '#cfdeec', // Spruce-shaded snow floor
+      fell: '#b8cade', // High alpine snow & glacier shadow
+      rock: '#4e5b68', // Exposed winter granite crags
+      treeCanopies: ['#1c4534', '#23533f', '#17382b', '#2b5e48', '#204c3a'],
+      treeCrownBoost: '#edf6ff',
+      tallSageTint: '#8da5b9',
+      tallCrownSunTint: '#f2f7fc',
+      distantPineTint: [0.88, 0.94, 1.0],
+      bushHueRange: [0.54, 0.59], // Frost-dusted spruce & blue juniper shrubs
+      bushSaturation: 0.16,
+      bushLightnessRange: [0.58, 0.76],
+      flowerPalette: ['#f0f6fc', '#dceaf7', '#ffffff', '#cfe2f2', '#e8f1fa'],
+      stoneWallTint: '#c8d4e0', // Frost-dusted alpine stone walls
+      waterShallow: '#a2cde8', // Translucent glacier ice edge
+      waterDeep: '#4d82a8', // Deep crystalline frozen lake blue
+      birdColor: '#29323b',
+      birdWingTipColor: '#151a20',
+    },
+  },
+
+  test: {
+    id: 'test',
+    name: 'FTP Workout Test Route',
+    shortName: 'Test Route',
+    subtitle: 'Straight FTP% workout road · 0% to 25% zone climbs',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 11.0,
+    bridgeFraction: 0.99,
+    hasHayBales: false,
+    sheepFlockCount: 0,
+    birdCount: 12,
+    waterBody: null,
+    checkpointLabels: [
+      'WARMUP',
+      'SPRINTS',
+      'ENDURANCE',
+      'THRESHOLD',
+      'VO2 SET 1',
+      'VO2 SET 2',
+      'VO2 SET 3',
+      'FINISH',
+    ],
+    controlPoints: [
+      // Reference straight-line nodes along -Z (actual workout elevation curve is generated in track.ts)
+      { x: 0, z: 40, y: 2.0, zone: 'Z1 (0%) · Warmup', wallL: false, wallR: false },
+      { x: 0, z: -1560, y: 2.0, zone: 'Z5+ (25%) · Sprints', wallL: false, wallR: false },
+      { x: 0, z: -2680, y: 72.0, zone: 'Z1 (0%) · Easy Spin', wallL: false, wallR: false },
+      { x: 0, z: -3880, y: 99.0, zone: 'Z2 (4%) · Endurance', wallL: false, wallR: false },
+      { x: 0, z: -5880, y: 134.0, zone: 'Z3 (8%) · Ramp', wallL: false, wallR: false },
+      { x: 0, z: -6290, y: 195.0, zone: 'Z4 (15%) · Threshold', wallL: false, wallR: false },
+      { x: 0, z: -7890, y: 195.0, zone: 'Z1 (0%) · Recovery', wallL: false, wallR: false },
+      { x: 0, z: -11710, y: 349.0, zone: 'Z5+ (25%) · VO2 Set 1', wallL: false, wallR: false },
+      { x: 0, z: -13310, y: 349.0, zone: 'Z1 (0%) · Rest', wallL: false, wallR: false },
+      { x: 0, z: -17130, y: 503.0, zone: 'Z5+ (25%) · VO2 Set 2', wallL: false, wallR: false },
+      { x: 0, z: -18730, y: 503.0, zone: 'Z1 (0%) · Rest', wallL: false, wallR: false },
+      { x: 0, z: -22550, y: 657.0, zone: 'Z5+ (25%) · VO2 Set 3', wallL: false, wallR: false },
+      { x: 0, z: -24490, y: 693.0, zone: 'Z2 (4%) · Cooldown', wallL: false, wallR: false },
+    ],
+    palette: {
+      meadow: '#6eb554',
+      clover: '#5a9e48',
+      wheat: '#c7be6a',
+      woodland: '#3c743a',
+      fell: '#5c7260',
+      rock: '#49545c',
+      treeCanopies: ['#357e3a', '#449442', '#2c6b32', '#52a148', '#38823c'],
+      treeCrownBoost: '#8ad45b',
+      tallSageTint: '#599e52',
+      tallCrownSunTint: '#a0db66',
+      distantPineTint: [0.85, 0.96, 0.9],
+      bushHueRange: [0.27, 0.34],
+      bushSaturation: 0.48,
+      bushLightnessRange: [0.29, 0.4],
+      flowerPalette: ['#ffffff', '#ffe047', '#9dd8ff', '#fff4a8', '#f5a8c8'],
+      stoneWallTint: '#d8dee2',
+      waterShallow: '#48a4c2',
+      waterDeep: '#1d5d7e',
+      birdColor: '#2c353d',
+      birdWingTipColor: '#1b2228',
     },
   },
 };

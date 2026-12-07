@@ -69,7 +69,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 id="ios-install-title"
                 className="font-display text-lg font-bold text-[#f6f3e8]"
               >
-                Install Dales Drive on iOS
+                Install Dales Ride on iOS
               </h3>
               <ol className="mt-2.5 space-y-1.5 text-sm text-[#c9d6cc] list-decimal list-inside">
                 <li>

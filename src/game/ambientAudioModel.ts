@@ -1,4 +1,4 @@
-import type { WeatherMode } from './types';
+import type { RouteId, WeatherMode } from './types';
 
 export interface AmbientTreeAnchor {
   x: number;
@@ -36,6 +36,8 @@ export interface AmbientProfileInput {
   foliageDensity: number;
   /** Optional player forward speed in m/s (defaults to 0) */
   speedMs?: number;
+  /** Optional active route/biome id for seasonal soundscape adaptation */
+  routeId?: RouteId;
 }
 
 export interface AmbientSoundscapeProfile {
@@ -334,6 +336,34 @@ export function computeAmbientSoundscapeProfile(
     0.012,
     0.16
   );
+
+  if (input.routeId === 'winter') {
+    // Snow-blanketed alpine valley: silent summer insects, hushed winter canopy, crisp alpine breeze
+    return {
+      birdActivity: 0,
+      birdChirpRateHz: 0,
+      birdGain: 0,
+      birdSpeciesWeights,
+      insectActivity: 0,
+      insectGain: 0,
+      dayInsectMix: 0,
+      nightInsectMix: 0,
+      insectChirpRateHz: 0,
+      windRustleIntensity,
+      windRustleGain: clamp(windRustleGain * 0.85, 0.02, 0.3),
+      windRustleFilterHz: clamp(windRustleFilterHz * 0.88, 520, 1950),
+      windRustleQ: clamp(windRustleQ * 1.08, 0.72, 1.85),
+      windValleySwellGain: clamp(windValleySwellGain * 1.18, 0.02, 0.26),
+      windGustRateHz,
+      windGustDepth: clamp(windGustDepth * 1.08, 0.24, 0.7),
+      speedWindGain,
+      speedWindFilterHz,
+      speedAmbientDuck,
+      ambientLoopBirdGain: 0,
+      ambientLoopTreeWindGain: clamp(ambientLoopTreeWindGain * 0.88, 0.012, 0.14),
+      localFoliageDensity: foliageDensity,
+    };
+  }
 
   return {
     birdActivity,

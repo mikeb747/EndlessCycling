@@ -1077,7 +1077,7 @@ export function createVehicleCockpitRig(
     compCtx.fillStyle = '#e9b44c';
     compCtx.font = '700 22px ui-monospace, SFMono-Regular, monospace';
     compCtx.textAlign = 'left';
-    compCtx.fillText(`G${gearLabel}/22`, 20, 134);
+    compCtx.fillText(`G${gearLabel}/24`, 20, 134);
 
     compCtx.fillStyle = '#9fe2ff';
     compCtx.textAlign = 'right';

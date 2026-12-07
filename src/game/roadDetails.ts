@@ -835,7 +835,9 @@ export function createRoadVergeBlendSystem(
   });
 
   const [repA, repB, repC] = VERGE_BLEND_PRIME_REPEATS;
-  material.customProgramCacheKey = () => 'road-verge-blend-aging-v3';
+  const isWinterVerge = track.routeId === 'winter';
+  material.customProgramCacheKey = () =>
+    isWinterVerge ? 'road-verge-blend-winter-v1' : 'road-verge-blend-aging-v3';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uVergeGrassMap = vergeUniforms.uVergeGrassMap;
     shader.uniforms.uVergeDirtMap = vergeUniforms.uVergeDirtMap;
@@ -950,7 +952,20 @@ export function createRoadVergeBlendSystem(
          dWeight *= mix(1.35, 0.42, grassDominance);
          gWeight *= mix(0.42, 1.45, grassDominance);
 
-         // Linear-space soil-to-meadow fallback guarantees zero dark canvas-alpha fringes over the seam
+         ${
+           isWinterVerge
+             ? `// Crisp winter frost-to-snowbank verge transition (frosted slush grit at road edge -> powdery alpine snow)
+         vec3 snowInner = vec3(0.42, 0.49, 0.58);
+         vec3 snowMid = vec3(0.74, 0.83, 0.92);
+         vec3 snowOuter = vec3(0.88, 0.93, 0.98);
+         vec3 blendedRgb = mix(snowInner, snowMid, smoothstep(0.08, 0.48, uWarped));
+         blendedRgb = mix(blendedRgb, snowOuter, smoothstep(0.36, 0.84, uWarped));
+         float snowSparkle = smoothstep(0.78, 0.98, vergeNoise(wz * 5.8));
+         blendedRgb = blendedRgb * mix(0.92, 1.06, turfVar) + vec3(0.08, 0.10, 0.13) * snowSparkle;
+         float gutterTroughAO = 1.0 - 0.08 * exp(-pow((uBase - 0.34) / 0.14, 2.0));
+         float wallBaseAO = mix(1.0, 0.84, smoothstep(0.46, 0.90, uBase) * (0.76 + 0.24 * (1.0 - nMacro)));
+         blendedRgb *= gutterTroughAO * wallBaseAO;`
+             : `// Linear-space soil-to-meadow fallback guarantees zero dark canvas-alpha fringes over the seam
          vec3 fallbackDirt = vec3(0.145, 0.082, 0.036);
          vec3 fallbackGrass = vec3(0.095, 0.245, 0.042);
          vec3 fallbackMoss = vec3(0.115, 0.195, 0.045);
@@ -968,7 +983,8 @@ export function createRoadVergeBlendSystem(
          float wallBaseAO = mix(1.0, 0.78, smoothstep(0.46, 0.90, uBase) * (0.76 + 0.24 * (1.0 - nMacro)));
          blendedRgb *= gutterTroughAO * wallBaseAO;
          // Dampen soil & grass luminance smoothly during rain/storm to match wet road shoulder
-         blendedRgb *= mix(1.0, 0.66, uVergeWetness);
+         blendedRgb *= mix(1.0, 0.66, uVergeWetness);`
+         }
 
          // Guarantee dense coverage right over the straight geometric seam (u≈0.37) while feathering cleanly to 0 at edges
          float seamMask = exp(-pow((uBase - 0.37) / 0.16, 2.0));

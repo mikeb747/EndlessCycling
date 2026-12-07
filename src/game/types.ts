@@ -1,3 +1,10 @@
+import type { TrainerCommandState } from './VirtualDrivetrain';
+import type { RiderProfileSettings } from './riderProfile';
+import type { PowerBreakdown } from '../physics/powerBalance';
+import type { ActiveWorkoutHudState } from './workoutRoute';
+
+export type { RiderProfileSettings, PowerBreakdown, ActiveWorkoutHudState };
+
 export type GamePhase = 'title' | 'playing' | 'paused';
 
 export type WeatherMode = 'sunny' | 'clear' | 'cloudy' | 'rain' | 'fog' | 'storm';
@@ -12,7 +19,9 @@ export type RouteId =
   | 'highland'
   | 'autumn'
   | 'procedural'
-  | 'downtown';
+  | 'downtown'
+  | 'winter'
+  | 'test';
 
 export type RiderModelType = 'classic' | 'detailed';
 
@@ -25,6 +34,14 @@ export interface AssetPackCoverageSummary {
   forestStatus: 'loading' | 'loaded' | 'fallback';
   downtownGltfCount: number;
   downtownStatus: 'loading' | 'loaded' | 'fallback';
+}
+
+export type RouteLoadStage = 'shared' | 'route-loading' | 'ready';
+
+export interface RouteLoadState {
+  routeId: RouteId;
+  stage: RouteLoadStage;
+  label: string;
 }
 
 export interface GraphicsConfig {
@@ -225,14 +242,30 @@ export interface VehicleState {
   roll: number;
   /** Normalized pedaling effort / cadence (0..1) */
   rpm: number;
-  /** Real pedaling cadence in revolutions per minute (0..115 RPM) */
+  /** Real pedaling cadence in revolutions per minute (0..130 RPM) */
   cadenceRpm: number;
-  /** Forward gear number 1..22 */
+  /** Active virtual gear string '1'..'24' (default '12') */
   gear: string;
+  /** Active virtual gear index 1..24 (default 12) */
+  virtualGear: number;
+  /** Active virtual gear mechanical ratio (0.75..5.49, neutral Gear 12 = 2.40) */
+  gearRatio: number;
+  /** Paired 52/36 x 11-36 drivetrain label e.g. '36×11' or '52×21' */
+  drivetrainLabel: string;
+  /** Instantaneous simulated or power-meter output in Watts */
+  powerWatts: number;
+  /** Instantaneous crank torque in N·m */
+  crankTorqueNm: number;
+  /** Latest FTMS 0x2AD9 trainer control payload generated this physics tick */
+  trainerCommand: TrainerCommandState;
   /** Whether currently on tarmac */
   onRoad: boolean;
   /** Total distance traveled in meters */
   distanceMeters: number;
+  /** Cumulative positive elevation gain in meters (from Martin et al. power-balance solver) */
+  elevationGainMeters: number;
+  /** Instantaneous resistive power breakdown (aero, rolling, gravity watts) */
+  powerBreakdown: PowerBreakdown;
   /** Current lap number (1-indexed) */
   lap: number;
   /** Current lap elapsed seconds */
@@ -260,9 +293,22 @@ export interface PelotonMiniDot {
 
 export interface HudSnapshot {
   speedKmh: number;
+  /** Current speed in miles per hour (from Martin et al. power-balance solver) */
+  speedMph: number;
   gear: string;
+  virtualGear: number;
+  gearRatio: number;
+  drivetrainLabel: string;
+  frontChainring: 36 | 52;
+  rearCog: number;
+  powerWatts: number;
+  /** Instantaneous resistive power breakdown (aeroWatts, rollingWatts, gravityWatts) */
+  powerBreakdown: PowerBreakdown;
+  /** Cumulative positive elevation gain in meters */
+  elevationGainM: number;
   rpm: number;
   cadenceRpm: number;
+  trainerCommand: TrainerCommandState;
   lap: number;
   lapTime: number;
   bestLapTime: number | null;
@@ -286,6 +332,8 @@ export interface HudSnapshot {
   gradePercent?: number;
   /** Current road superelevation banking angle in degrees */
   bankAngleDeg?: number;
+  /** Active structured FTP workout state when riding the straight Test Route */
+  workout?: ActiveWorkoutHudState | null;
 }
 
 export interface RgbColor {

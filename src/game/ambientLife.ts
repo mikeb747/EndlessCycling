@@ -1012,40 +1012,145 @@ export function createAmbientLifeSystem(
     bridgeGroup.add(rock);
   }
 
-  if (track.routeId !== 'downtown') {
+  if (track.routeId !== 'downtown' && track.routeId !== 'test') {
     group.add(bridgeGroup);
   }
 
   // =========================================================================
-  // 4. OPTIONAL BIOME WATER BODY (COASTAL OCEAN / HIGHLAND LOCH)
+  // 4. OPTIONAL BIOME WATER BODY (COASTAL OCEAN / HIGHLAND LOCH / FROZEN LAKE)
   // =========================================================================
   if (waterBody) {
     const isOcean = waterBody.kind === 'ocean';
-    const segsX = isOcean ? 40 : 24;
-    const segsZ = isOcean ? 48 : 24;
+    const isFrozenLake = waterBody.kind === 'frozen_lake';
+    const segsX = isOcean ? 40 : 28;
+    const segsZ = isOcean ? 48 : 28;
     const bodyGeo = new THREE.PlaneGeometry(waterBody.width, waterBody.depth, segsX, segsZ);
     bodyGeo.rotateX(-Math.PI / 2);
 
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(palette.waterDeep),
-      roughness: 0.16,
-      metalness: 0.24,
-      transparent: true,
-      opacity: 0.95,
-    });
-    attachFlowingWaterShader(
-      bodyMat,
-      waterUniforms,
-      isOcean ? 1.15 : 0.65,
-      isOcean ? 0.22 : 0.34,
-      isOcean
-    );
-    disposables.push(bodyGeo, bodyMat);
+    if (isFrozenLake) {
+      // Translucent crystalline frozen alpine lake with pressure fracture veins & drifted snow patches
+      const iceMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color('#b6dcf2'),
+        roughness: 0.22,
+        metalness: 0.16,
+        transparent: true,
+        opacity: 0.96,
+      });
+      iceMat.customProgramCacheKey = () => 'alpine-frozen-lake-ice-v1';
+      iceMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uSunDir = waterUniforms.uSunDir;
+        shader.uniforms.uSunCol = waterUniforms.uSunCol;
+        shader.uniforms.uSkyCol = waterUniforms.uSkyCol;
 
-    const waterMesh = new THREE.Mesh(bodyGeo, bodyMat);
-    waterMesh.position.set(waterBody.centerX, waterBody.waterLevelY, waterBody.centerZ);
-    waterMesh.receiveShadow = graphics.shadowsEnabled;
-    group.add(waterMesh);
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+             varying vec3 vIceWorldPos;`
+          )
+          .replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+             vIceWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+          );
+
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+             uniform vec3 uSunDir;
+             uniform vec3 uSunCol;
+             uniform vec3 uSkyCol;
+             varying vec3 vIceWorldPos;
+
+             float iceHash(vec2 p) {
+               p = fract(p * vec2(127.1, 311.7));
+               p += dot(p, p + 34.19);
+               return fract(p.x * p.y);
+             }
+             float iceNoise(vec2 p) {
+               vec2 i = floor(p);
+               vec2 f = fract(p);
+               vec2 u = f * f * (3.0 - 2.0 * f);
+               return mix(
+                 mix(iceHash(i), iceHash(i + vec2(1.0, 0.0)), u.x),
+                 mix(iceHash(i + vec2(0.0, 1.0)), iceHash(i + vec2(1.0, 1.0)), u.x),
+                 u.y
+               );
+             }
+             float iceFbm(vec2 p) {
+               float v = 0.55 * iceNoise(p);
+               v += 0.30 * iceNoise(p * 2.13 + vec2(4.7, -3.1));
+               v += 0.15 * iceNoise(p * 4.31 + vec2(-2.2, 6.8));
+               return v;
+             }`
+          )
+          .replace(
+            '#include <color_fragment>',
+            `#include <color_fragment>
+             vec2 lp = vIceWorldPos.xz - vec2(${waterBody.centerX.toFixed(1)}, ${waterBody.centerZ.toFixed(1)});
+             float normR = length(vec2(lp.x / 72.0, lp.y / 82.0));
+             float snowDriftNoise = iceFbm(vIceWorldPos.xz * 0.042);
+             float fineFrost = iceNoise(vIceWorldPos.xz * 0.28);
+
+             // Deep translucent glacier-blue center transitioning to frosted white ice along snowbanks
+             vec3 deepIce = vec3(0.16, 0.36, 0.56);
+             vec3 midIce = vec3(0.44, 0.68, 0.84);
+             vec3 snowDust = vec3(0.86, 0.93, 0.98);
+             float shoreFrost = smoothstep(0.54, 0.96, normR + (snowDriftNoise - 0.5) * 0.24);
+             float snowPatch = smoothstep(0.56, 0.82, snowDriftNoise * 0.78 + fineFrost * 0.22);
+             float snowMask = clamp(max(shoreFrost * 0.88, snowPatch * 0.72), 0.0, 1.0);
+
+             // Crisp crystalline fracture lines across clear blue lake ice
+             float crackFieldA = abs(sin(vIceWorldPos.x * 0.14 + vIceWorldPos.z * 0.11 + snowDriftNoise * 6.2));
+             float crackFieldB = abs(sin(vIceWorldPos.x * 0.23 - vIceWorldPos.z * 0.19 - fineFrost * 4.5));
+             float crackLines = (1.0 - smoothstep(0.0, 0.045, crackFieldA)) * 0.65
+                              + (1.0 - smoothstep(0.0, 0.032, crackFieldB)) * 0.45;
+             crackLines *= (1.0 - snowMask * 0.85);
+
+             vec3 iceBase = mix(deepIce, midIce, smoothstep(0.18, 0.82, snowDriftNoise));
+             iceBase = mix(iceBase, vec3(0.88, 0.95, 1.0), clamp(crackLines, 0.0, 0.8));
+             diffuseColor.rgb = mix(iceBase, snowDust, snowMask);`
+          )
+          .replace(
+            '#include <roughnessmap_fragment>',
+            `#include <roughnessmap_fragment>
+             vec2 lpR = vIceWorldPos.xz - vec2(${waterBody.centerX.toFixed(1)}, ${waterBody.centerZ.toFixed(1)});
+             float normRR = length(vec2(lpR.x / 72.0, lpR.y / 82.0));
+             float driftR = iceFbm(vIceWorldPos.xz * 0.042);
+             float snowRoughMask = clamp(max(smoothstep(0.54, 0.96, normRR + (driftR - 0.5) * 0.24) * 0.88, smoothstep(0.56, 0.82, driftR) * 0.72), 0.0, 1.0);
+             roughnessFactor = mix(0.12, 0.82, snowRoughMask);`
+          );
+      };
+      disposables.push(bodyGeo, iceMat);
+
+      const iceMesh = new THREE.Mesh(bodyGeo, iceMat);
+      iceMesh.name = 'AlpineFrozenLakeSurface';
+      iceMesh.position.set(waterBody.centerX, waterBody.waterLevelY, waterBody.centerZ);
+      iceMesh.receiveShadow = graphics.shadowsEnabled;
+      group.add(iceMesh);
+    } else {
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(palette.waterDeep),
+        roughness: 0.16,
+        metalness: 0.24,
+        transparent: true,
+        opacity: 0.95,
+      });
+      attachFlowingWaterShader(
+        bodyMat,
+        waterUniforms,
+        isOcean ? 1.15 : 0.65,
+        isOcean ? 0.22 : 0.34,
+        isOcean
+      );
+      disposables.push(bodyGeo, bodyMat);
+
+      const waterMesh = new THREE.Mesh(bodyGeo, bodyMat);
+      waterMesh.position.set(waterBody.centerX, waterBody.waterLevelY, waterBody.centerZ);
+      waterMesh.receiveShadow = graphics.shadowsEnabled;
+      group.add(waterMesh);
+    }
   }
 
   // =========================================================================

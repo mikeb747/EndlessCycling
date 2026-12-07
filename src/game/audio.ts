@@ -9,12 +9,15 @@ import {
   type BirdSpecies,
   type SpatialListenerPose,
 } from './ambientAudioModel';
-import type { WeatherMode } from './types';
+import type { RouteId, WeatherMode } from './types';
 
 export interface AudioUpdateParams {
   rpm: number;
+  cadenceRpm?: number;
   speedMs: number;
   throttle: number;
+  gearRatio?: number;
+  virtualGear?: number;
   rainIntensity: number;
   onRoad: boolean;
   timeOfDay: number;
@@ -24,6 +27,7 @@ export interface AudioUpdateParams {
   dt: number;
   elapsed: number;
   listener: SpatialListenerPose;
+  routeId?: RouteId;
 }
 
 export interface AmbientAudioDiagnostics {
@@ -33,11 +37,13 @@ export interface AmbientAudioDiagnostics {
 }
 
 export interface GameAudioEngine {
+  prewarm: () => void;
   unlock: () => void;
   setMuted: (muted: boolean) => void;
   setPaused: (paused: boolean) => void;
   setTreeAnchors: (anchors: readonly AmbientTreeAnchor[]) => void;
   update: (params: AudioUpdateParams) => void;
+  playGearShift: (direction: 'up' | 'down', isChainringShift?: boolean) => void;
   playCheckpointChime: (isLapComplete: boolean) => void;
   playWallThud: () => void;
   playThunder: () => void;
@@ -147,6 +153,78 @@ function createLoopingBirdAmbienceBuffer(ctx: AudioContext, durationSec: number)
 
   // Crossfade seam for completely click-free looping
   const fadeSamples = Math.min(Math.floor(length * 0.05), Math.floor(sampleRate * 0.25));
+  for (let i = 0; i < fadeSamples; i++) {
+    const t = i / fadeSamples;
+    const endIdx = length - fadeSamples + i;
+    data[i] = data[i] * t + data[endIdx] * (1 - t);
+  }
+
+  return buffer;
+}
+
+/**
+ * Synthesizes a 1-second seamless 36-tooth high-engagement road bike freehub ratchet buffer.
+ * Each tooth produces a crisp, ultra-short metallic steel pawl click (2.8-5.6 kHz) with zero
+ * low-frequency motor drone. Playing this loop at playbackRate = wheelRps produces realistic
+ * ticking at low speed and a precision carbon-wheel freehub buzz when coasting fast.
+ */
+function createFreehubRatchetBuffer(ctx: AudioContext): AudioBuffer {
+  const sampleRate = ctx.sampleRate;
+  const durationSec = 1.0;
+  const length = Math.max(4096, Math.floor(sampleRate * durationSec));
+  const buffer = ctx.createBuffer(1, length, sampleRate);
+  const data = buffer.getChannelData(0);
+
+  const teethPerRev = 36;
+  const stepSamples = length / teethPerRev;
+  const clickSamples = Math.min(Math.floor(stepSamples * 0.45), Math.floor(sampleRate * 0.0055));
+
+  for (let t = 0; t < teethPerRev; t++) {
+    const startIdx = Math.floor(t * stepSamples);
+    // Subtle tooth-to-tooth manufacturing timbre variation keeps the ratchet organic
+    const ringFreqA = 3280 + ((t * 173) % 420);
+    const ringFreqB = 5120 + ((t * 241) % 680);
+    const toothAmp = 0.78 + ((t * 53) % 100) * 0.0024;
+    for (let s = 0; s < clickSamples; s++) {
+      const idx = (startIdx + s) % length;
+      const sec = s / sampleRate;
+      const env = Math.exp(-sec * 820) * (1 - Math.exp(-sec * 6500));
+      const metallicPing =
+        Math.sin(Math.PI * 2 * ringFreqA * sec) * 0.52 +
+        Math.sin(Math.PI * 2 * ringFreqB * sec) * 0.34;
+      const transientSnap = (Math.random() * 2 - 1) * Math.exp(-sec * 1650) * 0.55;
+      data[idx] += (metallicPing + transientSnap) * env * toothAmp * 0.7;
+    }
+  }
+
+  return buffer;
+}
+
+/**
+ * Synthesizes a seamless high-frequency brushed steel chain & jockey-wheel micro-texture buffer
+ * (high-pass weighted, zero low-frequency hum) so pedaling sounds like a waxed road drivetrain.
+ */
+function createChainTextureBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
+  const sampleRate = ctx.sampleRate;
+  const length = Math.max(2048, Math.floor(sampleRate * durationSec));
+  const buffer = ctx.createBuffer(1, length, sampleRate);
+  const data = buffer.getChannelData(0);
+
+  let prev1 = 0;
+  let prev2 = 0;
+  for (let i = 0; i < length; i++) {
+    const white = Math.random() * 2 - 1;
+    // Second-order differentiator strips out all sub-bass/mid-bass motor hum
+    const crisp = white - 1.35 * prev1 + 0.45 * prev2;
+    prev2 = prev1;
+    prev1 = white;
+    // Tiny rhythmic micro-ripple evoking individual chain rollers passing jockey-wheel teeth
+    const sec = i / sampleRate;
+    const rollerRipple = 0.78 + 0.22 * Math.sin(sec * Math.PI * 2 * 44);
+    data[i] = crisp * 0.24 * rollerRipple;
+  }
+
+  const fadeSamples = Math.min(Math.floor(length * 0.06), Math.floor(sampleRate * 0.12));
   for (let i = 0; i < fadeSamples; i++) {
     const t = i / fadeSamples;
     const endIdx = length - fadeSamples + i;
@@ -266,15 +344,18 @@ export function createGameAudioEngine(): GameAudioEngine {
   let birdBusGain: GainNode | null = null;
   let insectBusGain: GainNode | null = null;
 
-  let chainOsc: OscillatorNode | null = null;
+  let chainSrc: AudioBufferSourceNode | null = null;
   let chainFilter: BiquadFilterNode | null = null;
   let chainGain: GainNode | null = null;
-  let freehubOsc: OscillatorNode | null = null;
+  let freehubSrc: AudioBufferSourceNode | null = null;
   let freehubFilter: BiquadFilterNode | null = null;
   let freehubGain: GainNode | null = null;
+  let tireFilter: BiquadFilterNode | null = null;
+  let tireGain: GainNode | null = null;
   let rainGain: GainNode | null = null;
   let bikeWindFilter: BiquadFilterNode | null = null;
   let bikeWindGain: GainNode | null = null;
+  let pedalStrokePhase = 0;
 
   let cicadaGain: GainNode | null = null;
   let cicadaBandpass: BiquadFilterNode | null = null;
@@ -338,43 +419,72 @@ export function createGameAudioEngine(): GameAudioEngine {
       insectBusGain.gain.value = 0.85;
       insectBusGain.connect(ambientBusGain);
 
-      // Soft mechanical chain/drivetrain hum while pedaling
+      // Seamless crossfaded noise & cycling drivetrain buffers
+      const pinkNoiseBuf = createCrossfadedNoiseBuffer(ctx, 2.2, 'pink');
+      const foliageNoiseBuf = createCrossfadedNoiseBuffer(ctx, 2.6, 'foliage');
+      const chainTextureBuf = createChainTextureBuffer(ctx, 1.8);
+      const freehubRatchetBuf = createFreehubRatchetBuffer(ctx);
+
+      // 1. Waxed road chain & jockey-wheel satin whirr (pure high-frequency texture, ZERO car-engine hum)
+      const chainHp = ctx.createBiquadFilter();
+      chainHp.type = 'highpass';
+      chainHp.frequency.value = 1550;
+      chainHp.Q.value = 0.7;
+
       chainFilter = ctx.createBiquadFilter();
       chainFilter.type = 'bandpass';
-      chainFilter.frequency.value = 340;
-      chainFilter.Q.value = 1.8;
+      chainFilter.frequency.value = 2850;
+      chainFilter.Q.value = 1.45;
 
       chainGain = ctx.createGain();
       chainGain.gain.value = 0.0;
 
-      chainOsc = ctx.createOscillator();
-      chainOsc.type = 'triangle';
-      chainOsc.frequency.value = 110;
-      chainOsc.connect(chainFilter);
+      chainSrc = ctx.createBufferSource();
+      chainSrc.buffer = chainTextureBuf;
+      chainSrc.loop = true;
+      chainSrc.connect(chainHp);
+      chainHp.connect(chainFilter);
       chainFilter.connect(chainGain);
       chainGain.connect(compressor);
-      chainOsc.start();
+      chainSrc.start();
 
-      // Subtle high-precision road bike freehub click/buzz when coasting
+      // 2. High-engagement 36T road bike rear freehub pawl ratchet (audible ONLY when coasting)
       freehubFilter = ctx.createBiquadFilter();
       freehubFilter.type = 'bandpass';
-      freehubFilter.frequency.value = 1850;
-      freehubFilter.Q.value = 3.2;
+      freehubFilter.frequency.value = 3450;
+      freehubFilter.Q.value = 1.6;
 
       freehubGain = ctx.createGain();
       freehubGain.gain.value = 0.0;
 
-      freehubOsc = ctx.createOscillator();
-      freehubOsc.type = 'sawtooth';
-      freehubOsc.frequency.value = 64;
-      freehubOsc.connect(freehubFilter);
+      freehubSrc = ctx.createBufferSource();
+      freehubSrc.buffer = freehubRatchetBuf;
+      freehubSrc.loop = true;
+      freehubSrc.playbackRate.value = 1.0;
+      freehubSrc.connect(freehubFilter);
       freehubFilter.connect(freehubGain);
       freehubGain.connect(compressor);
-      freehubOsc.start();
+      freehubSrc.start();
 
-      // Seamless crossfaded noise buffers for rain, bike air rush, and spatial foliage rustling
-      const pinkNoiseBuf = createCrossfadedNoiseBuffer(ctx, 3.0, 'pink');
-      const foliageNoiseBuf = createCrossfadedNoiseBuffer(ctx, 3.6, 'foliage');
+      // 3. Slim 700x28c road tire tarmac sizzle (crisp high-mid hiss, switches to gritty crunch off-road)
+      const tireSrc = ctx.createBufferSource();
+      tireSrc.buffer = foliageNoiseBuf;
+      tireSrc.loop = true;
+      tireSrc.playbackRate.value = 1.2;
+      const tireHp = ctx.createBiquadFilter();
+      tireHp.type = 'highpass';
+      tireHp.frequency.value = 460;
+      tireFilter = ctx.createBiquadFilter();
+      tireFilter.type = 'bandpass';
+      tireFilter.frequency.value = 1750;
+      tireFilter.Q.value = 0.85;
+      tireGain = ctx.createGain();
+      tireGain.gain.value = 0.0;
+      tireSrc.connect(tireHp);
+      tireHp.connect(tireFilter);
+      tireFilter.connect(tireGain);
+      tireGain.connect(compressor);
+      tireSrc.start(0, 0.4);
 
       // Rain channel
       const rainSrc = ctx.createBufferSource();
@@ -382,7 +492,7 @@ export function createGameAudioEngine(): GameAudioEngine {
       rainSrc.loop = true;
       const rainFilter = ctx.createBiquadFilter();
       rainFilter.type = 'bandpass';
-      rainFilter.frequency.value = 1650;
+      rainFilter.frequency.value = 1850;
       rainFilter.Q.value = 0.65;
       rainGain = ctx.createGain();
       rainGain.gain.value = 0;
@@ -391,20 +501,25 @@ export function createGameAudioEngine(): GameAudioEngine {
       rainGain.connect(compressor);
       rainSrc.start();
 
-      // Cycling speed-driven aerodynamic air rush & slim road tire roll channel
+      // 4. Cycling aerodynamic helmet/ear wind rush (high-passed above 210 Hz so ZERO car-cabin sub-bass!)
       const bikeWindSrc = ctx.createBufferSource();
       bikeWindSrc.buffer = pinkNoiseBuf;
       bikeWindSrc.loop = true;
+      const bikeWindHp = ctx.createBiquadFilter();
+      bikeWindHp.type = 'highpass';
+      bikeWindHp.frequency.value = 210;
+      bikeWindHp.Q.value = 0.65;
       bikeWindFilter = ctx.createBiquadFilter();
-      bikeWindFilter.type = 'lowpass';
-      bikeWindFilter.frequency.value = 520;
-      bikeWindFilter.Q.value = 0.85;
+      bikeWindFilter.type = 'bandpass';
+      bikeWindFilter.frequency.value = 640;
+      bikeWindFilter.Q.value = 0.72;
       bikeWindGain = ctx.createGain();
       bikeWindGain.gain.value = 0;
-      bikeWindSrc.connect(bikeWindFilter);
+      bikeWindSrc.connect(bikeWindHp);
+      bikeWindHp.connect(bikeWindFilter);
       bikeWindFilter.connect(bikeWindGain);
       bikeWindGain.connect(compressor);
-      bikeWindSrc.start();
+      bikeWindSrc.start(0, 0.9);
 
       // Warm summer daytime cicada & meadow-insect continuous shimmer bed (modulated ~16Hz chorus)
       const cicadaSrc = ctx.createBufferSource();
@@ -495,7 +610,7 @@ export function createGameAudioEngine(): GameAudioEngine {
       valleySrc.start(0, 0.7);
 
       // Subtle continuous looping woodland birdsong bed (dynamically scales with player speed)
-      const birdLoopBuf = createLoopingBirdAmbienceBuffer(ctx, 8.0);
+      const birdLoopBuf = createLoopingBirdAmbienceBuffer(ctx, 6.0);
       const birdLoopSrc = ctx.createBufferSource();
       birdLoopSrc.buffer = birdLoopBuf;
       birdLoopSrc.loop = true;
@@ -537,6 +652,15 @@ export function createGameAudioEngine(): GameAudioEngine {
     if (!ctx || !masterGain) return;
     const target = muted || paused ? 0 : 0.38;
     masterGain.gain.setTargetAtTime(target, ctx.currentTime, 0.06);
+  }
+
+  function prewarm() {
+    // Initialize AudioContext, HRTF panner tables, and procedural buffers early (while paused/silent on Title)
+    // so clicking "Start Riding" has zero audio-graph initialization hitch.
+    ensureInitialized();
+    if (ctx && masterGain) {
+      masterGain.gain.value = muted || paused ? 0 : 0.38;
+    }
   }
 
   function unlock() {
@@ -945,16 +1069,20 @@ export function createGameAudioEngine(): GameAudioEngine {
       daylightFactor: params.daylightFactor,
       foliageDensity: canopySelection.foliageDensity,
       speedMs: params.speedMs,
+      routeId: params.routeId,
     });
     lastProfile = profile;
 
     if (
       !ctx ||
-      !chainOsc ||
+      !chainSrc ||
       !chainFilter ||
       !chainGain ||
-      !freehubOsc ||
+      !freehubSrc ||
+      !freehubFilter ||
       !freehubGain ||
+      !tireFilter ||
+      !tireGain ||
       !rainGain ||
       !bikeWindFilter ||
       !bikeWindGain ||
@@ -973,22 +1101,69 @@ export function createGameAudioEngine(): GameAudioEngine {
     // 1. Sync 3D Web Audio listener to the live Three.js camera
     setAudioListenerPose(ctx.listener, params.listener, now);
 
-    // 2. Cycling drivetrain, freehub, speed-modulated headwind & rain channels
-    const speedRatio = Math.min(1, Math.max(0, Math.abs(params.speedMs)) / 19.5);
-    const isPedaling = params.throttle > 0 && params.speedMs > 0.3;
-    const isCoasting = params.throttle === 0 && params.speedMs > 2.2;
+    // 2. Authentic Road Cycling Acoustics: chain whirr, 36T freehub pawl ratchet, 700x28c tire sizzle, helmet wind
+    const absSpeed = Math.max(0, Math.abs(params.speedMs));
+    const speedRatio = Math.min(1, absSpeed / 20.5);
+    const wheelRps = absSpeed / 2.105; // 700x28c revolutions per second
+    const liveCadenceRpm =
+      params.cadenceRpm !== undefined ? Math.max(0, params.cadenceRpm) : params.rpm * 110;
+    const isPedaling = params.throttle > 0 && absSpeed > 0.25 && liveCadenceRpm > 5;
+    const isCoasting = !isPedaling && absSpeed > 1.2;
 
-    chainOsc.frequency.setTargetAtTime(75 + params.rpm * 120 + speedRatio * 40, now, 0.06);
-    chainFilter.frequency.setTargetAtTime(260 + params.rpm * 380, now, 0.06);
-    chainGain.gain.setTargetAtTime(isPedaling ? 0.042 + params.rpm * 0.032 : 0.0, now, 0.08);
+    // Advance rhythmic dual-leg pedal stroke phase (2 torque peaks per crank rev)
+    if (isPedaling && params.dt > 0) {
+      pedalStrokePhase = (pedalStrokePhase + (liveCadenceRpm / 60) * params.dt * Math.PI * 2) % (Math.PI * 2);
+    }
+    const cadenceNorm = Math.min(1, liveCadenceRpm / 115);
+    const strokePulse = 0.72 + 0.28 * Math.sin(pedalStrokePhase * 2);
+    const gearRatio = params.gearRatio ?? 2.4;
 
-    freehubOsc.frequency.setTargetAtTime(28 + speedRatio * 88, now, 0.05);
-    freehubGain.gain.setTargetAtTime(isCoasting ? 0.022 + speedRatio * 0.035 : 0.0, now, 0.08);
+    // Soft brushed chain & jockey-wheel whirr (higher speed/cadence raises texture rate slightly)
+    const chainRate = Math.max(0.55, Math.min(2.2, 0.65 + cadenceNorm * 0.95 + Math.min(0.4, gearRatio * 0.08)));
+    chainSrc.playbackRate.setTargetAtTime(chainRate, now, 0.07);
+    chainFilter.frequency.setTargetAtTime(2200 + cadenceNorm * 1650 + speedRatio * 450, now, 0.07);
+    const targetChainGain = isPedaling
+      ? (0.014 + cadenceNorm * 0.022) * strokePulse
+      : 0.0;
+    chainGain.gain.setTargetAtTime(targetChainGain, now, 0.05);
 
-    // Dynamic speed-driven ear wind rush (brightens & swells smoothly as velocity climbs)
-    const grassRumble = params.onRoad ? 1.0 : 1.68;
-    bikeWindFilter.frequency.setTargetAtTime(profile.speedWindFilterHz, now, 0.09);
-    bikeWindGain.gain.setTargetAtTime(profile.speedWindGain * grassRumble, now, 0.08);
+    // Precision 36-tooth rear freehub pawl clicks when coasting, silent immediately on pedaling
+    const hubRate = Math.max(0.24, Math.min(4.6, wheelRps * 0.88));
+    freehubSrc.playbackRate.setTargetAtTime(hubRate, now, 0.04);
+    freehubFilter.frequency.setTargetAtTime(3050 + speedRatio * 1450, now, 0.06);
+    const targetFreehubGain = isCoasting
+      ? Math.min(0.14, 0.038 + Math.pow(speedRatio, 0.75) * 0.085)
+      : 0.0;
+    freehubGain.gain.setTargetAtTime(targetFreehubGain, now, 0.035);
+
+    // 700x28c road tire sizzle on tarmac (or gravel/grass crunch off-road + wet spray hiss in rain)
+    const wetBoost = 1 + params.rainIntensity * 0.85;
+    if (params.onRoad) {
+      tireFilter.frequency.setTargetAtTime(1450 + speedRatio * 1450 + params.rainIntensity * 650, now, 0.08);
+      tireFilter.Q.setTargetAtTime(0.85, now, 0.1);
+      tireGain.gain.setTargetAtTime(
+        absSpeed > 0.4 ? Math.min(0.11, (0.009 + Math.pow(speedRatio, 1.25) * 0.052) * wetBoost) : 0,
+        now,
+        0.07
+      );
+    } else {
+      tireFilter.frequency.setTargetAtTime(520 + speedRatio * 480, now, 0.08);
+      tireFilter.Q.setTargetAtTime(0.65, now, 0.1);
+      tireGain.gain.setTargetAtTime(
+        absSpeed > 0.4 ? Math.min(0.16, 0.028 + Math.pow(speedRatio, 1.0) * 0.088) : 0,
+        now,
+        0.07
+      );
+    }
+
+    // Silky aerodynamic helmet/ear wind rush (zero low-frequency cabin boom)
+    const aeroWindGain = Math.pow(speedRatio, 1.65) * 0.115 + profile.speedWindGain * 0.25;
+    bikeWindFilter.frequency.setTargetAtTime(
+      Math.max(420, Math.min(1850, 460 + speedRatio * 980 + params.windStrength * 260)),
+      now,
+      0.09
+    );
+    bikeWindGain.gain.setTargetAtTime(absSpeed > 1.8 ? aeroWindGain : 0, now, 0.09);
     rainGain.gain.setTargetAtTime(params.rainIntensity * 0.24, now, 0.12);
 
     // Naturally duck delicate ambient birds & insects as rider speed wind rises
@@ -1116,6 +1291,70 @@ export function createGameAudioEngine(): GameAudioEngine {
     }
   }
 
+  /**
+   * Synthesizes a tactile mechanical bicycle derailleur gear change:
+   * 1) Sharp brifter lever pawl click (t = 0ms)
+   * 2) Metallic chain engagement onto the rear cassette cog (t = 32ms)
+   * 3) Heavier front derailleur cage thunk + chain slap when crossing 36T <-> 52T chainrings
+   */
+  function playGearShift(direction: 'up' | 'down', isChainringShift = false) {
+    if (!ctx || !compressor || muted || paused) return;
+    if (ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+
+    // 1. Crisp shifter paddle micro-click
+    const clickOsc = ctx.createOscillator();
+    const clickGain = ctx.createGain();
+    clickOsc.type = 'triangle';
+    const clickFreq = direction === 'up' ? 3950 : 3350;
+    clickOsc.frequency.setValueAtTime(clickFreq, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(1650, now + 0.014);
+    clickGain.gain.setValueAtTime(0.0001, now);
+    clickGain.gain.exponentialRampToValueAtTime(0.14, now + 0.002);
+    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
+    clickOsc.connect(clickGain);
+    clickGain.connect(compressor);
+    clickOsc.start(now);
+    clickOsc.stop(now + 0.022);
+
+    // 2. Rear derailleur chain-drop metallic clack onto cassette cog
+    const clackStart = now + 0.032;
+    const clackOsc = ctx.createOscillator();
+    const clackFilter = ctx.createBiquadFilter();
+    const clackGain = ctx.createGain();
+    clackOsc.type = 'square';
+    clackOsc.frequency.setValueAtTime(direction === 'up' ? 1850 : 1480, clackStart);
+    clackOsc.frequency.exponentialRampToValueAtTime(direction === 'up' ? 920 : 680, clackStart + 0.038);
+    clackFilter.type = 'bandpass';
+    clackFilter.frequency.value = direction === 'up' ? 2350 : 1750;
+    clackFilter.Q.value = 2.4;
+    clackGain.gain.setValueAtTime(0.0001, clackStart);
+    clackGain.gain.exponentialRampToValueAtTime(0.16, clackStart + 0.004);
+    clackGain.gain.exponentialRampToValueAtTime(0.0001, clackStart + 0.045);
+    clackOsc.connect(clackFilter);
+    clackFilter.connect(clackGain);
+    clackGain.connect(compressor);
+    clackOsc.start(clackStart);
+    clackOsc.stop(clackStart + 0.05);
+
+    // 3. Front derailleur 36T <-> 52T chainring shift thunk & secondary chain settle
+    if (isChainringShift) {
+      const thunkStart = now + 0.058;
+      const thunkOsc = ctx.createOscillator();
+      const thunkGain = ctx.createGain();
+      thunkOsc.type = 'sine';
+      thunkOsc.frequency.setValueAtTime(direction === 'up' ? 420 : 320, thunkStart);
+      thunkOsc.frequency.exponentialRampToValueAtTime(145, thunkStart + 0.055);
+      thunkGain.gain.setValueAtTime(0.0001, thunkStart);
+      thunkGain.gain.exponentialRampToValueAtTime(0.22, thunkStart + 0.006);
+      thunkGain.gain.exponentialRampToValueAtTime(0.0001, thunkStart + 0.068);
+      thunkOsc.connect(thunkGain);
+      thunkGain.connect(compressor);
+      thunkOsc.start(thunkStart);
+      thunkOsc.stop(thunkStart + 0.075);
+    }
+  }
+
   function playCheckpointChime(isLapComplete: boolean) {
     if (!ctx || !compressor || muted || paused) return;
     const now = ctx.currentTime;
@@ -1191,11 +1430,13 @@ export function createGameAudioEngine(): GameAudioEngine {
   }
 
   return {
+    prewarm,
     unlock,
     setMuted,
     setPaused,
     setTreeAnchors,
     update,
+    playGearShift,
     playCheckpointChime,
     playWallThud,
     playThunder,

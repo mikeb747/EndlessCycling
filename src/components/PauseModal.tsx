@@ -3,24 +3,38 @@ import { Download, Settings } from 'lucide-react';
 import { BIOME_CATALOG, ROUTE_IDS } from '../game/biomes';
 import { formatExportSize, type ExportTargetId } from '../game/exporter';
 import { GRAPHICS_PRESETS } from '../game/graphics';
-import type { AdvancedGraphicsSettings, GraphicsQuality, HudSnapshot, RouteId } from '../game/types';
+import type {
+  AdvancedGraphicsSettings,
+  GraphicsQuality,
+  HudSnapshot,
+  RiderProfileSettings,
+  RouteId,
+} from '../game/types';
 import { AdvancedGraphicsPanel } from './AdvancedGraphicsPanel';
 import { PWAInstallButton } from './PWAInstallButton';
+import { RiderProfilePanel } from './RiderProfilePanel';
 
 interface PauseModalProps {
   hud: HudSnapshot;
   routeId: RouteId;
   graphicsQuality: GraphicsQuality;
   advancedGraphics: AdvancedGraphicsSettings;
+  riderProfile: RiderProfileSettings;
+  activeWorkoutName: string;
+  activeWorkoutMeta: string;
   onChangeRoute: (routeId: RouteId) => void;
+  onOpenWorkouts: () => void;
   onChangeGraphics: (quality: GraphicsQuality) => void;
   onChangeAdvancedGraphics: (patch: Partial<AdvancedGraphicsSettings>) => void;
+  onChangeRiderProfile: (patch: Partial<RiderProfileSettings>) => void;
+  onResetRiderProfile?: () => void;
   onExportGlb: (
     target: ExportTargetId
   ) => Promise<{ filename: string; byteLength: number } | null>;
   onOpenPerfAnalyzer: () => void;
   onResume: () => void;
   onRestart: () => void;
+  onEndRide: () => void;
   onBackToTitle: () => void;
 }
 
@@ -48,16 +62,24 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   routeId,
   graphicsQuality,
   advancedGraphics,
+  riderProfile,
+  activeWorkoutName,
+  activeWorkoutMeta,
   onChangeRoute,
+  onOpenWorkouts,
   onChangeGraphics,
   onChangeAdvancedGraphics,
+  onChangeRiderProfile,
+  onResetRiderProfile,
   onExportGlb,
   onOpenPerfAnalyzer,
   onResume,
   onRestart,
+  onEndRide,
   onBackToTitle,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'graphics' | 'rider'>('graphics');
   const [exportingTarget, setExportingTarget] = useState<ExportTargetId | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const activeBiome = BIOME_CATALOG[routeId];
@@ -141,7 +163,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </div>
             <div
               data-testid="pause-route-selector"
-              className="grid grid-cols-3 sm:grid-cols-6 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
+              className="grid grid-cols-3 sm:grid-cols-4 gap-1 rounded-xl bg-[#111b15] p-1 border border-[rgba(246,243,232,0.1)]"
               role="group"
               aria-label="Route and Biome"
             >
@@ -172,6 +194,39 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             <p className="mt-1.5 text-center text-[11px] text-[#9db0a2]">
               {activeBiome.subtitle}
             </p>
+          </div>
+
+          {/* Structured Workout Switcher (Mid-ride stats preserved) */}
+          <div className="mt-3 pb-2.5 border-b border-[rgba(246,243,232,0.12)]">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                WORKOUT ROAD
+              </span>
+              <span className="text-[11px] font-mono-num text-[#b7c5ba]">
+                {activeWorkoutMeta}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-[#111b15] px-3 py-2 border border-[rgba(246,243,232,0.1)]">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#f6f3e8] truncate">
+                  {activeWorkoutName}
+                </div>
+                <div className="text-[10px] text-[#9db0a2] truncate">
+                  Keeps ride distance &amp; stats · Builds new road ahead
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="pause-change-workout-button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenWorkouts();
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#e9b44c] hover:bg-[#f0c05e] text-[#16221b] text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              >
+                Change Workout
+              </button>
+            </div>
           </div>
 
           {/* Graphics Quality Preset + Square Cog for Advanced Graphics Settings */}
@@ -214,10 +269,10 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               </div>
               <button
                 type="button"
-                aria-label="Advanced Graphics Settings"
+                aria-label="Settings (Graphics & Rider Profile)"
                 aria-expanded={showAdvanced}
                 aria-controls="pause-advanced-graphics-panel"
-                title="Advanced Graphics Settings"
+                title="Settings (Graphics & Rider Profile)"
                 onClick={(e) => {
                   e.currentTarget.blur();
                   setShowAdvanced((prev) => !prev);
@@ -236,24 +291,76 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </p>
           </div>
 
-          {/* Expandable Advanced Graphics Settings (toggled via square cog button) */}
+          {/* Expandable Settings (Graphics & Rider Profile tabs toggled via cog button) */}
           {showAdvanced && (
             <div
               id="pause-advanced-graphics-panel"
               className="mt-3 pb-2.5 border-b border-[rgba(246,243,232,0.12)]"
               role="region"
-              aria-label="Advanced Graphics Settings"
+              aria-label="Settings"
             >
-              <div className="text-[11px] font-semibold tracking-wider text-[#9db0a2] mb-1.5">
-                ADVANCED GRAPHICS SETTINGS
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-[11px] font-semibold tracking-wider text-[#9db0a2]">
+                  SETTINGS
+                </span>
+                <div
+                  role="tablist"
+                  aria-label="Pause Settings Tabs"
+                  className="grid grid-cols-2 gap-1 rounded-lg bg-[#111b15] p-0.5 border border-[rgba(246,243,232,0.1)]"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="pause-settings-tab-graphics"
+                    aria-selected={settingsTab === 'graphics'}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setSettingsTab('graphics');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      settingsTab === 'graphics'
+                        ? 'bg-[#e9b44c] text-[#16221b]'
+                        : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
+                    }`}
+                  >
+                    Graphics
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="pause-settings-tab-rider"
+                    aria-selected={settingsTab === 'rider'}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setSettingsTab('rider');
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      settingsTab === 'rider'
+                        ? 'bg-[#e9b44c] text-[#16221b]'
+                        : 'text-[#c9d6cc] hover:bg-[rgba(246,243,232,0.08)]'
+                    }`}
+                  >
+                    Rider Profile
+                  </button>
+                </div>
               </div>
               <div className="rounded-xl bg-[#111b15] border border-[rgba(246,243,232,0.1)] px-3.5 py-2.5">
-                <AdvancedGraphicsPanel
-                  idPrefix="pause"
-                  advancedGraphics={advancedGraphics}
-                  onChangeAdvancedGraphics={onChangeAdvancedGraphics}
-                  compact
-                />
+                {settingsTab === 'graphics' ? (
+                  <AdvancedGraphicsPanel
+                    idPrefix="pause"
+                    advancedGraphics={advancedGraphics}
+                    onChangeAdvancedGraphics={onChangeAdvancedGraphics}
+                    compact
+                  />
+                ) : (
+                  <RiderProfilePanel
+                    idPrefix="pause-rider"
+                    riderProfile={riderProfile}
+                    onChangeRiderProfile={onChangeRiderProfile}
+                    onResetRiderProfile={onResetRiderProfile}
+                    compact
+                  />
+                )}
               </div>
             </div>
           )}
@@ -372,16 +479,29 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </button>
           </div>
           <PWAInstallButton variant="pause" />
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onBackToTitle();
-            }}
-            className="w-full py-1.5 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-xs sm:text-sm cursor-pointer transition-colors"
-          >
-            Return to Title
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="pause-end-ride-button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onEndRide();
+              }}
+              className="w-full py-1.5 rounded-xl bg-[rgba(145,48,42,0.28)] hover:bg-[rgba(145,48,42,0.45)] text-[#f7c8c0] font-semibold text-xs sm:text-sm border border-[rgba(240,122,106,0.32)] cursor-pointer transition-colors"
+            >
+              End Ride
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onBackToTitle();
+              }}
+              className="w-full py-1.5 rounded-xl bg-transparent hover:bg-[rgba(246,243,232,0.08)] text-[#c3d0c6] font-medium text-xs sm:text-sm cursor-pointer transition-colors"
+            >
+              Return to Title
+            </button>
+          </div>
         </div>
       </div>
     </div>

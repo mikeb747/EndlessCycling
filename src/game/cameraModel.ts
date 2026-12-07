@@ -283,3 +283,187 @@ export function computeOrbitCameraPose(
     lookZ,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Free-Fly World Camera (Key '3'): fly freely anywhere around the 3D world
+// ---------------------------------------------------------------------------
+
+export interface FreeCamState {
+  x: number;
+  y: number;
+  z: number;
+  /** World azimuth in radians (0 = +Z, +PI/2 = +X) */
+  yaw: number;
+  /** Vertical look pitch in radians (-1.42 .. +1.42) */
+  pitch: number;
+  targetYaw: number;
+  targetPitch: number;
+  /** Base flight speed in meters per second */
+  speed: number;
+}
+
+export interface FreeCamMoveInput {
+  /** +1 = forward (W / Up), -1 = backward (S / Down) */
+  forward: number;
+  /** +1 = strafe right (D / Right), -1 = strafe left (A / Left) */
+  right: number;
+  /** +1 = ascend (Space / E), -1 = descend (Q / C / Ctrl) */
+  up: number;
+  /** True while Shift is held for fast scenic cruise */
+  boost: boolean;
+}
+
+export const FREE_CAM_MIN_SPEED = 4;
+export const FREE_CAM_MAX_SPEED = 140;
+export const FREE_CAM_DEFAULT_SPEED = 24;
+export const FREE_CAM_MAX_PITCH = 1.42;
+
+/**
+ * Initializes Free Cam seamlessly from the current rendered world camera position & look vector.
+ */
+export function createFreeCamStateFromPose(
+  posX: number,
+  posY: number,
+  posZ: number,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  speed = FREE_CAM_DEFAULT_SPEED
+): FreeCamState {
+  const len = Math.hypot(dirX, dirY, dirZ) || 1;
+  const nx = dirX / len;
+  const ny = clamp(dirY / len, -0.985, 0.985);
+  const nz = dirZ / len;
+  const yaw = Math.atan2(nx, nz);
+  const pitch = clamp(Math.asin(ny), -FREE_CAM_MAX_PITCH, FREE_CAM_MAX_PITCH);
+
+  return {
+    x: posX,
+    y: posY,
+    z: posZ,
+    yaw,
+    pitch,
+    targetYaw: yaw,
+    targetPitch: pitch,
+    speed: clamp(speed, FREE_CAM_MIN_SPEED, FREE_CAM_MAX_SPEED),
+  };
+}
+
+/**
+ * Applies pointer drag deltas (CSS pixels) to smoothly look around in Free Cam.
+ */
+export function applyFreeCamPointerDrag(
+  state: FreeCamState,
+  deltaX: number,
+  deltaY: number
+): FreeCamState {
+  const yawSens = 0.0045;
+  const pitchSens = 0.0042;
+  return {
+    ...state,
+    targetYaw: state.targetYaw - deltaX * yawSens,
+    targetPitch: clamp(
+      state.targetPitch - deltaY * pitchSens,
+      -FREE_CAM_MAX_PITCH,
+      FREE_CAM_MAX_PITCH
+    ),
+  };
+}
+
+/**
+ * Adjusts Free Cam flight speed via mouse scroll wheel (scroll up = faster, scroll down = slower).
+ */
+export function applyFreeCamWheelSpeed(
+  state: FreeCamState,
+  deltaY: number
+): FreeCamState {
+  const step = Math.sign(deltaY) * Math.min(1, Math.abs(deltaY) / 100);
+  const factor = Math.pow(0.86, step);
+  return {
+    ...state,
+    speed: clamp(state.speed * factor, FREE_CAM_MIN_SPEED, FREE_CAM_MAX_SPEED),
+  };
+}
+
+/**
+ * Steps Free Cam smoothly through the 3D world with terrain-floor protection.
+ */
+export function stepFreeCamState(
+  state: FreeCamState,
+  move: FreeCamMoveInput,
+  dt: number,
+  groundHeightAt?: (x: number, z: number) => number
+): FreeCamState {
+  const safeDt = Math.max(0, Math.min(0.1, dt));
+  const lookK = 1 - Math.exp(-18 * safeDt);
+  const yaw = state.yaw + (state.targetYaw - state.yaw) * lookK;
+  const pitch = state.pitch + (state.targetPitch - state.pitch) * lookK;
+
+  const cosPitch = Math.cos(pitch);
+  const sinPitch = Math.sin(pitch);
+  const sinYaw = Math.sin(yaw);
+  const cosYaw = Math.cos(yaw);
+
+  // Full 3D look forward vector
+  const fwdX = sinYaw * cosPitch;
+  const fwdY = sinPitch;
+  const fwdZ = cosYaw * cosPitch;
+
+  // Screen-right horizontal vector in Three.js RH coordinates: forwardXZ × +Y = (-cosYaw, 0, sinYaw)
+  const rightX = -cosYaw;
+  const rightZ = sinYaw;
+
+  let vx = fwdX * move.forward + rightX * move.right;
+  let vy = fwdY * move.forward + move.up;
+  let vz = fwdZ * move.forward + rightZ * move.right;
+
+  const mag = Math.hypot(vx, vy, vz);
+  if (mag > 1) {
+    vx /= mag;
+    vy /= mag;
+    vz /= mag;
+  }
+
+  const effectiveSpeed = state.speed * (move.boost ? 2.25 : 1.0);
+  const nextX = state.x + vx * effectiveSpeed * safeDt;
+  const nextZ = state.z + vz * effectiveSpeed * safeDt;
+  let nextY = state.y + vy * effectiveSpeed * safeDt;
+
+  if (groundHeightAt) {
+    const floor = groundHeightAt(nextX, nextZ) + 0.55;
+    if (Number.isFinite(floor) && nextY < floor) {
+      nextY = floor;
+    }
+  }
+  nextY = Math.min(nextY, 480);
+
+  return {
+    ...state,
+    x: nextX,
+    y: nextY,
+    z: nextZ,
+    yaw,
+    pitch,
+  };
+}
+
+/**
+ * Computes Three.js world position & look-at target for Free Cam.
+ */
+export function computeFreeCamPose(state: FreeCamState): CameraPose {
+  const cosPitch = Math.cos(state.pitch);
+  const sinPitch = Math.sin(state.pitch);
+  const sinYaw = Math.sin(state.yaw);
+  const cosYaw = Math.cos(state.yaw);
+
+  const lookDist = 20;
+  return {
+    posX: state.x,
+    posY: state.y,
+    posZ: state.z,
+    lookX: state.x + sinYaw * cosPitch * lookDist,
+    lookY: state.y + sinPitch * lookDist,
+    lookZ: state.z + cosYaw * cosPitch * lookDist,
+  };
+}
+

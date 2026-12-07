@@ -94,53 +94,83 @@ test('stone walls contain the cyclist cleanly without tunneling out of the lane'
   );
 });
 
-test('idle cyclist survives safely with zero input', () => {
+test('idle cyclist survives safely with zero input and defaults to virtual gear 12', () => {
   const track = createTrackData();
   let state = createInitialVehicleState(track);
+  let lastCmd = state.trainerCommand;
   for (let i = 0; i < 120; i++) {
-    state = stepVehicle(
+    const res = stepVehicle(
       state,
       { throttle: 0, brake: 0, steer: 0, handbrake: false },
       track,
       'clear',
       1 / 30
-    ).state;
+    );
+    state = res.state;
+    lastCmd = res.trainerCommand;
   }
   assert.equal(state.speed, 0);
   assert.equal(state.onRoad, true);
-  assert.equal(state.gear, '1');
+  assert.equal(state.gear, '12');
+  assert.equal(state.virtualGear, 12);
+  assert.equal(state.gearRatio, 2.4);
   assert.equal(state.cadenceRpm, 0);
+  assert.equal(lastCmd.virtualGear, 12);
+  assert.equal(lastCmd.crr, 0.004);
+  assert.equal(lastCmd.cda, 0.51);
 });
 
-test('22 forward gears progress monotonically across cycling speed range and weather grip scales properly', () => {
-  assert.equal(TOTAL_FORWARD_GEARS, 22);
+test('24 virtual gears scale cadence, top speed, and FTMS command output cleanly across speed & weather', () => {
+  assert.equal(TOTAL_FORWARD_GEARS, 24);
   assert.ok(getWeatherGripMultiplier('storm') < getWeatherGripMultiplier('rain'));
   assert.ok(getWeatherGripMultiplier('rain') < getWeatherGripMultiplier('clear'));
 
-  assert.equal(computeGearAndRpm(0, false).gear, '1');
+  assert.equal(computeGearAndRpm(0, false).gear, '12');
   assert.equal(computeGearAndRpm(0, false).cadenceRpm, 0);
 
-  const seenGears = new Set<number>();
-  let prevGear = 1;
-  for (let spd = 0.2; spd <= 19.6; spd += 0.2) {
-    const res = computeGearAndRpm(spd, true);
-    const g = Number(res.gear);
-    assert.ok(g >= 1 && g <= 22, `gear ${g} must be in 1..22`);
-    assert.ok(g >= prevGear, `gears must progress monotonically: ${prevGear} -> ${g}`);
-    assert.ok(res.cadenceRpm >= 20 && res.cadenceRpm <= 115, `cadence ${res.cadenceRpm} out of range`);
-    seenGears.add(g);
-    prevGear = g;
-  }
-  assert.equal(seenGears.size, 22, `all 22 forward gears should be reachable, saw ${seenGears.size}`);
+  // At a constant 10 m/s road speed, shifting up from Gear 8 to Gear 20 monotonically reduces cadence
+  const g8 = computeGearAndRpm(10, true, 8);
+  const g12 = computeGearAndRpm(10, true, 12);
+  const g20 = computeGearAndRpm(10, true, 20);
+  assert.equal(g8.gear, '8');
+  assert.equal(g12.gear, '12');
+  assert.equal(g20.gear, '20');
+  assert.ok(
+    g8.cadenceRpm > g12.cadenceRpm && g12.cadenceRpm > g20.cadenceRpm,
+    `expected cadence to drop as gear increases at 10 m/s: ${g8.cadenceRpm} > ${g12.cadenceRpm} > ${g20.cadenceRpm}`
+  );
 
-  // Cadence scales dynamically with speed: low-speed start < cruise < high-speed sprint
-  const slow = computeGearAndRpm(1.5, true).cadenceRpm;
-  const cruise = computeGearAndRpm(9.0, true).cadenceRpm;
-  const sprint = computeGearAndRpm(18.5, true).cadenceRpm;
-  assert.ok(slow < cruise && cruise < sprint, `expected cadence to rise with speed: ${slow} < ${cruise} < ${sprint}`);
-
-  // Coasting sets cadence to 0 while retaining current speed-matched gear
-  const coast = computeGearAndRpm(10, false);
+  // Coasting sets cadence to 0 while preserving selected virtual gear
+  const coast = computeGearAndRpm(10, false, 16);
   assert.equal(coast.cadenceRpm, 0);
-  assert.ok(Number(coast.gear) > 1);
+  assert.equal(coast.gear, '16');
+
+  // High gear reaches higher flat top speed than low gear in speed-only mode
+  const track = createTrackData('dales');
+  let lowState = createInitialVehicleState(track);
+  let highState = createInitialVehicleState(track);
+  for (let i = 0; i < 150; i++) {
+    lowState = stepVehicle(
+      lowState,
+      { throttle: 1, brake: 0, steer: 0, handbrake: false },
+      track,
+      'clear',
+      1 / 30,
+      0,
+      { virtualGear: 4 }
+    ).state;
+    highState = stepVehicle(
+      highState,
+      { throttle: 1, brake: 0, steer: 0, handbrake: false },
+      track,
+      'clear',
+      1 / 30,
+      0,
+      { virtualGear: 20 }
+    ).state;
+  }
+  assert.ok(
+    highState.speed > lowState.speed + 4.0,
+    `high virtual gear (${highState.speed.toFixed(1)} m/s) should outrun low gear (${lowState.speed.toFixed(1)} m/s) on flats`
+  );
 });

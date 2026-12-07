@@ -13,14 +13,25 @@ import { computeAtmosphere } from './atmosphere';
 import { computeDistanceFogParams } from './distanceFog';
 import { generateSheepPlacements, getCoastalLighthousePlacement } from './ambientLife';
 
-test('all 6 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
-  assert.deepEqual(ROUTE_IDS, ['dales', 'coastal', 'highland', 'autumn', 'procedural', 'downtown']);
+test('all 8 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
+  assert.deepEqual(ROUTE_IDS, [
+    'dales',
+    'coastal',
+    'highland',
+    'autumn',
+    'procedural',
+    'downtown',
+    'winter',
+    'test',
+  ]);
   assert.equal(DEFAULT_ROUTE_ID, 'dales');
   assert.equal(isRouteId('coastal'), true);
   assert.equal(isRouteId('highland'), true);
   assert.equal(isRouteId('autumn'), true);
   assert.equal(isRouteId('procedural'), true);
   assert.equal(isRouteId('downtown'), true);
+  assert.equal(isRouteId('winter'), true);
+  assert.equal(isRouteId('test'), true);
   assert.equal(isRouteId('desert'), false);
 
   const peaks: Record<string, number> = {};
@@ -77,6 +88,16 @@ test('coastal biome drops toward sea level on ocean flank and highland biome has
   const mountainPeakY = highland.baseValleyHeightAt(420, -280);
   assert.ok(lochBedY < 0.9, `highland loch basin (${lochBedY}) should sit below loch water level`);
   assert.ok(mountainPeakY > 40, `highland outer mountains (${mountainPeakY}) should tower high`);
+
+  const winter = createTrackData('winter');
+  assert.equal(BIOME_CATALOG.winter.waterBody?.kind, 'frozen_lake');
+  const frozenLakeBedY = winter.baseValleyHeightAt(132, -28);
+  const alpinePeakY = winter.baseValleyHeightAt(420, -280);
+  assert.ok(
+    frozenLakeBedY < 0.9,
+    `winter frozen lake basin (${frozenLakeBedY}) should sit below ice surface level`
+  );
+  assert.ok(alpinePeakY > 36, `winter alpine rim (${alpinePeakY}) should rise steeply`);
 });
 
 test('mountain ring sinks below sea on coastal western ocean so trees never float in sky', () => {
