@@ -305,3 +305,217 @@ export function computeBankReflectionMix(
   return clamp01(base * ART_TECHNIQUES.bankReflection * (0.45 + 0.55 * clamp01(fresnel)));
 }
 
+/**
+ * Coastal landmarks (Keiss Castle + Duncansby Stacks pass): weathered
+ * Caithness flagstone — horizontal strata bands of dark brown, grey-brown,
+ * olive and rust, green grass caps, and grey-brown castle stone with moss.
+ * No brick/block texture anywhere: colour is flat-shaded vertex facets.
+ */
+export const COASTAL_LANDMARK_STYLE = {
+  /** Strata band colours, cycled by height (dark -> rust -> olive -> grey). */
+  strata: ['#4a3b2e', '#6e5138', '#7d6a4a', '#5c5a3e', '#8a5a3c', '#66584a'],
+  /** Dark wet rock at/below the waterline. */
+  wetBand: '#2e2a26',
+  /** Grass cap on stack tops/shelves and the castle promontory. */
+  grassCap: '#5f9c3e',
+  grassCapLight: '#83b84e',
+  /** Weathered castle stone variation (grey-brown, never brick red). */
+  castleStone: ['#7b7264', '#8a8071', '#6d6455', '#948a78'],
+  castleMoss: '#5d7a3c',
+  castleInterior: '#23211e',
+  /** Height of one sedimentary strata band, metres. */
+  strataBandHeight: 2.4,
+  /** Foam ring opacity (subtle, irregular — not a white disc). */
+  foamOpacity: 0.42,
+} as const;
+
+export type SeaStackVariant = 'spire' | 'broad' | 'shard';
+
+/**
+ * Radius profile (fraction of base radius) up a sea stack. Deliberately
+ * not a cone: broad base, a ledge/shoulder part-way up, then taper.
+ * 'spire' = tall pointed Duncansby stack, 'broad' = blunt shouldered
+ * stack, 'shard' = leaning splinter.
+ */
+const SEA_STACK_PROFILES: Record<SeaStackVariant, Array<[number, number]>> = {
+  spire: [
+    [0, 1], [0.16, 0.94], [0.36, 0.79], [0.5, 0.84], [0.66, 0.6],
+    [0.82, 0.36], [0.94, 0.17], [1, 0.04],
+  ],
+  broad: [
+    [0, 1], [0.2, 0.97], [0.4, 0.88], [0.56, 0.92], [0.72, 0.74],
+    [0.88, 0.54], [1, 0.36],
+  ],
+  shard: [
+    [0, 1], [0.24, 0.81], [0.44, 0.86], [0.63, 0.56], [0.81, 0.39],
+    [1, 0.07],
+  ],
+};
+
+export function seaStackProfile(t: number, variant: SeaStackVariant): number {
+  const pts = SEA_STACK_PROFILES[variant];
+  const x = clamp01(t);
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1];
+      const [x1, y1] = pts[i];
+      const f = smoothstep01((x - x0) / Math.max(1e-6, x1 - x0));
+      return y0 + (y1 - y0) * f;
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+
+/**
+ * Which strata band a height falls in. Deterministic in height + seed so
+ * bands line up horizontally across a stack (and cliff) like real
+ * sedimentary layers, with the seed shifting the sequence per landmark.
+ */
+export function coastalStrataBandIndex(heightM: number, seed: number): number {
+  const band = Math.floor(heightM / COASTAL_LANDMARK_STYLE.strataBandHeight + seed);
+  const n = COASTAL_LANDMARK_STYLE.strata.length;
+  return ((band % n) + n) % n;
+}
+
+export function coastalStrataColour(heightM: number, seed: number): string {
+  return COASTAL_LANDMARK_STYLE.strata[coastalStrataBandIndex(heightM, seed)];
+}
+
+/**
+ * Cliff faces (cliff-face pass): Malham Cove-style limestone for the
+ * Dales — pale grey blocky beds, vertical joints, benches with grass,
+ * scree at the base — with red-brown strata on Coastal and warm crag
+ * rock on Highland. Bedding is irregular: band thickness and contrast
+ * vary per band (hash of band index), never metronome stripes.
+ */
+export interface CliffPalette {
+  /** Main face tones, cycled by bedding band. */
+  beds: string[];
+  /** Dark vertical joint / crack colour. */
+  joint: string;
+  /** Weathering stain tint. */
+  stain: string;
+  /** Scree / talus at the cliff foot. */
+  scree: string;
+  /** Grass on ledges, benches and the top lip. */
+  ledgeGrass: string;
+  ledgeGrassLight: string;
+  /** Wet band at coastal waterline (unused inland). */
+  wet: string;
+}
+
+export const CLIFF_PALETTES: Record<string, CliffPalette> = {
+  dales: {
+    beds: ['#b8b4a8', '#a9a79c', '#c2beb2', '#9d9c92', '#b0aa9c', '#a3a094'],
+    joint: '#5c5a52', stain: '#8a7f6a', scree: '#a49c8c',
+    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#4c4a44',
+  },
+  coastal: {
+    beds: ['#7a5a40', '#8a6547', '#6b4e38', '#94704e', '#75543c', '#83603f'],
+    joint: '#453325', stain: '#5d4630', scree: '#8d7a63',
+    ledgeGrass: '#5f9c3e', ledgeGrassLight: '#83b84e', wet: '#33291f',
+  },
+  highland: {
+    beds: ['#8a7a64', '#7a6a56', '#96856c', '#6f6050', '#857257', '#7d6c58'],
+    joint: '#4c4234', stain: '#6a5a44', scree: '#93836c',
+    ledgeGrass: '#57963e', ledgeGrassLight: '#7fb84a', wet: '#40382c',
+  },
+  autumn: {
+    beds: ['#8f7c62', '#7e6c54', '#9c8a6c', '#75634e', '#8a7558', '#7d6a52'],
+    joint: '#4e4232', stain: '#6d5a40', scree: '#97856a',
+    ledgeGrass: '#7d9440', ledgeGrassLight: '#a3b84e', wet: '#42382a',
+  },
+  procedural: {
+    beds: ['#b0aa9c', '#a29e92', '#bab4a6', '#989488', '#a8a294', '#9c988c'],
+    joint: '#58564e', stain: '#867c68', scree: '#a09888',
+    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#4a4842',
+  },
+  winter: {
+    beds: ['#9aa0a4', '#8b9296', '#a6abae', '#828a8e', '#949a9c', '#8a9092'],
+    joint: '#4e5458', stain: '#6d7478', scree: '#a8adb0',
+    ledgeGrass: '#dfe6ea', ledgeGrassLight: '#f2f6f8', wet: '#3c4246',
+  },
+  downtown: {
+    beds: ['#a8a294', '#989488', '#b2ac9e', '#8f8b80', '#a29c8e', '#969184'],
+    joint: '#55534c', stain: '#7d7462', scree: '#9c9484',
+    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#48463f',
+  },
+};
+
+export function cliffPaletteFor(routeId: string): CliffPalette {
+  const key = routeId === 'highland_night' ? 'highland' : routeId;
+  return CLIFF_PALETTES[key] ?? CLIFF_PALETTES.dales;
+}
+
+export const CLIFF_TUNING = {
+  /** Mean bedding band thickness, metres (actual varies 0.55x–1.7x). */
+  bedThicknessM: 3.1,
+  /** How strongly vertical joints darken the face (0..1). */
+  jointStrength: 0.55,
+  /** Grass takeover on benches/ledges (0..1). */
+  ledgeGrassStrength: 0.85,
+  /** Scree blend strength at the cliff foot (0..1). */
+  screeStrength: 0.8,
+  /** Buttress dressing counts by quality (merged, one draw call). */
+  buttressCount: { high: 240, medium: 150, low: 70 },
+  /** Minimum distance from road centreline for dressing, metres. */
+  roadClearanceM: 15,
+} as const;
+
+function cliffHash(n: number): number {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+/**
+ * Irregular bedding: cumulative band boundaries with per-band thickness
+ * 0.55x–1.7x the mean, so beds are never evenly spaced stripes.
+ * Returns band index and fraction through the band for a height.
+ */
+export function cliffBedAt(heightM: number): { band: number; frac: number; thickness: number } {
+  const mean = CLIFF_TUNING.bedThicknessM;
+  let band = Math.floor(heightM / mean);
+  let start = 0;
+  const boundary = (b: number): number => {
+    let y = 0;
+    if (b >= 0) {
+      for (let i = 0; i < b; i++) y += mean * (0.55 + cliffHash(i) * 1.15);
+    } else {
+      for (let i = -1; i >= b; i--) y -= mean * (0.55 + cliffHash(i) * 1.15);
+    }
+    return y;
+  };
+  start = boundary(band);
+  let thickness = mean * (0.55 + cliffHash(band) * 1.15);
+  while (heightM < start) {
+    band -= 1;
+    thickness = mean * (0.55 + cliffHash(band) * 1.15);
+    start -= thickness;
+  }
+  while (heightM >= start + thickness) {
+    start += thickness;
+    band += 1;
+    thickness = mean * (0.55 + cliffHash(band) * 1.15);
+  }
+  return { band, frac: (heightM - start) / thickness, thickness };
+}
+
+export function cliffBedColour(routeId: string, heightM: number, seed = 0): string {
+  const pal = cliffPaletteFor(routeId);
+  const { band } = cliffBedAt(heightM + seed * 7.3);
+  const n = pal.beds.length;
+  return pal.beds[((band % n) + n) % n];
+}
+
+/**
+ * How much of a face reads as grass-covered bench/ledge vs bare rock,
+ * from surface normal Y (1 = flat) and patch noise 0..1. Flat benches
+ * grass over; sheer faces stay rock; gully noise lets grass streak down.
+ */
+export function cliffLedgeGrassWeight(normalY: number, patchNoise: number): number {
+  const bench = smoothstep01((normalY - 0.45) / 0.4);
+  const gully = smoothstep01((patchNoise - 0.62) / 0.3) * smoothstep01((normalY - 0.15) / 0.35);
+  return clamp01(Math.max(bench, gully * 0.8)) * CLIFF_TUNING.ledgeGrassStrength;
+}
+
+

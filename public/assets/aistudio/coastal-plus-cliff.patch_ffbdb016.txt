@@ -1,0 +1,1687 @@
+From 96fd7a0ea228b2886fbeef8eb90dec0e6931bf45 Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sat, 26 Dec 2026 19:44:41 +0000
+Subject: [PATCH 1/2] Coastal landmarks pass: Keiss Castle ruin and Duncansby
+ strata sea stacks
+
+---
+ src/game/coastalLandmarks.test.ts |  30 ++
+ src/game/coastalLandmarks.ts      | 742 +++++++++++++++++++++---------
+ src/game/flora.ts                 |  18 +-
+ src/game/storybookStyle.test.ts   |  36 ++
+ src/game/storybookStyle.ts        |  76 +++
+ 5 files changed, 680 insertions(+), 222 deletions(-)
+
+diff --git a/src/game/coastalLandmarks.test.ts b/src/game/coastalLandmarks.test.ts
+index d7a3b46..4fba7ca 100644
+--- a/src/game/coastalLandmarks.test.ts
++++ b/src/game/coastalLandmarks.test.ts
+@@ -139,3 +139,33 @@ test('createCoastalLandmarksSystem builds all 3 named landmark groups, animates,
+   emptySys.dispose();
+   textures.dispose();
+ });
++
++test('castle and sea stacks use vertex-colour facets, no brick texture, merged meshes', () => {
++  const coastal = createTrackData('coastal');
++  const textures = createMockTextureSet();
++  const graphics = getGraphicsConfig('high');
++  const sys = createCoastalLandmarksSystem(coastal, textures, graphics);
++
++  for (const name of ['DuncansbySeaStacks', 'KeissCastleRuin']) {
++    const root = sys.group.getObjectByName(name);
++    assert.ok(root, `missing ${name}`);
++    let meshes = 0;
++    root.traverse((obj) => {
++      const mesh = obj as THREE.Mesh;
++      if (!mesh.isMesh) return;
++      meshes++;
++      const mat = mesh.material as THREE.MeshStandardMaterial;
++      if (mat.isMeshStandardMaterial) {
++        assert.equal(mat.map, null, `${name} must not use the brick/stone texture`);
++        assert.equal(mat.vertexColors, true, `${name} colour comes from vertices`);
++      }
++      assert.ok(
++        mesh.geometry.attributes.color,
++        `${name} geometry carries vertex colours`
++      );
++    });
++    assert.ok(meshes <= 14, `${name} stays merged (got ${meshes} meshes)`);
++  }
++  sys.dispose();
++  textures.dispose();
++});
+diff --git a/src/game/coastalLandmarks.ts b/src/game/coastalLandmarks.ts
+index 8f037a8..f5d3784 100644
+--- a/src/game/coastalLandmarks.ts
++++ b/src/game/coastalLandmarks.ts
+@@ -2,6 +2,12 @@ import * as THREE from 'three';
+ import { hash2D, type TrackData } from './track';
+ import type { ProceduralTextureSet } from './textures';
+ import type { GraphicsConfig } from './types';
++import {
++  COASTAL_LANDMARK_STYLE,
++  coastalStrataColour,
++  seaStackProfile,
++  type SeaStackVariant,
++} from './storybookStyle';
+ 
+ export interface CoastalLandmarkSite {
+   id: 'duncansby-stacks' | 'john-ogroats-village' | 'keiss-castle';
+@@ -73,84 +79,451 @@ export function getCoastalLandmarkPlacements(track: TrackData): CoastalLandmarkS
+   ];
+ }
+ 
++/** Deterministic 0..1 hash for facet jitter (stable across reloads). */
++function landmarkHash(a: number, b: number, seed: number): number {
++  const n = Math.sin(a * 127.1 + b * 311.7 + seed * 74.7) * 43758.5453;
++  return n - Math.floor(n);
++}
++
++interface FacetBuilder {
++  positions: number[];
++  colors: number[];
++  tri: (a: number[], b: number[], c: number[], col: THREE.Color) => void;
++  quad: (a: number[], b: number[], c: number[], d: number[], col: THREE.Color) => void;
++  /** Same quad with outward winding for ring/box walls built CCW from above. */
++  quadOut: (a: number[], b: number[], c: number[], d: number[], col: THREE.Color) => void;
++  triOut: (a: number[], b: number[], c: number[], col: THREE.Color) => void;
++  build: () => THREE.BufferGeometry;
++}
++
++/** Accumulates flat-shaded, per-face-coloured triangles into one geometry. */
++function createFacetBuilder(): FacetBuilder {
++  const positions: number[] = [];
++  const colors: number[] = [];
++  const tri = (a: number[], b: number[], c: number[], col: THREE.Color) => {
++    positions.push(...a, ...b, ...c);
++    for (let i = 0; i < 3; i++) colors.push(col.r, col.g, col.b);
++  };
++  return {
++    positions,
++    colors,
++    tri,
++    quad: (a, b, c, d, col) => {
++      tri(a, b, c, col);
++      tri(a, c, d, col);
++    },
++    quadOut: (a, b, c, d, col) => {
++      tri(a, c, b, col);
++      tri(a, d, c, col);
++    },
++    triOut: (a, b, c, col) => tri(a, c, b, col),
++    build: () => {
++      const geo = new THREE.BufferGeometry();
++      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
++      geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
++      geo.computeVertexNormals(); // non-indexed => true flat facets
++      return geo;
++    },
++  };
++}
++
++const _col = new THREE.Color();
++const _col2 = new THREE.Color();
++
++/**
++ * Strata colour for a rock face at a given height above water: horizontal
++ * sedimentary bands, dark wet band at the waterline, per-facet jitter.
++ */
++function strataFaceColour(
++  heightAboveWater: number,
++  seed: number,
++  facetKey: number,
++  out: THREE.Color
++): THREE.Color {
++  if (heightAboveWater < 1.1) {
++    out.set(COASTAL_LANDMARK_STYLE.wetBand);
++  } else {
++    out.set(coastalStrataColour(heightAboveWater, seed));
++    // Blend the first dry band up out of the wet zone.
++    if (heightAboveWater < 2.6) {
++      _col2.set(COASTAL_LANDMARK_STYLE.wetBand);
++      out.lerp(_col2, 1 - (heightAboveWater - 1.1) / 1.5);
++    }
++  }
++  const jitter = 0.86 + landmarkHash(facetKey, seed * 3.1, seed) * 0.28;
++  out.multiplyScalar(jitter);
++  return out;
++}
++
+ /**
+- * Builds a horizontally stratified Caithness sandstone spire/stack with stepped rock ledges
+- * and golden-ochre to dark tidal-rock vertex colors (inspired by Duncansby Sea Stacks).
++ * Irregular faceted sea stack (Duncansby): stacked jittered rings following
++ * a ledged profile — not a cone. Horizontal strata vertex colours, green
++ * cap/shelves, dark wet waterline band. Local origin at waterline.
+  */
+-function buildStratifiedSeaStackGeometry(
++function buildSeaStackGeometry(
+   baseRadius: number,
+   height: number,
+   seed: number,
+-  radialSegs = 12,
+-  heightSegs = 16
++  variant: SeaStackVariant,
++  radialSegs = 11,
++  levels = 22
+ ): THREE.BufferGeometry {
+-  const geo = new THREE.CylinderGeometry(
+-    baseRadius * 0.14,
+-    baseRadius,
+-    height,
+-    radialSegs,
+-    heightSegs,
+-    false
+-  );
+-  geo.translate(0, height * 0.5, 0);
+-
+-  const pos = geo.attributes.position as THREE.BufferAttribute;
+-  const colors = new Float32Array(pos.count * 3);
+-  const cBottom = new THREE.Color(0x3a3733); // Wet dark tidal sandstone
+-  const cMidWarm = new THREE.Color(0xb6814c); // Sunlit Caithness golden ochre
+-  const cMidBand = new THREE.Color(0x88613f); // Layered sedimentary strata band
+-  const cTop = new THREE.Color(0xc59a62); // Weathered sunlit pinnacle
+-  const tmp = new THREE.Color();
+-
+-  for (let i = 0; i < pos.count; i++) {
+-    const vx = pos.getX(i);
+-    const vy = pos.getY(i);
+-    const vz = pos.getZ(i);
+-    const hNorm = Math.max(0, Math.min(1, vy / Math.max(1, height)));
+-    const ang = Math.atan2(vz, vx);
+-
+-    // Taper more aggressively into a dramatic needle silhouette like Duncansby Stacks
+-    const spireProfile = Math.pow(1 - hNorm * 0.86, 1.38);
+-    // Horizontal sedimentary strata ledges & stepped shelves
+-    const strataStep =
+-      Math.sin(hNorm * Math.PI * 15 + seed) * 0.085 +
+-      Math.cos(hNorm * Math.PI * 29 + seed * 1.7) * 0.045;
+-    // Angular rocky facets
+-    const angularFacet =
+-      1.0 +
+-      Math.sin(ang * 3 + seed) * 0.18 +
+-      Math.cos(ang * 5 - seed * 0.7) * 0.12 +
+-      Math.sin(ang * 7 + hNorm * 6.0) * 0.06;
+-
+-    const currentRadius = Math.hypot(vx, vz);
+-    const expectedLinearR = baseRadius * (1 - hNorm * 0.86);
+-    const ratio = expectedLinearR > 1e-4 ? currentRadius / expectedLinearR : 0;
+-    const targetR = baseRadius * spireProfile * (1 + strataStep) * angularFacet * ratio;
+-
+-    if (currentRadius > 1e-4) {
+-      const scale = targetR / currentRadius;
+-      pos.setX(i, vx * scale);
+-      pos.setZ(i, vz * scale);
++  const fb = createFacetBuilder();
++  const submerged = 5;
++  const totalH = height + submerged;
++  const leanX = variant === 'shard' ? baseRadius * 0.34 : baseRadius * 0.1;
++  const leanZ = variant === 'broad' ? baseRadius * 0.12 : -baseRadius * 0.06;
++
++  // Ring vertices: [level][segment] -> [x,y,z]
++  const rings: number[][][] = [];
++  for (let l = 0; l <= levels; l++) {
++    const t = l / levels;
++    const y = -submerged + t * totalH;
++    const profile = seaStackProfile(t, variant);
++    const ring: number[][] = [];
++    for (let seg = 0; seg < radialSegs; seg++) {
++      const ang = (seg / radialSegs) * Math.PI * 2;
++      // Angular lobes + per-vertex jitter: craggy, never a smooth cone.
++      const lobe =
++        1 +
++        Math.sin(ang * 3 + seed) * 0.16 +
++        Math.cos(ang * 5 - seed * 0.7) * 0.1 +
++        (landmarkHash(seg, l, seed) - 0.5) * 0.17;
++      const r = Math.max(0.12, baseRadius * profile * lobe);
++      const cx = leanX * t * t;
++      const cz = leanZ * t * t;
++      ring.push([cx + Math.cos(ang) * r, y, cz + Math.sin(ang) * r * 0.86]);
+     }
++    rings.push(ring);
++  }
+ 
+-    // Horizontal strata color banding
+-    if (hNorm < 0.18) {
+-      tmp.copy(cBottom).lerp(cMidBand, hNorm / 0.18);
+-    } else {
+-      const band = 0.5 + 0.5 * Math.sin(hNorm * Math.PI * 18 + seed * 2.1);
+-      tmp.copy(cMidBand).lerp(cMidWarm, band);
+-      if (hNorm > 0.65) {
+-        tmp.lerp(cTop, (hNorm - 0.65) / 0.35 * 0.55);
++  for (let l = 0; l < levels; l++) {
++    const tMid = (l + 0.5) / levels;
++    const yMid = -submerged + tMid * totalH;
++    for (let seg = 0; seg < radialSegs; seg++) {
++      const next = (seg + 1) % radialSegs;
++      const a = rings[l][seg];
++      const b = rings[l][next];
++      const c = rings[l + 1][next];
++      const d = rings[l + 1][seg];
++      strataFaceColour(yMid, seed, l * 31 + seg, _col);
++      // Green shelves/cap: upward-leaning faces near the top and on the
++      // profile ledge, like grass holding on the real stacks.
++      const ledge =
++        seaStackProfile(Math.min(1, tMid + 0.06), variant) >
++        seaStackProfile(tMid, variant) + 0.015;
++      const capAmount =
++        tMid > 0.86 ? (tMid - 0.86) / 0.14 : ledge && tMid > 0.35 ? 0.55 : 0;
++      if (capAmount > 0) {
++        _col2.set(
++          landmarkHash(seg, l, seed + 9) > 0.5
++            ? COASTAL_LANDMARK_STYLE.grassCap
++            : COASTAL_LANDMARK_STYLE.grassCapLight
++        );
++        _col.lerp(_col2, Math.min(1, capAmount) * 0.9);
+       }
++      fb.quadOut(a, b, c, d, _col);
+     }
+-    colors[i * 3] = tmp.r;
+-    colors[i * 3 + 1] = tmp.g;
+-    colors[i * 3 + 2] = tmp.b;
+   }
+ 
+-  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+-  geo.computeVertexNormals();
+-  return geo;
++  // Grassy top cap fan.
++  const topRing = rings[levels];
++  const topY = height;
++  const centre = [leanX, topY + baseRadius * 0.1, leanZ];
++  for (let seg = 0; seg < radialSegs; seg++) {
++    const next = (seg + 1) % radialSegs;
++    _col.set(
++      landmarkHash(seg, 99, seed) > 0.45
++        ? COASTAL_LANDMARK_STYLE.grassCap
++        : COASTAL_LANDMARK_STYLE.grassCapLight
++    );
++    if (variant === 'spire') _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.strata[3]), 0.45);
++    fb.triOut(topRing[seg], topRing[next], centre, _col);
++  }
++  return fb.build();
++}
++
++/**
++ * Irregular foam collar: jittered annulus, broken alpha feel via vertex
++ * colour variation — never a perfect white disc.
++ */
++function buildFoamRingGeometry(radius: number, seed: number): THREE.BufferGeometry {
++  const fb = createFacetBuilder();
++  const segs = 26;
++  const inner: number[][] = [];
++  const outer: number[][] = [];
++  for (let i = 0; i < segs; i++) {
++    const ang = (i / segs) * Math.PI * 2;
++    const wob = 0.82 + landmarkHash(i, 7, seed) * 0.4;
++    inner.push([Math.cos(ang) * radius * 0.94 * wob, 0, Math.sin(ang) * radius * 0.82 * wob]);
++    const wob2 = 1.08 + landmarkHash(i, 13, seed) * 0.55;
++    outer.push([Math.cos(ang) * radius * 1.24 * wob2, 0, Math.sin(ang) * radius * 1.08 * wob2]);
++  }
++  for (let i = 0; i < segs; i++) {
++    const next = (i + 1) % segs;
++    // Some segments nearly vanish (broken foam), others bright.
++    const strength = 0.35 + landmarkHash(i, 21, seed) * 0.65;
++    _col.setRGB(0.93 * strength + 0.2, 0.97 * strength + 0.18, 1.0 * strength + 0.16);
++    fb.quad(inner[i], inner[next], outer[next], outer[i], _col);
++  }
++  return fb.build();
++}
++
++
++/** Add a vertex-coloured box (per-face stone jitter + optional moss). */
++function addStoneBox(
++  fb: FacetBuilder,
++  cx: number, cy: number, cz: number,
++  w: number, h: number, d: number,
++  seed: number,
++  mossBelowY = 2.6
++): void {
++  const x0 = cx - w / 2, x1 = cx + w / 2;
++  const y0 = cy - h / 2, y1 = cy + h / 2;
++  const z0 = cz - d / 2, z1 = cz + d / 2;
++  const faces: Array<[number[], number[], number[], number[]]> = [
++    [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]], // front (-z)
++    [[x1, y0, z1], [x0, y0, z1], [x0, y1, z1], [x1, y1, z1]], // back
++    [[x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1]], // left
++    [[x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]], // right
++    [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], // top
++    [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]], // bottom
++  ];
++  const palette = COASTAL_LANDMARK_STYLE.castleStone;
++  faces.forEach((f, fi) => {
++    _col.set(palette[Math.floor(landmarkHash(fi, seed, seed) * palette.length) % palette.length]);
++    _col.multiplyScalar(0.88 + landmarkHash(fi * 7, cy, seed) * 0.24);
++    // Moss creeping up from the base and settling on broken wall tops.
++    if (cy < mossBelowY) _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.castleMoss), 0.38);
++    if (fi === 4) _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.castleMoss), 0.3);
++    fb.quadOut(f[0], f[1], f[2], f[3], _col);
++  });
++}
++
++/** Dark window opening: inset-look dark box sitting just proud of the wall. */
++function addWindowOpening(
++  fb: FacetBuilder,
++  cx: number, cy: number, cz: number,
++  w: number, h: number,
++  facing: 'front' | 'back' | 'left' | 'right'
++): void {
++  const t = 0.22;
++  const dims =
++    facing === 'front' || facing === 'back' ? [w, h, t] : [t, h, w];
++  const x0 = cx - dims[0] / 2, x1 = cx + dims[0] / 2;
++  const y0 = cy - h / 2, y1 = cy + h / 2;
++  const z0 = cz - dims[2] / 2, z1 = cz + dims[2] / 2;
++  _col.set(COASTAL_LANDMARK_STYLE.castleInterior);
++  // Only the outward face + a stone lintel above: reads as a deep embrasure.
++  if (facing === 'front') fb.quadOut([x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], _col);
++  if (facing === 'back') fb.quadOut([x1, y0, z1], [x0, y0, z1], [x0, y1, z1], [x1, y1, z1], _col);
++  if (facing === 'left') fb.quadOut([x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1], _col);
++  if (facing === 'right') fb.quadOut([x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0], _col);
++  addStoneBox(fb, cx, y1 + 0.22, cz, dims[0] + 0.5, 0.44, dims[2] + 0.3, cx * 3 + cy, -1);
++}
++
++/** Round turret with a jagged broken top (roofless ruin silhouette). */
++function addBrokenTurret(
++  fb: FacetBuilder,
++  cx: number, cz: number, radius: number, height: number, seed: number
++): void {
++  const segs = 10;
++  const levels = 5;
++  const palette = COASTAL_LANDMARK_STYLE.castleStone;
++  const ringAt = (t: number): number[][] => {
++    const pts: number[][] = [];
++    for (let i = 0; i < segs; i++) {
++      const ang = (i / segs) * Math.PI * 2;
++      const r = radius * (1.06 - t * 0.1) * (1 + (landmarkHash(i, t * 9, seed) - 0.5) * 0.07);
++      const broken =
++        t >= 1 ? (landmarkHash(i, 55, seed) - 0.62) * height * 0.22 : 0;
++      pts.push([cx + Math.cos(ang) * r, t * height + broken, cz + Math.sin(ang) * r]);
++    }
++    return pts;
++  };
++  let prev = ringAt(0);
++  for (let l = 1; l <= levels; l++) {
++    const ring = ringAt(l / levels);
++    for (let i = 0; i < segs; i++) {
++      const next = (i + 1) % segs;
++      _col.set(palette[Math.floor(landmarkHash(i, l, seed) * palette.length) % palette.length]);
++      _col.multiplyScalar(0.87 + landmarkHash(i * 3, l * 7, seed) * 0.26);
++      if (l === 1) _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.castleMoss), 0.3);
++      fb.quadOut(prev[i], prev[next], ring[next], ring[i], _col);
++    }
++    prev = ring;
++  }
++  // Dark hollow cap with moss: the turret is roofless.
++  const centre = [cx, height * 0.9, cz];
++  for (let i = 0; i < segs; i++) {
++    const next = (i + 1) % segs;
++    _col.set(COASTAL_LANDMARK_STYLE.castleInterior);
++    _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.castleMoss), 0.25);
++    fb.triOut(prev[i], prev[next], centre, _col);
++  }
++}
++
++/**
++ * Keiss Castle ruin as ONE merged vertex-coloured geometry: tall narrow
++ * tower house, twin corner turrets with broken tops, stepped jagged wall
++ * heads, a gable stub, small dark window openings at several levels, and a
++ * low ruined barmkin wall running landward. No brick texture, no
++ * crenellations. Local origin at promontory grass level.
++ */
++function buildKeissCastleGeometry(): THREE.BufferGeometry {
++  const fb = createFacetBuilder();
++
++  // Main tower-house core (taller than wide, like the reference).
++  addStoneBox(fb, 0, 5.4, 0, 9.6, 10.8, 7.6, 11);
++  // Stepped, broken wall heads around the roofless top.
++  const frontHeights = [12.6, 14.3, 11.7, 15.1, 12.9];
++  frontHeights.forEach((top, i) => {
++    const x = -3.84 + i * 1.92;
++    addStoneBox(fb, x, (10.8 + top) / 2, -3.35, 1.95, top - 10.8, 0.95, 20 + i);
++  });
++  const backHeights = [13.4, 11.9, 14.0, 12.2, 13.1];
++  backHeights.forEach((top, i) => {
++    const x = -3.84 + i * 1.92;
++    addStoneBox(fb, x, (10.8 + top) / 2, 3.35, 1.95, top - 10.8, 0.95, 30 + i);
++  });
++  // Gable stub on the west end: triangular prism, broken peak.
++  const gx = -4.55;
++  const gable: Array<[number[], number[], number[]]> = [
++    [[gx, 10.8, -3.4], [gx, 10.8, 3.4], [gx, 15.6, 0.4]],
++    [[gx + 0.9, 10.8, 3.4], [gx + 0.9, 10.8, -3.4], [gx + 0.9, 15.6, 0.4]],
++  ];
++  _col.set(COASTAL_LANDMARK_STYLE.castleStone[1]);
++  gable.forEach((t) => fb.triOut(t[0], t[1], t[2], _col));
++  fb.quadOut([gx, 10.8, -3.4], [gx + 0.9, 10.8, -3.4], [gx + 0.9, 15.6, 0.4], [gx, 15.6, 0.4], _col);
++  fb.quadOut([gx + 0.9, 10.8, 3.4], [gx, 10.8, 3.4], [gx, 15.6, 0.4], [gx + 0.9, 15.6, 0.4], _col);
++
++  // Corner turrets (tall seaward pair + low rear stub).
++  addBrokenTurret(fb, -4.7, -3.5, 2.35, 16.2, 41);
++  addBrokenTurret(fb, 4.8, -3.1, 1.95, 13.9, 43);
++  addBrokenTurret(fb, 4.6, 3.4, 1.6, 8.6, 47);
++
++  // Window openings: one tall see-through-looking opening, slits above/below.
++  addWindowOpening(fb, 0.5, 7.0, -3.86, 1.35, 4.3, 'front');
++  addWindowOpening(fb, -2.7, 9.6, -3.86, 0.62, 1.5, 'front');
++  addWindowOpening(fb, 2.9, 10.4, -3.86, 0.62, 1.5, 'front');
++  addWindowOpening(fb, 0.5, 2.9, -3.86, 0.8, 1.7, 'front');
++  addWindowOpening(fb, -4.7, 11.8, -5.92, 0.55, 1.4, 'front');
++  addWindowOpening(fb, -4.7, 6.9, -5.92, 0.55, 1.4, 'front');
++  addWindowOpening(fb, 4.8, 10.3, -5.12, 0.55, 1.4, 'front');
++  addWindowOpening(fb, -4.86, 8.4, 0.6, 0.62, 1.6, 'left');
++  addWindowOpening(fb, 1.8, 8.9, 3.86, 0.9, 2.2, 'back');
++
++  // Ruined barmkin wall stepping down landward (+x), with a gap.
++  const wallSegs: Array<[number, number]> = [
++    [7.2, 2.7], [9.6, 2.3], [12.0, 1.7], [15.6, 1.35], [18.0, 1.0],
++  ];
++  wallSegs.forEach(([x, h], i) => {
++    addStoneBox(fb, x, h / 2 - 0.3, 3.1, 2.35, h, 0.95, 60 + i);
++  });
++  addStoneBox(fb, 18.6, 0.35, 1.2, 0.95, 1.3, 3.6, 66);
++
++  return fb.build();
++}
++
++/**
++ * Stratified cliff promontory under the castle: near-vertical banded rock
++ * faces, grass top disc that meets the cliff edge exactly (no floating
++ * plinth), base buried below the waterline. Origin at grass level.
++ */
++function buildCastlePromontoryGeometry(
++  cliffDrop: number,
++  waterLocalY: number,
++  seed: number
++): THREE.BufferGeometry {
++  const fb = createFacetBuilder();
++  const segs = 16;
++  const levels = 12;
++  const topRx = 14.5, topRz = 11.5;
++  const rings: number[][][] = [];
++  for (let l = 0; l <= levels; l++) {
++    const t = l / levels; // 0 bottom -> 1 top
++    const y = -cliffDrop + t * cliffDrop;
++    const bulge = 1.22 - t * 0.22 + Math.sin(t * Math.PI) * 0.05;
++    const ring: number[][] = [];
++    for (let i = 0; i < segs; i++) {
++      const ang = (i / segs) * Math.PI * 2;
++      const lobe =
++        1 + Math.sin(ang * 3 + seed) * 0.09 + (landmarkHash(i, l, seed) - 0.5) * 0.1;
++      ring.push([
++        Math.cos(ang) * topRx * bulge * lobe,
++        y,
++        Math.sin(ang) * topRz * bulge * lobe,
++      ]);
++    }
++    rings.push(ring);
++  }
++  for (let l = 0; l < levels; l++) {
++    const yMid = -cliffDrop + ((l + 0.5) / levels) * cliffDrop;
++    for (let i = 0; i < segs; i++) {
++      const next = (i + 1) % segs;
++      strataFaceColour(yMid - waterLocalY, seed, l * 41 + i, _col);
++      // Grass creeping over the cliff lip.
++      if (l >= levels - 1) {
++        _col.lerp(_col2.set(COASTAL_LANDMARK_STYLE.grassCap), 0.45);
++      }
++      fb.quadOut(rings[l][i], rings[l][next], rings[l + 1][next], rings[l + 1][i], _col);
++    }
++  }
++  // Grass top: gently domed disc inset to the cliff edge.
++  const topRing = rings[levels];
++  const centre = [0, 0.55, 0];
++  for (let i = 0; i < segs; i++) {
++    const next = (i + 1) % segs;
++    _col.set(
++      landmarkHash(i, 77, seed) > 0.5
++        ? COASTAL_LANDMARK_STYLE.grassCap
++        : COASTAL_LANDMARK_STYLE.grassCapLight
++    );
++    _col.multiplyScalar(0.92 + landmarkHash(i, 78, seed) * 0.16);
++    fb.triOut(topRing[i], topRing[next], centre, _col);
++  }
++  return fb.build();
++}
++
++/**
++ * Grass bank tying the promontory into the surrounding terrain landward:
++ * a tapered strip descending from grass level to sampled terrain height,
++ * green top, strata sides. Prevents the castle reading as an island block.
++ */
++function buildCastleBankGeometry(endY: number, seed: number): THREE.BufferGeometry {
++  const fb = createFacetBuilder();
++  const steps = 6;
++  const xStart = 8;
++  const xEnd = 36;
++  const topL: number[][] = [];
++  const topR: number[][] = [];
++  for (let i = 0; i <= steps; i++) {
++    const t = i / steps;
++    const x = xStart + (xEnd - xStart) * t;
++    const y = 0.3 + (endY - 0.3) * (t * t * (3 - 2 * t));
++    const halfW = 9.5 - t * 2.5;
++    topL.push([x, y, -halfW]);
++    topR.push([x, y, halfW]);
++  }
++  for (let i = 0; i < steps; i++) {
++    _col.set(
++      landmarkHash(i, 88, seed) > 0.5
++        ? COASTAL_LANDMARK_STYLE.grassCap
++        : COASTAL_LANDMARK_STYLE.grassCapLight
++    );
++    fb.quad(topL[i], topR[i], topR[i + 1], topL[i + 1], _col);
++    // Strata skirts dropping below the bank edges.
++    strataFaceColour(3, seed, i * 13, _col);
++    fb.quad(
++      [topL[i][0], topL[i][1] - 7, topL[i][2]], topL[i], topL[i + 1],
++      [topL[i + 1][0], topL[i + 1][1] - 7, topL[i + 1][2]], _col
++    );
++    fb.quad(
++      topR[i], [topR[i][0], topR[i][1] - 7, topR[i][2]],
++      [topR[i + 1][0], topR[i + 1][1] - 7, topR[i + 1][2]], topR[i + 1], _col
++    );
++  }
++  return fb.build();
+ }
+ 
+ /**
+@@ -172,7 +545,7 @@ export function createCoastalLandmarksSystem(
+ 
+   const ownedGeometries: THREE.BufferGeometry[] = [];
+   const ownedMaterials: THREE.Material[] = [];
+-  const foamRings: Array<{ mesh: THREE.Mesh; baseScale: number; phase: number }> = [];
++  const foamRings: Array<{ mesh: THREE.Mesh; baseScale: THREE.Vector3; phase: number }> = [];
+   const bobbingBoats: Array<{
+     group: THREE.Group;
+     baseY: number;
+@@ -203,14 +576,13 @@ export function createCoastalLandmarksSystem(
+   };
+ 
+   // Shared materials
++  // Vertex-colour strata rock: no brick/block texture (that read as
++  // termite mounds in screenshots). Flat facets carry the detail.
+   const sandstoneStackMat = trackMat(
+     new THREE.MeshStandardMaterial({
+       vertexColors: true,
+-      map: textures.stoneMap,
+-      bumpMap: textures.stoneBump,
+-      bumpScale: 0.24 * graphics.bumpScaleMultiplier,
+-      roughness: 0.9,
+-      metalness: 0.02,
++      roughness: 0.94,
++      metalness: 0.0,
+       flatShading: true,
+     })
+   );
+@@ -219,7 +591,8 @@ export function createCoastalLandmarksSystem(
+     new THREE.MeshBasicMaterial({
+       color: 0xeef8fc,
+       transparent: true,
+-      opacity: 0.58,
++      opacity: COASTAL_LANDMARK_STYLE.foamOpacity,
++      vertexColors: true,
+       depthWrite: false,
+       polygonOffset: true,
+       polygonOffsetFactor: -1,
+@@ -290,7 +663,7 @@ export function createCoastalLandmarksSystem(
+   );
+ 
+   // =========================================================================
+-  // 1. DUNCANSBY SEA STACKS (Stratified golden-ochre sandstone pinnacles)
++  // 1. DUNCANSBY SEA STACKS (faceted strata towers with grass caps)
+   // =========================================================================
+   const stacksSite = sites.find((s) => s.id === 'duncansby-stacks');
+   if (stacksSite) {
+@@ -298,56 +671,56 @@ export function createCoastalLandmarksSystem(
+     stacksGroup.name = 'DuncansbySeaStacks';
+     stacksGroup.position.set(stacksSite.x, stacksSite.y, stacksSite.z);
+ 
+-    const stackSpecs = [
+-      { dx: 0, dz: 0, baseR: 9.8, height: 46.0, seed: 1.3, yaw: 0.4 },
+-      { dx: -24, dz: 19, baseR: 5.4, height: 24.5, seed: 4.7, yaw: 1.9 },
+-      { dx: 18, dz: -28, baseR: 6.2, height: 21.0, seed: 8.2, yaw: 2.7 },
++    const stackSpecs: Array<{
++      dx: number; dz: number; baseR: number; height: number;
++      seed: number; yaw: number; variant: SeaStackVariant;
++    }> = [
++      // Tall pointed main stack, broader shouldered stack, leaning shard:
++      // overlapping silhouettes at three scales, like the real Duncansby group.
++      { dx: 0, dz: 0, baseR: 10.5, height: 44.0, seed: 1.3, yaw: 0.4, variant: 'spire' },
++      { dx: -26, dz: 20, baseR: 8.6, height: 27.0, seed: 4.7, yaw: 1.9, variant: 'broad' },
++      { dx: 19, dz: -29, baseR: 6.4, height: 23.0, seed: 8.2, yaw: 2.7, variant: 'shard' },
+     ];
+ 
+-    const foamGeo = trackGeo(new THREE.RingGeometry(0.88, 1.38, 22));
+-    foamGeo.rotateX(-Math.PI * 0.5);
+-
+     for (let i = 0; i < stackSpecs.length; i++) {
+       const sp = stackSpecs[i];
+-      const submergedDepth = 5.0;
+-      const geo = trackGeo(
+-        buildStratifiedSeaStackGeometry(sp.baseR, sp.height + submergedDepth, sp.seed)
+-      );
++      const geo = trackGeo(buildSeaStackGeometry(sp.baseR, sp.height, sp.seed, sp.variant));
+       const mesh = new THREE.Mesh(geo, sandstoneStackMat);
+-      mesh.position.set(sp.dx, -submergedDepth, sp.dz);
++      mesh.position.set(sp.dx, 0, sp.dz);
+       mesh.rotation.y = sp.yaw;
+       mesh.castShadow = castShadows;
+       mesh.receiveShadow = graphics.shadowsEnabled;
+       stacksGroup.add(mesh);
+ 
+-      // Pulsing white wave-foam ring around stack waterline
+-      const foam = new THREE.Mesh(foamGeo, foamMat);
++      // Irregular broken foam collar at the waterline.
++      const foam = new THREE.Mesh(
++        trackGeo(buildFoamRingGeometry(sp.baseR, sp.seed)),
++        foamMat
++      );
+       foam.position.set(sp.dx, 0.09, sp.dz);
+-      foam.scale.setScalar(sp.baseR * 1.05);
++      foam.rotation.y = sp.yaw;
+       stacksGroup.add(foam);
+-      foamRings.push({ mesh: foam, baseScale: sp.baseR * 1.05, phase: i * 1.9 });
++      foamRings.push({ mesh: foam, baseScale: foam.scale.clone(), phase: i * 1.9 });
+     }
+ 
+-    // Low wave-washed flat tidal reef skerries around the stacks
+-    const reefGeo = trackGeo(new THREE.DodecahedronGeometry(3.2, 1));
+-    const reefMat = trackMat(
+-      new THREE.MeshStandardMaterial({
+-        color: 0x4b4640,
+-        roughness: 0.72,
+-        metalness: 0.05,
+-        flatShading: true,
+-      })
+-    );
++    // Low wave-washed tidal skerries: dark wet strata with olive tops.
+     for (let r = 0; r < 9; r++) {
+       const ang = (r / 9) * Math.PI * 2 + hash2D(r, 811) * 0.5;
+-      const dist = 12 + hash2D(r, 821) * 24;
+-      const reef = new THREE.Mesh(reefGeo, reefMat);
+-      reef.position.set(Math.cos(ang) * dist, -0.35 + hash2D(r, 823) * 0.7, Math.sin(ang) * dist);
+-      reef.scale.set(
+-        1.1 + hash2D(r, 827) * 1.5,
+-        0.26 + hash2D(r, 829) * 0.25,
+-        0.9 + hash2D(r, 839) * 1.3
++      const dist = 14 + hash2D(r, 821) * 26;
++      const reef = new THREE.Mesh(
++        trackGeo(
++          buildSeaStackGeometry(
++            2.6 + hash2D(r, 827) * 2.4,
++            1.1 + hash2D(r, 829) * 1.3,
++            r * 1.7 + 3,
++            'broad',
++            9,
++            7
++          )
++        ),
++        sandstoneStackMat
+       );
++      reef.position.set(Math.cos(ang) * dist, -0.4, Math.sin(ang) * dist);
+       reef.rotation.y = ang;
+       stacksGroup.add(reef);
+     }
+@@ -703,7 +1076,7 @@ export function createCoastalLandmarksSystem(
+   }
+ 
+   // =========================================================================
+-  // 3. KEISS CASTLE CLIFF-EDGE RUIN (Stratified cliff + medieval stone tower-house)
++  // 3. KEISS CASTLE CLIFF-EDGE RUIN (strata promontory + ruined tower house)
+   // =========================================================================
+   const castleSite = sites.find((s) => s.id === 'keiss-castle');
+   if (castleSite) {
+@@ -713,122 +1086,51 @@ export function createCoastalLandmarksSystem(
+     castleGroup.rotation.y = 0.55;
+ 
+     const cliffDrop = castleSite.y - castleSite.foundationY;
++    const waterLocalY = waterY - castleSite.y;
+ 
+-    // 3a. Stratified sandstone sea-cliff promontory plunging cleanly into the ocean
+-    const cliffGeo = trackGeo(
+-      buildStratifiedSeaStackGeometry(16.5, cliffDrop, 12.4, 14, 10)
++    // Stratified cliff promontory, grass top meeting the cliff edge.
++    const promontory = new THREE.Mesh(
++      trackGeo(buildCastlePromontoryGeometry(cliffDrop, waterLocalY, 12.4)),
++      sandstoneStackMat
+     );
+-    // Invert vertical profile slightly to create a broader flat-topped cliff headland
+-    const cPos = cliffGeo.attributes.position as THREE.BufferAttribute;
+-    for (let i = 0; i < cPos.count; i++) {
+-      const vy = cPos.getY(i);
+-      const hNorm = Math.max(0, Math.min(1, vy / Math.max(1, cliffDrop)));
+-      const widen = 1.0 + hNorm * 1.85;
+-      cPos.setX(i, cPos.getX(i) * widen * 0.62);
+-      cPos.setZ(i, cPos.getZ(i) * widen * 0.58);
+-    }
+-    cliffGeo.computeVertexNormals();
+-    const cliffMesh = new THREE.Mesh(cliffGeo, sandstoneStackMat);
+-    cliffMesh.position.y = -cliffDrop;
+-    cliffMesh.receiveShadow = graphics.shadowsEnabled;
+-    castleGroup.add(cliffMesh);
+-
+-    // Grassy headland turf cap right beneath the castle walls
+-    const cliffTurfGeo = trackGeo(new THREE.CylinderGeometry(11.2, 12.4, 1.5, 12));
+-    const cliffTurf = new THREE.Mesh(cliffTurfGeo, grassyBankMat);
+-    cliffTurf.position.y = -0.5;
+-    cliffTurf.receiveShadow = graphics.shadowsEnabled;
+-    castleGroup.add(cliffTurf);
+-
+-    // 3b. Weathered Caithness flagstone medieval tower-house ruin
+-    const castleStoneMat = trackMat(
+-      new THREE.MeshStandardMaterial({
+-        color: 0x867e70,
+-        map: textures.stoneMap,
+-        bumpMap: textures.stoneBump,
+-        bumpScale: 0.28 * graphics.bumpScaleMultiplier,
+-        roughness: 0.94,
+-        metalness: 0.02,
+-      })
++    promontory.receiveShadow = graphics.shadowsEnabled;
++    castleGroup.add(promontory);
++
++    // Grass bank landward, descending to the sampled terrain height so the
++    // castle sits in the landscape instead of on a floating plinth.
++    const theta = castleGroup.rotation.y;
++    const bankEndLocal = { x: 36, z: 0 };
++    const bankWorldX =
++      castleSite.x + bankEndLocal.x * Math.cos(theta) + bankEndLocal.z * Math.sin(theta);
++    const bankWorldZ =
++      castleSite.z - bankEndLocal.x * Math.sin(theta) + bankEndLocal.z * Math.cos(theta);
++    const bankEndY = Math.max(
++      waterLocalY + 1.2,
++      Math.min(-0.4, track.groundHeightAt(bankWorldX, bankWorldZ) - castleSite.y)
+     );
+-    const darkInteriorMat = trackMat(
+-      new THREE.MeshStandardMaterial({
+-        color: 0x1d1c1a,
+-        roughness: 0.96,
+-      })
++    const bank = new THREE.Mesh(
++      trackGeo(buildCastleBankGeometry(bankEndY, 12.4)),
++      sandstoneStackMat
+     );
+-
+-    // Main keep block
+-    const keepGeo = trackGeo(new THREE.BoxGeometry(11.4, 14.2, 8.6));
+-    const keepMesh = new THREE.Mesh(keepGeo, castleStoneMat);
+-    keepMesh.position.set(0, 7.1, 0);
+-    keepMesh.castShadow = castShadows;
+-    keepMesh.receiveShadow = graphics.shadowsEnabled;
+-    castleGroup.add(keepMesh);
+-
+-    // Twin iconic rounded corner stair turrets (Keiss Castle silhouette)
+-    const turretLeftGeo = trackGeo(new THREE.CylinderGeometry(3.05, 3.25, 16.4, 12));
+-    const turretLeft = new THREE.Mesh(turretLeftGeo, castleStoneMat);
+-    turretLeft.position.set(-5.2, 8.2, -3.2);
+-    turretLeft.castShadow = castShadows;
+-    castleGroup.add(turretLeft);
+-
+-    const turretRightGeo = trackGeo(new THREE.CylinderGeometry(2.55, 2.75, 15.2, 12));
+-    const turretRight = new THREE.Mesh(turretRightGeo, castleStoneMat);
+-    turretRight.position.set(5.3, 7.6, -2.6);
+-    turretRight.castShadow = castShadows;
+-    castleGroup.add(turretRight);
+-
+-    // Jagged ruined upper stone merlons, broken gable peaks & weathered masonry stubs
+-    const stubSpecs = [
+-      { x: -5.0, y: 17.4, z: -2.4, w: 2.2, h: 2.8, d: 2.0 },
+-      { x: -2.6, y: 16.6, z: -3.6, w: 2.1, h: 4.8, d: 1.4 },
+-      { x: 2.4, y: 16.2, z: -3.2, w: 3.2, h: 3.8, d: 1.6 },
+-      { x: 5.2, y: 16.6, z: -2.2, w: 1.8, h: 3.1, d: 1.8 },
+-      { x: -3.8, y: 15.4, z: 3.4, w: 3.4, h: 2.4, d: 1.5 },
+-      { x: 3.2, y: 15.8, z: 3.2, w: 2.6, h: 3.2, d: 1.5 },
+-    ];
+-    for (const st of stubSpecs) {
+-      const stub = new THREE.Mesh(
+-        trackGeo(new THREE.BoxGeometry(st.w, st.h, st.d)),
+-        castleStoneMat
+-      );
+-      stub.position.set(st.x, st.y, st.z);
+-      stub.castShadow = castShadows;
+-      castleGroup.add(stub);
+-    }
+-
+-    // Dark recessed medieval lancet & tall ruined window embrasures
+-    const embrasureGeo = trackGeo(new THREE.BoxGeometry(1.15, 2.65, 0.35));
+-    const smallSlitGeo = trackGeo(new THREE.BoxGeometry(0.68, 1.35, 0.35));
+-    const windowCoords: Array<[number, number, number, boolean]> = [
+-      [-0.4, 10.6, -4.25, true],
+-      [-0.4, 6.2, -4.25, true],
+-      [-5.2, 11.4, -6.18, false],
+-      [-5.2, 6.8, -6.18, false],
+-      [5.3, 10.2, -5.2, false],
+-      [2.6, 8.8, 4.25, true],
+-    ];
+-    for (const [wx, wy, wz, large] of windowCoords) {
+-      const win = new THREE.Mesh(large ? embrasureGeo : smallSlitGeo, darkInteriorMat);
+-      win.position.set(wx, wy, wz);
+-      castleGroup.add(win);
+-    }
+-
+-    // Low ruined stone curtain/barmkin wall extending landward
+-    const barmkinGeo = trackGeo(new THREE.BoxGeometry(12.5, 2.4, 1.15));
+-    const barmkin = new THREE.Mesh(barmkinGeo, castleStoneMat);
+-    barmkin.position.set(-10.5, 1.2, 3.2);
+-    barmkin.rotation.y = 0.18;
+-    castleGroup.add(barmkin);
+-
+-    // Subtle sea-foam halo at the cliff waterline
+-    const castleFoamGeo = trackGeo(new THREE.RingGeometry(11.5, 16.5, 24));
+-    castleFoamGeo.rotateX(-Math.PI * 0.5);
+-    const castleFoam = new THREE.Mesh(castleFoamGeo, foamMat);
+-    castleFoam.position.set(0, waterY - castleSite.y + 0.08, 0);
++    bank.receiveShadow = graphics.shadowsEnabled;
++    castleGroup.add(bank);
++
++    // The ruin itself: one merged vertex-coloured mesh, base buried in turf.
++    const castle = new THREE.Mesh(trackGeo(buildKeissCastleGeometry()), sandstoneStackMat);
++    castle.position.y = -0.45;
++    castle.castShadow = castShadows;
++    castle.receiveShadow = graphics.shadowsEnabled;
++    castleGroup.add(castle);
++
++    // Irregular foam collar at the cliff waterline.
++    const castleFoam = new THREE.Mesh(
++      trackGeo(buildFoamRingGeometry(15.5, 12.4)),
++      foamMat
++    );
++    castleFoam.position.set(0, waterLocalY + 0.08, 0);
++    castleFoam.scale.set(1.12, 1, 0.9);
+     castleGroup.add(castleFoam);
+-    foamRings.push({ mesh: castleFoam, baseScale: 1.0, phase: 3.1 });
++    foamRings.push({ mesh: castleFoam, baseScale: castleFoam.scale.clone(), phase: 3.1 });
+ 
+     group.add(castleGroup);
+   }
+@@ -841,7 +1143,7 @@ export function createCoastalLandmarksSystem(
+       for (let i = 0; i < foamRings.length; i++) {
+         const f = foamRings[i];
+         const pulse = 1.0 + Math.sin(elapsed * 1.45 + f.phase) * 0.065;
+-        f.mesh.scale.setScalar(f.baseScale * pulse);
++        f.mesh.scale.copy(f.baseScale).multiplyScalar(pulse);
+       }
+ 
+       // Gentle harbour swell bobbing & roll for the moored fishing trawlers
+diff --git a/src/game/flora.ts b/src/game/flora.ts
+index 292bcd3..98ac2c0 100644
+--- a/src/game/flora.ts
++++ b/src/game/flora.ts
+@@ -160,7 +160,7 @@ function attachGrassFieldShading(
+   const isCoastal = routeId === 'coastal';
+   const isHighland = routeId === 'highland';
+   const isWinter = routeId === 'winter';
+-  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v3`;
++  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v4`;
+   material.onBeforeCompile = (shader) => {
+     shader.uniforms.uWindTime = uniforms.uWindTime;
+     shader.uniforms.uWindStrength = uniforms.uWindStrength;
+@@ -312,6 +312,20 @@ function attachGrassFieldShading(
+                  : 'vec3(0.32, 0.28, 0.22)'
+            };
+            vec3 rockCol = mix(rockDark, rockLight, rockCracks);
++          ${isCoastal ? `
++          // Horizontal sedimentary strata bands on coastal cliff faces,
++          // matching the sea stacks / castle promontory palette.
++          float strataBand = floor(vGrassWorldPos.y / 2.4 + rockNoiseCoarse * 0.6);
++          float bandPick = fract(strataBand * 0.6180339887);
++          vec3 strataCol = bandPick < 0.33
++            ? vec3(0.23, 0.16, 0.11)
++            : bandPick < 0.66
++              ? vec3(0.16, 0.15, 0.10)
++              : vec3(0.28, 0.19, 0.12);
++          rockCol = mix(rockCol, strataCol, 0.72);
++          // Dark wet band near the waterline.
++          rockCol = mix(vec3(0.05, 0.048, 0.045), rockCol, smoothstep(-1.0, 2.2, vGrassWorldPos.y));
++          ` : ''}
+            rockCol *= mix(0.92, 1.07, microGrit);
+            // Sedimentary chalk/slate fracture seams
+            float seamDark = 1.0 - smoothstep(0.84, 0.96, abs(sin(vGrassWorldPos.y * 2.1 + rockNoiseCoarse * 3.8))) * 0.28;
+@@ -950,7 +964,7 @@ function buildTerrainMesh(
+   geo.computeVertexNormals();
+   const normAttr = geo.attributes.normal as THREE.BufferAttribute;
+ 
+-  const colChalk = new THREE.Color('#9c9888');
++  const colChalk = new THREE.Color('#7d6248'); // coastal strata brown (was pale chalk)
+   const colGranite = new THREE.Color('#7d6e5a');
+ 
+   for (let i = 0; i < pos.count; i++) {
+diff --git a/src/game/storybookStyle.test.ts b/src/game/storybookStyle.test.ts
+index 07b16d8..07d2140 100644
+--- a/src/game/storybookStyle.test.ts
++++ b/src/game/storybookStyle.test.ts
+@@ -15,6 +15,10 @@ import {
+   computeNightCompression,
+   compressNightColour,
+   computeBankReflectionMix,
++  COASTAL_LANDMARK_STYLE,
++  coastalStrataBandIndex,
++  coastalStrataColour,
++  seaStackProfile,
+ } from './storybookStyle';
+ 
+ test('storybook grade is strongest in daylight and eases off at night', () => {
+@@ -131,3 +135,35 @@ test('water reflects the bank near shore, sky in open water', () => {
+   );
+   assert.ok(computeBankReflectionMix(5, 5, 5) <= 1, 'clamped');
+ });
++
++test('sea stack profiles are ledged towers, not cones', () => {
++  for (const variant of ['spire', 'broad', 'shard'] as const) {
++    assert.equal(seaStackProfile(0, variant), 1, 'full base radius');
++    assert.ok(seaStackProfile(0.4, variant) > 0.7, `${variant} stays broad low down`);
++    assert.ok(seaStackProfile(1, variant) < seaStackProfile(0.4, variant));
++    // A ledge/shoulder: profile widens again somewhere mid-height.
++    let hasLedge = false;
++    for (let t = 0.3; t < 0.75; t += 0.02) {
++      if (seaStackProfile(t + 0.04, variant) > seaStackProfile(t, variant) + 0.01) {
++        hasLedge = true;
++      }
++    }
++    assert.ok(hasLedge, `${variant} has a shoulder ledge`);
++  }
++  assert.ok(seaStackProfile(1, 'spire') < 0.1, 'spire comes to a point');
++  assert.ok(seaStackProfile(1, 'broad') > 0.25, 'broad stack keeps a blunt grassy top');
++});
++
++test('coastal strata bands are horizontal, deterministic and cycle the palette', () => {
++  const bandH = COASTAL_LANDMARK_STYLE.strataBandHeight;
++  assert.equal(coastalStrataColour(3, 1.3), coastalStrataColour(3 + bandH * 0.4, 1.3),
++    'same band across a layer');
++  assert.notEqual(coastalStrataBandIndex(3, 1.3), coastalStrataBandIndex(3 + bandH, 1.3),
++    'next layer up is a different band');
++  assert.equal(
++    coastalStrataBandIndex(5, 2),
++    coastalStrataBandIndex(5 + bandH * COASTAL_LANDMARK_STYLE.strata.length, 2),
++    'palette cycles'
++  );
++  assert.ok(COASTAL_LANDMARK_STYLE.strata.length >= 5);
++});
+diff --git a/src/game/storybookStyle.ts b/src/game/storybookStyle.ts
+index 0ddd3db..3a4c832 100644
+--- a/src/game/storybookStyle.ts
++++ b/src/game/storybookStyle.ts
+@@ -303,3 +303,79 @@ export function computeBankReflectionMix(
+   const base = shore * (0.55 + 0.45 * s);
+   return clamp01(base * ART_TECHNIQUES.bankReflection * (0.45 + 0.55 * clamp01(fresnel)));
+ }
++
++/**
++ * Coastal landmarks (Keiss Castle + Duncansby Stacks pass): weathered
++ * Caithness flagstone — horizontal strata bands of dark brown, grey-brown,
++ * olive and rust, green grass caps, and grey-brown castle stone with moss.
++ * No brick/block texture anywhere: colour is flat-shaded vertex facets.
++ */
++export const COASTAL_LANDMARK_STYLE = {
++  /** Strata band colours, cycled by height (dark -> rust -> olive -> grey). */
++  strata: ['#4a3b2e', '#6e5138', '#7d6a4a', '#5c5a3e', '#8a5a3c', '#66584a'],
++  /** Dark wet rock at/below the waterline. */
++  wetBand: '#2e2a26',
++  /** Grass cap on stack tops/shelves and the castle promontory. */
++  grassCap: '#5f9c3e',
++  grassCapLight: '#83b84e',
++  /** Weathered castle stone variation (grey-brown, never brick red). */
++  castleStone: ['#7b7264', '#8a8071', '#6d6455', '#948a78'],
++  castleMoss: '#5d7a3c',
++  castleInterior: '#23211e',
++  /** Height of one sedimentary strata band, metres. */
++  strataBandHeight: 2.4,
++  /** Foam ring opacity (subtle, irregular — not a white disc). */
++  foamOpacity: 0.42,
++} as const;
++
++export type SeaStackVariant = 'spire' | 'broad' | 'shard';
++
++/**
++ * Radius profile (fraction of base radius) up a sea stack. Deliberately
++ * not a cone: broad base, a ledge/shoulder part-way up, then taper.
++ * 'spire' = tall pointed Duncansby stack, 'broad' = blunt shouldered
++ * stack, 'shard' = leaning splinter.
++ */
++const SEA_STACK_PROFILES: Record<SeaStackVariant, Array<[number, number]>> = {
++  spire: [
++    [0, 1], [0.16, 0.94], [0.36, 0.79], [0.5, 0.84], [0.66, 0.6],
++    [0.82, 0.36], [0.94, 0.17], [1, 0.04],
++  ],
++  broad: [
++    [0, 1], [0.2, 0.97], [0.4, 0.88], [0.56, 0.92], [0.72, 0.74],
++    [0.88, 0.54], [1, 0.36],
++  ],
++  shard: [
++    [0, 1], [0.24, 0.81], [0.44, 0.86], [0.63, 0.56], [0.81, 0.39],
++    [1, 0.07],
++  ],
++};
++
++export function seaStackProfile(t: number, variant: SeaStackVariant): number {
++  const pts = SEA_STACK_PROFILES[variant];
++  const x = clamp01(t);
++  for (let i = 1; i < pts.length; i++) {
++    if (x <= pts[i][0]) {
++      const [x0, y0] = pts[i - 1];
++      const [x1, y1] = pts[i];
++      const f = smoothstep01((x - x0) / Math.max(1e-6, x1 - x0));
++      return y0 + (y1 - y0) * f;
++    }
++  }
++  return pts[pts.length - 1][1];
++}
++
++/**
++ * Which strata band a height falls in. Deterministic in height + seed so
++ * bands line up horizontally across a stack (and cliff) like real
++ * sedimentary layers, with the seed shifting the sequence per landmark.
++ */
++export function coastalStrataBandIndex(heightM: number, seed: number): number {
++  const band = Math.floor(heightM / COASTAL_LANDMARK_STYLE.strataBandHeight + seed);
++  const n = COASTAL_LANDMARK_STYLE.strata.length;
++  return ((band % n) + n) % n;
++}
++
++export function coastalStrataColour(heightM: number, seed: number): string {
++  return COASTAL_LANDMARK_STYLE.strata[coastalStrataBandIndex(heightM, seed)];
++}
+-- 
+2.43.0
+
+
+From 259e1d941e92824d3beb913e6a98475984ad6ccd Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sat, 26 Dec 2026 19:50:39 +0000
+Subject: [PATCH 2/2] Cliff-face pass: Malham limestone bedding, joints,
+ buttresses, scree
+
+---
+ src/game/cliffFace.ts           | 185 ++++++++++++++++++++++++++++++++
+ src/game/flora.ts               | 133 +++++++++++++++--------
+ src/game/storybookStyle.test.ts |  29 +++++
+ src/game/storybookStyle.ts      | 139 ++++++++++++++++++++++++
+ 4 files changed, 444 insertions(+), 42 deletions(-)
+ create mode 100644 src/game/cliffFace.ts
+
+diff --git a/src/game/cliffFace.ts b/src/game/cliffFace.ts
+new file mode 100644
+index 0000000..cee44d9
+--- /dev/null
++++ b/src/game/cliffFace.ts
+@@ -0,0 +1,185 @@
++import * as THREE from 'three';
++import { cliffBedColour, cliffPaletteFor, CLIFF_TUNING } from './storybookStyle';
++
++/**
++ * Cliff-face dressing (cliff-face pass): merged buttress blocks, ledge
++ * benches, scree fans and ledge bushes scattered over steep terrain
++ * faces so a smooth heightfield wall reads as blocky jointed rock
++ * (Malham Cove limestone / stratified coastal cliffs) instead of a
++ * striped curtain. Visual only — terrain heights, road corridor and
++ * gameplay sampling are untouched. One merged mesh = one draw call.
++ */
++
++export interface CliffSample {
++  x: number;
++  y: number;
++  z: number;
++  /** Outward face normal (horizontal-ish). */
++  nx: number;
++  ny: number;
++  nz: number;
++  /** 0..1 deterministic seed per sample. */
++  seed: number;
++}
++
++function hash(n: number): number {
++  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
++  return s - Math.floor(s);
++}
++
++interface Builder {
++  pos: number[];
++  col: number[];
++  push: (v: THREE.Vector3, c: THREE.Color) => void;
++  quad: (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, d: THREE.Vector3, col: THREE.Color) => void;
++  tri: (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, col: THREE.Color) => void;
++}
++
++function makeBuilder(): Builder {
++  const pos: number[] = [];
++  const col: number[] = [];
++  const push = (v: THREE.Vector3, c: THREE.Color) => {
++    pos.push(v.x, v.y, v.z);
++    col.push(c.r, c.g, c.b);
++  };
++  return {
++    pos,
++    col,
++    push,
++    quad(a, b, c, d, colour) {
++      push(a, colour); push(b, colour); push(c, colour);
++      push(a, colour); push(c, colour); push(d, colour);
++    },
++    tri(a, b, c, colour) {
++      push(a, colour); push(b, colour); push(c, colour);
++    },
++  };
++}
++
++const _c = new THREE.Color();
++const _c2 = new THREE.Color();
++
++/**
++ * One buttress: a tapered rock block protruding from the face with a
++ * grass-topped ledge bench, occasional bush, and a scree fan at its foot.
++ * Local frame: u = along-face, w = outward, up = +Y.
++ */
++function addButtress(
++  b: Builder,
++  s: CliffSample,
++  routeId: string,
++  quality: 'high' | 'medium' | 'low'
++) {
++  const pal = cliffPaletteFor(routeId);
++  const hLen = Math.hypot(s.nx, s.nz) || 1;
++  const wx = s.nx / hLen;
++  const wz = s.nz / hLen;
++  const ux = -wz;
++  const uz = wx;
++  const r1 = hash(s.seed * 91.7);
++  const r2 = hash(s.seed * 47.3 + 5);
++  const r3 = hash(s.seed * 23.9 + 11);
++  const width = 3.2 + r1 * 5.5; // along face
++  const height = 4.5 + r2 * 8.5;
++  const depth = 1.6 + r3 * 2.6; // protrusion
++  const baseY = s.y - height * (0.35 + r1 * 0.3);
++
++  const P = (u: number, w: number, y: number) =>
++    new THREE.Vector3(s.x + ux * u + wx * w, y, s.z + uz * u + wz * w);
++
++  // Stacked beds: 3-5 ledged courses, each set back slightly, colours
++  // from the irregular bedding palette at that height.
++  const courses = quality === 'low' ? 3 : 4;
++  let wFront = depth;
++  let y0 = baseY;
++  for (let i = 0; i < courses; i++) {
++    const ch = height / courses;
++    const y1 = y0 + ch;
++    const wTop = wFront * (0.82 - r2 * 0.12);
++    const half = (width / 2) * (1 - i * 0.09);
++    _c.set(cliffBedColour(routeId, y0 + ch * 0.5, s.seed));
++    _c.offsetHSL(0, 0, (hash(s.seed * 31 + i) - 0.5) * 0.05);
++    // Front face (slightly battered), sides, and the ledge bench on top.
++    b.quad(P(-half, wFront, y0), P(half, wFront, y0), P(half, wTop, y1), P(-half, wTop, y1), _c);
++    _c2.copy(_c).multiplyScalar(0.82);
++    b.quad(P(half, -0.6, y0), P(half, wFront, y0), P(half, wTop, y1), P(half, -0.6, y1), _c2);
++    b.quad(P(-half, wFront, y0), P(-half, -0.6, y0), P(-half, -0.6, y1), P(-half, wTop, y1), _c2);
++    // Ledge bench: grass creeping over the bedding plane.
++    if (i < courses - 1 || r3 > 0.4) {
++      _c2.set(hash(s.seed * 13 + i) > 0.5 ? pal.ledgeGrass : pal.ledgeGrassLight);
++      const wNext = wTop * (0.82 - r2 * 0.12);
++      b.quad(P(-half, wTop, y1), P(half, wTop, y1), P(half, wNext - 0.15, y1 + 0.12), P(-half, wNext - 0.15, y1 + 0.12), _c2);
++    }
++    wFront = wTop;
++    y0 = y1;
++  }
++  // Grass cap where the buttress meets the slope above.
++  _c.set(pal.ledgeGrass);
++  const halfTop = width / 2 * (1 - (courses - 1) * 0.09);
++  b.quad(P(-halfTop, wFront, y0), P(halfTop, wFront, y0), P(halfTop, -1.2, y0 + height * 0.16), P(-halfTop, -1.2, y0 + height * 0.16), _c);
++
++  // Ledge bush: small faceted blob on a mid bench.
++  if (quality !== 'low' && r1 > 0.45) {
++    const by = baseY + height * (0.45 + r2 * 0.3);
++    const bw = depth * 0.55;
++    const bu = (r3 - 0.5) * width * 0.5;
++    const rad = 0.7 + r2 * 0.8;
++    _c.set(pal.ledgeGrass).offsetHSL(0.01, 0.05, -0.04);
++    const top = P(bu, bw, by + rad * 1.25);
++    const bot = P(bu, bw, by - rad * 0.4);
++    for (let k = 0; k < 6; k++) {
++      const a0 = (k / 6) * Math.PI * 2;
++      const a1 = ((k + 1) / 6) * Math.PI * 2;
++      const p0 = P(bu + Math.cos(a0) * rad, bw + Math.sin(a0) * rad * 0.7, by + rad * 0.35);
++      const p1 = P(bu + Math.cos(a1) * rad, bw + Math.sin(a1) * rad * 0.7, by + rad * 0.35);
++      _c2.copy(_c).offsetHSL(0, 0, (hash(s.seed * 7 + k) - 0.5) * 0.06);
++      b.tri(p0, p1, top, _c2);
++      b.tri(p1, p0, bot, _c2);
++    }
++  }
++
++  // Scree fan at the foot: pale talus apron blending out from the face.
++  if (r2 > 0.3) {
++    _c.set(pal.scree);
++    const sw = width * (0.75 + r1 * 0.5);
++    const reach = depth + 2.2 + r3 * 2.4;
++    const apex = P(0, depth * 0.7, baseY + height * 0.22);
++    const left = P(-sw / 2, reach, baseY - 1.6);
++    const right = P(sw / 2, reach, baseY - 1.6);
++    const mid = P((r1 - 0.5) * sw * 0.4, reach * 1.12, baseY - 1.9);
++    b.tri(left, mid, apex, _c);
++    _c2.copy(_c).offsetHSL(0, 0, -0.035);
++    b.tri(mid, right, apex, _c2);
++  }
++}
++
++export function buildCliffDressingMesh(
++  samples: CliffSample[],
++  routeId: string,
++  quality: 'high' | 'medium' | 'low'
++): THREE.Mesh | null {
++  const cap = CLIFF_TUNING.buttressCount[quality];
++  const chosen = samples
++    .slice()
++    .sort((a, b) => hash(a.seed * 3.7) - hash(b.seed * 3.7))
++    .slice(0, cap);
++  if (chosen.length === 0) return null;
++  const b = makeBuilder();
++  for (const s of chosen) addButtress(b, s, routeId, quality);
++  const geo = new THREE.BufferGeometry();
++  geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
++  geo.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
++  geo.computeVertexNormals();
++  geo.computeBoundingSphere();
++  const mat = new THREE.MeshStandardMaterial({
++    vertexColors: true,
++    flatShading: true,
++    roughness: 0.96,
++    metalness: 0,
++  });
++  const mesh = new THREE.Mesh(geo, mat);
++  mesh.castShadow = false;
++  mesh.receiveShadow = true;
++  mesh.name = 'cliff-face-dressing';
++  return mesh;
++}
+diff --git a/src/game/flora.ts b/src/game/flora.ts
+index 98ac2c0..f04bcc9 100644
+--- a/src/game/flora.ts
++++ b/src/game/flora.ts
+@@ -41,6 +41,8 @@ import {
+   type RoadsideShoulderDebrisSystem,
+ } from './shoulderDebris';
+ import { WORKOUT_ZONE_COLORS } from './workoutRoute';
++import { buildCliffDressingMesh, type CliffSample } from './cliffFace';
++import { cliffPaletteFor, CLIFF_TUNING } from './storybookStyle';
+ import {
+   AUTUMN_ACCENT_COLOURS,
+   AUTUMN_ACCENT_TREE_FRACTION,
+@@ -160,7 +162,15 @@ function attachGrassFieldShading(
+   const isCoastal = routeId === 'coastal';
+   const isHighland = routeId === 'highland';
+   const isWinter = routeId === 'winter';
+-  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v4`;
++  // Cliff-face pass: per-biome rock palette (limestone / coastal strata /
++  // highland crag) converted to linear RGB for shader injection.
++  const cliffPal = cliffPaletteFor(routeId);
++  const lin = (hex: string) => {
++    const c = new THREE.Color(hex);
++    return `vec3(${c.r.toFixed(3)}, ${c.g.toFixed(3)}, ${c.b.toFixed(3)})`;
++  };
++  const bedCols = cliffPal.beds.map(lin).join(', ');
++  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v5-cliff`;
+   material.onBeforeCompile = (shader) => {
+     shader.uniforms.uWindTime = uniforms.uWindTime;
+     shader.uniforms.uWindStrength = uniforms.uWindStrength;
+@@ -219,8 +229,7 @@ function attachGrassFieldShading(
+          float hillSlope = clamp(1.0 - vGrassWorldNormal.y, 0.0, 1.0);
+          float rockNoiseCoarse = grassNoise2D(vGrassWorldPos.xz * 0.065 + vec2(vGrassWorldPos.y * 0.14, 0.0));
+          float rockNoiseFine = grassNoise2D(vGrassWorldPos.xz * 0.24 - vec2(0.0, vGrassWorldPos.y * 0.36));
+-         float rockStrata = sin(vGrassWorldPos.y * 1.45 + rockNoiseCoarse * 5.2) * 0.5 + 0.5;
+-         float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine * 0.62 + rockStrata * 0.38);
++         float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine);
+ 
+          float slopeRockThreshold = ${isCoastal ? '0.085' : isHighland ? '0.17' : isWinter ? '0.19' : '0.18'};
+          float slopeRockMask = smoothstep(slopeRockThreshold, slopeRockThreshold + 0.14, hillSlope + (rockNoiseCoarse - 0.5) * 0.035);
+@@ -294,43 +303,46 @@ function attachGrassFieldShading(
+            }
+          }
+ 
+-         // Blend stratified coastal chalk or weathered dark mountain granite onto steep faces & high rocky summits (linear RGB)
++         // Cliff faces: irregular bedding bands (hashed thickness, never
++         // metronome stripes), vertical joints, block facets, weathering
++         // stains, grass benches and scree — Malham limestone in the
++         // Dales, red-brown strata on Coastal, warm crag on Highland.
+          if (rockBlend > 0.01) {
+-           float microGrit = grassNoise2D(vGrassWorldPos.xz * 0.22 + vec2(vGrassWorldPos.y * 0.3, 0.0));
+-           vec3 rockDark = ${
+-             isCoastal
+-               ? 'vec3(0.14, 0.145, 0.125)'
+-               : isHighland || isWinter
+-                 ? 'vec3(0.11, 0.09, 0.07)'
+-                 : 'vec3(0.12, 0.10, 0.078)'
+-           };
+-           vec3 rockLight = ${
+-             isCoastal
+-               ? 'vec3(0.36, 0.345, 0.295)'
+-               : isHighland || isWinter
+-                 ? 'vec3(0.30, 0.26, 0.20)'
+-                 : 'vec3(0.32, 0.28, 0.22)'
+-           };
+-           vec3 rockCol = mix(rockDark, rockLight, rockCracks);
+-          ${isCoastal ? `
+-          // Horizontal sedimentary strata bands on coastal cliff faces,
+-          // matching the sea stacks / castle promontory palette.
+-          float strataBand = floor(vGrassWorldPos.y / 2.4 + rockNoiseCoarse * 0.6);
+-          float bandPick = fract(strataBand * 0.6180339887);
+-          vec3 strataCol = bandPick < 0.33
+-            ? vec3(0.23, 0.16, 0.11)
+-            : bandPick < 0.66
+-              ? vec3(0.16, 0.15, 0.10)
+-              : vec3(0.28, 0.19, 0.12);
+-          rockCol = mix(rockCol, strataCol, 0.72);
+-          // Dark wet band near the waterline.
+-          rockCol = mix(vec3(0.05, 0.048, 0.045), rockCol, smoothstep(-1.0, 2.2, vGrassWorldPos.y));
+-          ` : ''}
+-           rockCol *= mix(0.92, 1.07, microGrit);
+-           // Sedimentary chalk/slate fracture seams
+-           float seamDark = 1.0 - smoothstep(0.84, 0.96, abs(sin(vGrassWorldPos.y * 2.1 + rockNoiseCoarse * 3.8))) * 0.28;
+-           rockCol *= seamDark;
+-           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.82' : isWinter ? '0.72' : '0.78'});
++           vec3 bedCols[6] = vec3[6](${bedCols});
++           // Warp height by coarse noise so beds undulate and pinch out.
++           float bedY = vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 3.4;
++           float bedFloat = bedY / ${'3.1'};
++           float bedIndex = floor(bedFloat);
++           float bedFrac = fract(bedFloat);
++           float bedHash = grassHash21(vec2(bedIndex, 7.31));
++           // Per-band contrast + a darker bedding-plane seam at bed bases.
++           vec3 rockCol = bedCols[int(mod(bedIndex, 6.0))];
++           rockCol *= 0.88 + bedHash * 0.24;
++           rockCol *= 0.78 + 0.22 * smoothstep(0.0, 0.16, bedFrac);
++           // Block facets: quantised cells shift tone like jointed blocks.
++           vec3 blockCell = floor(vec3(vGrassWorldPos.x * 0.32, vGrassWorldPos.y * 0.3, vGrassWorldPos.z * 0.32));
++           float blockHash = grassHash21(blockCell.xz + blockCell.yy * 17.0);
++           rockCol *= 0.9 + blockHash * 0.2;
++           // Vertical joints: noise stretched vertically, thresholded dark.
++           float jointNoise = grassNoise2D(vec2((vGrassWorldPos.x + vGrassWorldPos.z) * 0.55, vGrassWorldPos.y * 0.035));
++           float joint = smoothstep(0.62, 0.78, jointNoise) * ${CLIFF_TUNING.jointStrength.toFixed(2)};
++           rockCol = mix(rockCol, ${'${lin(cliffPal.joint)}'}, joint);
++           // Weathering stains running down the face.
++           float stainNoise = grassNoise2D(vec2((vGrassWorldPos.x - vGrassWorldPos.z) * 0.22, vGrassWorldPos.y * 0.06));
++           rockCol = mix(rockCol, ${'${lin(cliffPal.stain)}'}, smoothstep(0.58, 0.85, stainNoise) * 0.35);
++           ${isCoastal ? `// Dark wet band near the waterline.
++           rockCol = mix(${lin(cliffPal.wet)}, rockCol, smoothstep(-1.0, 2.2, vGrassWorldPos.y));` : ''}
++           // Scree/talus where the face eases at its foot.
++           float screeMask = (1.0 - smoothstep(0.3, 0.62, hillSlope)) * smoothstep(0.35, 0.7, rockNoiseFine);
++           rockCol = mix(rockCol, ${'${lin(cliffPal.scree)}'}, screeMask * ${CLIFF_TUNING.screeStrength.toFixed(2)});
++           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.88' : '0.85'});
++           // Grass benches/ledges and gully streaks over the rock.
++           float bench = smoothstep(0.45, 0.85, vGrassWorldNormal.y);
++           float gully = smoothstep(0.62, 0.92, rockNoiseCoarse) * smoothstep(0.15, 0.5, vGrassWorldNormal.y);
++           float ledgeGrass = max(bench, gully * 0.8) * ${CLIFF_TUNING.ledgeGrassStrength.toFixed(2)} * rockBlend;
++           vec3 ledgeCol = mix(${'${lin(cliffPal.ledgeGrass)}'}, ${'${lin(cliffPal.ledgeGrassLight)}'}, rockNoiseFine);
++           diffuseColor.rgb = mix(diffuseColor.rgb, ledgeCol, ledgeGrass);
++         }
+          }`
+       )
+       .replace(
+@@ -919,6 +931,7 @@ function buildStraightCorridorTerrainMesh(
+   mesh.castShadow = false;
+   return {
+     mesh,
++    cliffDressing: null,
+     sampleMeshHeight: (x: number, z: number) => track.groundHeightAt(x, z),
+   };
+ }
+@@ -932,7 +945,11 @@ function buildTerrainMesh(
+   textures: ProceduralTextureSet,
+   graphics: GraphicsConfig,
+   windUniforms: WindShaderUniforms
+-): { mesh: THREE.Mesh; sampleMeshHeight: (x: number, z: number) => number } {
++): {
++  mesh: THREE.Mesh;
++  cliffDressing: THREE.Mesh | null;
++  sampleMeshHeight: (x: number, z: number) => number;
++} {
+   if (track.routeId === 'test') {
+     return buildStraightCorridorTerrainMesh(track, textures, graphics, windUniforms);
+   }
+@@ -1056,7 +1073,35 @@ function buildTerrainMesh(
+   const mesh = new THREE.Mesh(geo, mat);
+   mesh.receiveShadow = graphics.shadowsEnabled;
+   mesh.castShadow = false;
+-  return { mesh, sampleMeshHeight: conformed.sampleMeshHeight };
++
++  // Cliff-face dressing: buttresses/ledges/scree on steep faces, merged
++  // into one mesh. Visual only; kept clear of the road corridor.
++  const cliffSamples: CliffSample[] = [];
++  const roadPts = track.points;
++  for (let i = 0; i < pos.count; i++) {
++    const ny = normAttr.getY(i);
++    const steep = 1 - ny;
++    const y = pos.getY(i);
++    if (steep < 0.34 || y < 2.5) continue;
++    const x = pos.getX(i);
++    const z = pos.getZ(i);
++    let minRoad = Infinity;
++    for (let k = 0; k < roadPts.length; k += 4) {
++      const dx = x - roadPts[k].x;
++      const dz = z - roadPts[k].z;
++      const d2 = dx * dx + dz * dz;
++      if (d2 < minRoad) minRoad = d2;
++    }
++    if (minRoad < CLIFF_TUNING.roadClearanceM * CLIFF_TUNING.roadClearanceM) continue;
++    cliffSamples.push({
++      x, y, z,
++      nx: normAttr.getX(i), ny, nz: normAttr.getZ(i),
++      seed: hash2D(Math.floor(x * 1.7), Math.floor(z * 1.7)) * 100,
++    });
++  }
++  const cliffDressing = buildCliffDressingMesh(cliffSamples, track.routeId, graphics.quality);
++
++  return { mesh, cliffDressing, sampleMeshHeight: conformed.sampleMeshHeight };
+ }
+ 
+ /**
+@@ -1787,7 +1832,7 @@ export function createWorldFloraSystem(
+   group.add(terrainLayerGroup, roadDetailsGroup, treesAndBushesGroup, grassAndFlowersGroup);
+ 
+   // 1. Terrain & Raised Tarmac Road with Sloped Embankment Skirt
+-  const { mesh: terrainMesh, sampleMeshHeight } = buildTerrainMesh(
++  const { mesh: terrainMesh, cliffDressing, sampleMeshHeight } = buildTerrainMesh(
+     track,
+     textures,
+     graphics,
+@@ -1795,6 +1840,10 @@ export function createWorldFloraSystem(
+   );
+   terrainLayerGroup.add(terrainMesh);
+   disposables.push(terrainMesh.geometry, terrainMesh.material as THREE.Material);
++  if (cliffDressing) {
++    terrainLayerGroup.add(cliffDressing);
++    disposables.push(cliffDressing.geometry, cliffDressing.material as THREE.Material);
++  }
+ 
+   const { mesh: roadMesh, material: roadMaterial } = buildRoadMesh(
+     track,
+diff --git a/src/game/storybookStyle.test.ts b/src/game/storybookStyle.test.ts
+index 07d2140..74e249e 100644
+--- a/src/game/storybookStyle.test.ts
++++ b/src/game/storybookStyle.test.ts
+@@ -19,6 +19,10 @@ import {
+   coastalStrataBandIndex,
+   coastalStrataColour,
+   seaStackProfile,
++  cliffBedAt,
++  cliffBedColour,
++  cliffLedgeGrassWeight,
++  cliffPaletteFor,
+ } from './storybookStyle';
+ 
+ test('storybook grade is strongest in daylight and eases off at night', () => {
+@@ -167,3 +171,28 @@ test('coastal strata bands are horizontal, deterministic and cycle the palette',
+   );
+   assert.ok(COASTAL_LANDMARK_STYLE.strata.length >= 5);
+ });
++
++test('cliff bedding is irregular, not metronome stripes', () => {
++  const thicknesses = new Set<string>();
++  for (let y = -20; y < 90; y += 1.3) {
++    const { frac, thickness } = cliffBedAt(y);
++    assert.ok(frac >= 0 && frac < 1, `frac in range at y=${y}`);
++    assert.ok(thickness > 1.2 && thickness < 6, `thickness sane: ${thickness}`);
++    thicknesses.add(thickness.toFixed(2));
++  }
++  assert.ok(thicknesses.size > 8, `varied bed thicknesses, got ${thicknesses.size}`);
++});
++
++test('cliff palettes differ per biome: limestone dales, strata coastal', () => {
++  assert.notEqual(cliffBedColour('dales', 20), cliffBedColour('coastal', 20));
++  assert.equal(cliffPaletteFor('nowhere').beds, cliffPaletteFor('dales').beds);
++  for (const route of ['dales', 'coastal', 'highland', 'winter']) {
++    assert.equal(cliffPaletteFor(route).beds.length, 6);
++  }
++});
++
++test('ledge grass covers benches, not sheer faces', () => {
++  assert.ok(cliffLedgeGrassWeight(0.95, 0.2) > 0.6, 'flat bench grasses over');
++  assert.equal(cliffLedgeGrassWeight(0.05, 0.2), 0, 'sheer face stays rock');
++  assert.ok(cliffLedgeGrassWeight(0.4, 0.95) > 0.2, 'gully streaks grass down');
++});
+diff --git a/src/game/storybookStyle.ts b/src/game/storybookStyle.ts
+index 3a4c832..3aa4d19 100644
+--- a/src/game/storybookStyle.ts
++++ b/src/game/storybookStyle.ts
+@@ -379,3 +379,142 @@ export function coastalStrataBandIndex(heightM: number, seed: number): number {
+ export function coastalStrataColour(heightM: number, seed: number): string {
+   return COASTAL_LANDMARK_STYLE.strata[coastalStrataBandIndex(heightM, seed)];
+ }
++
++/**
++ * Cliff faces (cliff-face pass): Malham Cove-style limestone for the
++ * Dales — pale grey blocky beds, vertical joints, benches with grass,
++ * scree at the base — with red-brown strata on Coastal and warm crag
++ * rock on Highland. Bedding is irregular: band thickness and contrast
++ * vary per band (hash of band index), never metronome stripes.
++ */
++export interface CliffPalette {
++  /** Main face tones, cycled by bedding band. */
++  beds: string[];
++  /** Dark vertical joint / crack colour. */
++  joint: string;
++  /** Weathering stain tint. */
++  stain: string;
++  /** Scree / talus at the cliff foot. */
++  scree: string;
++  /** Grass on ledges, benches and the top lip. */
++  ledgeGrass: string;
++  ledgeGrassLight: string;
++  /** Wet band at coastal waterline (unused inland). */
++  wet: string;
++}
++
++export const CLIFF_PALETTES: Record<string, CliffPalette> = {
++  dales: {
++    beds: ['#b8b4a8', '#a9a79c', '#c2beb2', '#9d9c92', '#b0aa9c', '#a3a094'],
++    joint: '#5c5a52', stain: '#8a7f6a', scree: '#a49c8c',
++    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#4c4a44',
++  },
++  coastal: {
++    beds: ['#7a5a40', '#8a6547', '#6b4e38', '#94704e', '#75543c', '#83603f'],
++    joint: '#453325', stain: '#5d4630', scree: '#8d7a63',
++    ledgeGrass: '#5f9c3e', ledgeGrassLight: '#83b84e', wet: '#33291f',
++  },
++  highland: {
++    beds: ['#8a7a64', '#7a6a56', '#96856c', '#6f6050', '#857257', '#7d6c58'],
++    joint: '#4c4234', stain: '#6a5a44', scree: '#93836c',
++    ledgeGrass: '#57963e', ledgeGrassLight: '#7fb84a', wet: '#40382c',
++  },
++  autumn: {
++    beds: ['#8f7c62', '#7e6c54', '#9c8a6c', '#75634e', '#8a7558', '#7d6a52'],
++    joint: '#4e4232', stain: '#6d5a40', scree: '#97856a',
++    ledgeGrass: '#7d9440', ledgeGrassLight: '#a3b84e', wet: '#42382a',
++  },
++  procedural: {
++    beds: ['#b0aa9c', '#a29e92', '#bab4a6', '#989488', '#a8a294', '#9c988c'],
++    joint: '#58564e', stain: '#867c68', scree: '#a09888',
++    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#4a4842',
++  },
++  winter: {
++    beds: ['#9aa0a4', '#8b9296', '#a6abae', '#828a8e', '#949a9c', '#8a9092'],
++    joint: '#4e5458', stain: '#6d7478', scree: '#a8adb0',
++    ledgeGrass: '#dfe6ea', ledgeGrassLight: '#f2f6f8', wet: '#3c4246',
++  },
++  downtown: {
++    beds: ['#a8a294', '#989488', '#b2ac9e', '#8f8b80', '#a29c8e', '#969184'],
++    joint: '#55534c', stain: '#7d7462', scree: '#9c9484',
++    ledgeGrass: '#5d9c3e', ledgeGrassLight: '#84ba4e', wet: '#48463f',
++  },
++};
++
++export function cliffPaletteFor(routeId: string): CliffPalette {
++  return CLIFF_PALETTES[routeId] ?? CLIFF_PALETTES.dales;
++}
++
++export const CLIFF_TUNING = {
++  /** Mean bedding band thickness, metres (actual varies 0.55x–1.7x). */
++  bedThicknessM: 3.1,
++  /** How strongly vertical joints darken the face (0..1). */
++  jointStrength: 0.55,
++  /** Grass takeover on benches/ledges (0..1). */
++  ledgeGrassStrength: 0.85,
++  /** Scree blend strength at the cliff foot (0..1). */
++  screeStrength: 0.8,
++  /** Buttress dressing counts by quality (merged, one draw call). */
++  buttressCount: { high: 240, medium: 150, low: 70 },
++  /** Minimum distance from road centreline for dressing, metres. */
++  roadClearanceM: 15,
++} as const;
++
++function cliffHash(n: number): number {
++  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
++  return s - Math.floor(s);
++}
++
++/**
++ * Irregular bedding: cumulative band boundaries with per-band thickness
++ * 0.55x–1.7x the mean, so beds are never evenly spaced stripes.
++ * Returns band index and fraction through the band for a height.
++ */
++export function cliffBedAt(heightM: number): { band: number; frac: number; thickness: number } {
++  const mean = CLIFF_TUNING.bedThicknessM;
++  // Walk bands from a datum; heights in-game stay within +-120 m.
++  let band = Math.floor(heightM / mean);
++  let start = 0;
++  // Cumulative boundary of `band` computed from band 0 with hashed widths.
++  const boundary = (b: number): number => {
++    let y = 0;
++    if (b >= 0) {
++      for (let i = 0; i < b; i++) y += mean * (0.55 + cliffHash(i) * 1.15);
++    } else {
++      for (let i = -1; i >= b; i--) y -= mean * (0.55 + cliffHash(i) * 1.15);
++    }
++    return y;
++  };
++  start = boundary(band);
++  let thickness = mean * (0.55 + cliffHash(band) * 1.15);
++  // Correct the estimate (hashed widths drift from the mean grid).
++  while (heightM < start) {
++    band -= 1;
++    thickness = mean * (0.55 + cliffHash(band) * 1.15);
++    start -= thickness;
++  }
++  while (heightM >= start + thickness) {
++    start += thickness;
++    band += 1;
++    thickness = mean * (0.55 + cliffHash(band) * 1.15);
++  }
++  return { band, frac: (heightM - start) / thickness, thickness };
++}
++
++export function cliffBedColour(routeId: string, heightM: number, seed = 0): string {
++  const pal = cliffPaletteFor(routeId);
++  const { band } = cliffBedAt(heightM + seed * 7.3);
++  const n = pal.beds.length;
++  return pal.beds[((band % n) + n) % n];
++}
++
++/**
++ * How much of a face reads as grass-covered bench/ledge vs bare rock,
++ * from surface normal Y (1 = flat) and patch noise 0..1. Flat benches
++ * grass over; sheer faces stay rock; gully noise lets grass streak down.
++ */
++export function cliffLedgeGrassWeight(normalY: number, patchNoise: number): number {
++  const bench = smoothstep01((normalY - 0.45) / 0.4);
++  const gully = smoothstep01((patchNoise - 0.62) / 0.3) * smoothstep01((normalY - 0.15) / 0.35);
++  return clamp01(Math.max(bench, gully * 0.8)) * CLIFF_TUNING.ledgeGrassStrength;
++}
+-- 
+2.43.0
+

@@ -142,3 +142,34 @@ test('createCoastalLandmarksSystem builds all 3 named landmark groups, animates,
   emptySys.dispose();
   textures.dispose();
 });
+
+test('castle and sea stacks use vertex-colour facets, no brick texture, merged meshes', () => {
+  const coastal = createTrackData('coastal');
+  const textures = createMockTextureSet();
+  const graphics = getGraphicsConfig('high');
+  const sys = createCoastalLandmarksSystem(coastal, textures, graphics);
+
+  for (const name of ['DuncansbySeaStacks', 'KeissCastleRuin']) {
+    const root = sys.group.getObjectByName(name);
+    assert.ok(root, `missing ${name}`);
+    let meshes = 0;
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      meshes++;
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      if (mat.isMeshStandardMaterial) {
+        assert.equal(mat.map, null, `${name} must not use the brick/stone texture`);
+        assert.equal(mat.vertexColors, true, `${name} colour comes from vertices`);
+      }
+      assert.ok(
+        mesh.geometry.attributes.color,
+        `${name} geometry carries vertex colours`
+      );
+    });
+    assert.ok(meshes <= 16, `${name} stays merged (got ${meshes} meshes)`);
+  }
+  sys.dispose();
+  textures.dispose();
+});
+

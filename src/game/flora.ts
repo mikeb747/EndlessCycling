@@ -42,9 +42,12 @@ import {
 } from './shoulderDebris';
 import { isHighlandRoute } from './biomes';
 import { WORKOUT_ZONE_COLORS } from './workoutRoute';
+import { buildCliffDressingMesh, type CliffSample } from './cliffFace';
 import {
   AUTUMN_ACCENT_COLOURS,
   AUTUMN_ACCENT_TREE_FRACTION,
+  CLIFF_TUNING,
+  cliffPaletteFor,
   foliageVertexJitter,
   STORYBOOK_CANOPY_SEGMENTS,
 } from './storybookStyle';
@@ -166,7 +169,15 @@ function attachGrassFieldShading(
   const isCoastal = routeId === 'coastal';
   const isHighland = isHighlandRoute(routeId);
   const isWinter = routeId === 'winter';
-  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v3`;
+  // Cliff-face pass: per-biome rock palette (limestone / coastal strata /
+  // highland crag) converted to linear RGB for shader injection.
+  const cliffPal = cliffPaletteFor(routeId);
+  const lin = (hex: string) => {
+    const c = new THREE.Color(hex);
+    return `vec3(${c.r.toFixed(3)}, ${c.g.toFixed(3)}, ${c.b.toFixed(3)})`;
+  };
+  const bedCols = cliffPal.beds.map(lin).join(', ');
+  material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v5-cliff`;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = uniforms.uWindTime;
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
@@ -229,8 +240,7 @@ function attachGrassFieldShading(
          float hillSlope = clamp(1.0 - vGrassWorldNormal.y, 0.0, 1.0);
          float rockNoiseCoarse = grassNoise2D(vGrassWorldPos.xz * 0.065 + vec2(vGrassWorldPos.y * 0.14, 0.0));
          float rockNoiseFine = grassNoise2D(vGrassWorldPos.xz * 0.24 - vec2(0.0, vGrassWorldPos.y * 0.36));
-         float rockStrata = sin(vGrassWorldPos.y * 1.45 + rockNoiseCoarse * 5.2) * 0.5 + 0.5;
-         float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine * 0.62 + rockStrata * 0.38);
+         float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine);
 
          float slopeRockThreshold = ${isCoastal ? '0.085' : isHighland ? '0.17' : isWinter ? '0.19' : '0.18'};
          float slopeRockMask = smoothstep(slopeRockThreshold, slopeRockThreshold + 0.14, hillSlope + (rockNoiseCoarse - 0.5) * 0.035);
@@ -304,29 +314,47 @@ function attachGrassFieldShading(
            }
          }
 
-         // Blend stratified coastal chalk or weathered dark mountain granite onto steep faces & high rocky summits (linear RGB)
+         // Cliff faces: irregular bedding bands (hashed thickness, never
+         // metronome stripes), vertical joints, block facets, weathering
+         // stains, grass benches and scree — Malham limestone in the
+         // Dales, red-brown strata on Coastal, warm crag on Highland.
          if (rockBlend > 0.01) {
-           float microGrit = grassNoise2D(vGrassWorldPos.xz * 0.22 + vec2(vGrassWorldPos.y * 0.3, 0.0));
-           vec3 rockDark = ${
-             isCoastal
-               ? 'vec3(0.14, 0.145, 0.125)'
-               : isHighland || isWinter
-                 ? 'vec3(0.11, 0.09, 0.07)'
-                 : 'vec3(0.12, 0.10, 0.078)'
-           };
-           vec3 rockLight = ${
-             isCoastal
-               ? 'vec3(0.36, 0.345, 0.295)'
-               : isHighland || isWinter
-                 ? 'vec3(0.30, 0.26, 0.20)'
-                 : 'vec3(0.32, 0.28, 0.22)'
-           };
-           vec3 rockCol = mix(rockDark, rockLight, rockCracks);
-           rockCol *= mix(0.92, 1.07, microGrit);
-           // Sedimentary chalk/slate fracture seams
-           float seamDark = 1.0 - smoothstep(0.84, 0.96, abs(sin(vGrassWorldPos.y * 2.1 + rockNoiseCoarse * 3.8))) * 0.28;
-           rockCol *= seamDark;
-           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.82' : isWinter ? '0.72' : '0.78'});
+           vec3 bedCols[6] = vec3[6](${bedCols});
+           // Warp height by coarse noise so beds undulate and pinch out.
+           float bedY = vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 3.4;
+           float bedFloat = bedY / ${CLIFF_TUNING.bedThicknessM.toFixed(1)};
+           float bedIndex = floor(bedFloat);
+           float bedFrac = fract(bedFloat);
+           float bedHash = grassHash21(vec2(bedIndex, 7.31));
+           // Per-band contrast + a darker bedding-plane seam at bed bases.
+           int bedSlot = int(mod(bedIndex, 6.0));
+           if (bedSlot < 0) bedSlot += 6;
+           vec3 rockCol = bedCols[bedSlot];
+           rockCol *= 0.88 + bedHash * 0.24;
+           rockCol *= 0.78 + 0.22 * smoothstep(0.0, 0.16, bedFrac);
+           // Block facets: quantised cells shift tone like jointed blocks.
+           vec3 blockCell = floor(vec3(vGrassWorldPos.x * 0.32, vGrassWorldPos.y * 0.3, vGrassWorldPos.z * 0.32));
+           float blockHash = grassHash21(blockCell.xz + blockCell.yy * 17.0);
+           rockCol *= 0.9 + blockHash * 0.2;
+           // Vertical joints: noise stretched vertically, thresholded dark.
+           float jointNoise = grassNoise2D(vec2((vGrassWorldPos.x + vGrassWorldPos.z) * 0.55, vGrassWorldPos.y * 0.035));
+           float joint = smoothstep(0.62, 0.78, jointNoise) * ${CLIFF_TUNING.jointStrength.toFixed(2)};
+           rockCol = mix(rockCol, ${lin(cliffPal.joint)}, joint);
+           // Weathering stains running down the face.
+           float stainNoise = grassNoise2D(vec2((vGrassWorldPos.x - vGrassWorldPos.z) * 0.22, vGrassWorldPos.y * 0.06));
+           rockCol = mix(rockCol, ${lin(cliffPal.stain)}, smoothstep(0.58, 0.85, stainNoise) * 0.35);
+           ${isCoastal ? `// Dark wet band near the waterline.
+           rockCol = mix(${lin(cliffPal.wet)}, rockCol, smoothstep(-1.0, 2.2, vGrassWorldPos.y));` : ''}
+           // Scree/talus where the face eases at its foot.
+           float screeMask = (1.0 - smoothstep(0.3, 0.62, hillSlope)) * smoothstep(0.35, 0.7, rockNoiseFine);
+           rockCol = mix(rockCol, ${lin(cliffPal.scree)}, screeMask * ${CLIFF_TUNING.screeStrength.toFixed(2)});
+           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.88' : '0.85'});
+           // Grass benches/ledges and gully streaks over the rock.
+           float bench = smoothstep(0.45, 0.85, vGrassWorldNormal.y);
+           float gully = smoothstep(0.62, 0.92, rockNoiseCoarse) * smoothstep(0.15, 0.5, vGrassWorldNormal.y);
+           float ledgeGrass = max(bench, gully * 0.8) * ${CLIFF_TUNING.ledgeGrassStrength.toFixed(2)} * rockBlend;
+           vec3 ledgeCol = mix(${lin(cliffPal.ledgeGrass)}, ${lin(cliffPal.ledgeGrassLight)}, rockNoiseFine);
+           diffuseColor.rgb = mix(diffuseColor.rgb, ledgeCol, ledgeGrass);
          }`
       )
       .replace(
@@ -825,7 +853,11 @@ function buildStraightCorridorTerrainMesh(
   textures: ProceduralTextureSet,
   graphics: GraphicsConfig,
   windUniforms: WindShaderUniforms
-): { mesh: THREE.Mesh; sampleMeshHeight: (x: number, z: number) => number } {
+): {
+  mesh: THREE.Mesh;
+  cliffDressing: THREE.Mesh | null;
+  sampleMeshHeight: (x: number, z: number) => number;
+} {
   const pts = track.points;
   const n = pts.length;
   // Symmetric lateral cross-section stations from left valley wall (-170m) to right (+170m)
@@ -929,6 +961,7 @@ function buildStraightCorridorTerrainMesh(
   mesh.castShadow = false;
   return {
     mesh,
+    cliffDressing: null,
     sampleMeshHeight: (x: number, z: number) => track.groundHeightAt(x, z),
   };
 }
@@ -942,7 +975,11 @@ function buildTerrainMesh(
   textures: ProceduralTextureSet,
   graphics: GraphicsConfig,
   windUniforms: WindShaderUniforms
-): { mesh: THREE.Mesh; sampleMeshHeight: (x: number, z: number) => number } {
+): {
+  mesh: THREE.Mesh;
+  cliffDressing: THREE.Mesh | null;
+  sampleMeshHeight: (x: number, z: number) => number;
+} {
   if (track.routeId === 'test') {
     return buildStraightCorridorTerrainMesh(track, textures, graphics, windUniforms);
   }
@@ -974,7 +1011,7 @@ function buildTerrainMesh(
   geo.computeVertexNormals();
   const normAttr = geo.attributes.normal as THREE.BufferAttribute;
 
-  const colChalk = new THREE.Color('#9c9888');
+  const colChalk = new THREE.Color('#7d6248'); // coastal strata brown (was pale chalk)
   const colGranite = new THREE.Color('#7d6e5a');
 
   for (let i = 0; i < pos.count; i++) {
@@ -1066,7 +1103,39 @@ function buildTerrainMesh(
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = graphics.shadowsEnabled;
   mesh.castShadow = false;
-  return { mesh, sampleMeshHeight: conformed.sampleMeshHeight };
+
+  // Cliff-face dressing: buttresses/ledges/scree on steep faces, merged
+  // into one mesh. Visual only; kept clear of the road corridor.
+  const cliffSamples: CliffSample[] = [];
+  const roadPts = track.points;
+  for (let i = 0; i < pos.count; i++) {
+    const ny = normAttr.getY(i);
+    const steep = 1 - ny;
+    const y = pos.getY(i);
+    if (steep < 0.34 || y < 2.5) continue;
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    let minRoad = Infinity;
+    for (let k = 0; k < roadPts.length; k += 4) {
+      const dx = x - roadPts[k].x;
+      const dz = z - roadPts[k].z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < minRoad) minRoad = d2;
+    }
+    if (minRoad < CLIFF_TUNING.roadClearanceM * CLIFF_TUNING.roadClearanceM) continue;
+    cliffSamples.push({
+      x,
+      y,
+      z,
+      nx: normAttr.getX(i),
+      ny,
+      nz: normAttr.getZ(i),
+      seed: hash2D(Math.floor(x * 1.7), Math.floor(z * 1.7)) * 100,
+    });
+  }
+  const cliffDressing = buildCliffDressingMesh(cliffSamples, track.routeId, graphics.quality);
+
+  return { mesh, cliffDressing, sampleMeshHeight: conformed.sampleMeshHeight };
 }
 
 /**
@@ -1797,7 +1866,7 @@ export function createWorldFloraSystem(
   group.add(terrainLayerGroup, roadDetailsGroup, treesAndBushesGroup, grassAndFlowersGroup);
 
   // 1. Terrain & Raised Tarmac Road with Sloped Embankment Skirt
-  const { mesh: terrainMesh, sampleMeshHeight } = buildTerrainMesh(
+  const { mesh: terrainMesh, cliffDressing, sampleMeshHeight } = buildTerrainMesh(
     track,
     textures,
     graphics,
@@ -1805,6 +1874,10 @@ export function createWorldFloraSystem(
   );
   terrainLayerGroup.add(terrainMesh);
   disposables.push(terrainMesh.geometry, terrainMesh.material as THREE.Material);
+  if (cliffDressing) {
+    terrainLayerGroup.add(cliffDressing);
+    disposables.push(cliffDressing.geometry, cliffDressing.material as THREE.Material);
+  }
 
   const { mesh: roadMesh, material: roadMaterial } = buildRoadMesh(
     track,
