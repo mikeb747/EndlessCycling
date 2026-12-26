@@ -8,7 +8,9 @@ import {
   computeBlurredFarColorFromPixels,
   getTextureLodDistances,
   patchShaderWithDistanceTextureLod,
+  sharedLodFreezeUniforms,
   srgbChannelToLinear,
+  syncFrozenLodCameraUniforms,
 } from './textureLod';
 
 test('sky shader cloud layers drift slowly in clear/fog weather and accelerate noticeably during storms', () => {
@@ -134,4 +136,51 @@ test('distance texture LOD thresholds scale monotonically across quality tiers a
   patchShaderWithDistanceTextureLod(directShader, new THREE.Color(0.2, 0.3, 0.4), 50, 90);
   assert.equal(directShader.uniforms.uLodTexFadeStart.value, 50);
   assert.equal(directShader.uniforms.uLodTexFadeEnd.value, 90);
+
+  // Chained shader that already declares uLodFrozenViewAnchor must not trigger GLSL redefinition
+  const preDeclaredShader = {
+    uniforms: {} as Record<string, THREE.IUniform>,
+    fragmentShader: `#include <common>
+uniform vec3 uLodFrozenViewAnchor;
+#include <map_fragment>
+#include <normal_fragment_maps>`,
+  };
+  patchShaderWithDistanceTextureLod(preDeclaredShader, new THREE.Color(0.2, 0.3, 0.4), 50, 90);
+  const declMatches = preDeclaredShader.fragmentShader.match(/uniform\s+vec3\s+uLodFrozenViewAnchor\s*;/g) ?? [];
+  assert.equal(declMatches.length, 1, 'uLodFrozenViewAnchor must be declared exactly once');
+});
+
+test('syncFrozenLodCameraUniforms locks shader LOD distance to the frozen Noclip snapshot camera position', () => {
+  const frozenPos = new THREE.Vector3(12, 3.5, -40);
+  const distantTreeWorldPos = new THREE.Vector3(12, 3.5, 110); // 150m away from frozen camera
+  const expectedFrozenDist = distantTreeWorldPos.distanceTo(frozenPos); // 150m
+
+  // Noclip camera flies right up to 4m away from the distant tree and rotates
+  const noclipCam = new THREE.PerspectiveCamera(70, 1.6, 0.1, 1000);
+  noclipCam.position.set(14, 5, 106);
+  noclipCam.lookAt(distantTreeWorldPos);
+  noclipCam.updateMatrixWorld();
+
+  syncFrozenLodCameraUniforms(true, noclipCam, frozenPos);
+  assert.equal(sharedLodFreezeUniforms.uLodFreezeActive.value, 1);
+
+  // In Three.js fragment shader: vViewPosition = - (viewMatrix * worldPos).xyz
+  const mvPos = distantTreeWorldPos.clone().applyMatrix4(noclipCam.matrixWorldInverse);
+  const vViewPosition = mvPos.clone().negate();
+
+  // Shader evaluates length(vViewPosition + uLodFrozenViewAnchor)
+  const shaderEvaluatedDist = vViewPosition
+    .clone()
+    .add(sharedLodFreezeUniforms.uLodFrozenViewAnchor.value)
+    .length();
+
+  assert.ok(
+    Math.abs(shaderEvaluatedDist - expectedFrozenDist) < 1e-5,
+    `Expected frozen LOD distance ${expectedFrozenDist}, got ${shaderEvaluatedDist}`
+  );
+
+  // Exiting Noclip resets uLodFrozenViewAnchor to (0,0,0) and uLodFreezeActive to 0
+  syncFrozenLodCameraUniforms(false, noclipCam, frozenPos);
+  assert.equal(sharedLodFreezeUniforms.uLodFreezeActive.value, 0);
+  assert.equal(sharedLodFreezeUniforms.uLodFrozenViewAnchor.value.length(), 0);
 });

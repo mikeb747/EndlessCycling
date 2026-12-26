@@ -1,6 +1,7 @@
 import {
   DEFAULT_ROUTE_ID,
   getBiomeDefinition,
+  isHighlandRoute,
   isRouteId,
   type BiomeDefinition,
 } from './biomes';
@@ -983,7 +984,7 @@ export function createTrackData(
       ? 11
       : routeId === 'coastal'
         ? 29
-        : routeId === 'highland'
+        : isHighlandRoute(routeId)
           ? 47
           : routeId === 'autumn'
             ? 73
@@ -1065,7 +1066,7 @@ export function createTrackData(
         0.48 +
         curveRatio * 0.58 +
         slopeRatio * 0.44 +
-        (routeId === 'highland' || routeId === 'procedural' ? 0.26 : 0.06) +
+        (isHighlandRoute(routeId) || routeId === 'procedural' ? 0.26 : 0.06) +
         hash2D(segIdx + routeSeed, 1033) * 0.62,
       mossy_verge:
         0.44 +
@@ -1086,7 +1087,7 @@ export function createTrackData(
         woodRatio * 0.34 +
         curveRatio * 0.32 +
         (nearBridge ? 0.32 : 0) +
-        (routeId === 'highland' || routeId === 'autumn' || routeId === 'procedural'
+        (isHighlandRoute(routeId) || routeId === 'autumn' || routeId === 'procedural'
           ? 0.22
           : 0.1) +
         hash2D(segIdx + routeSeed, 1087) * 0.58,
@@ -1561,7 +1562,7 @@ export function createTrackData(
       return landY * (1 - seaDrop) + seaFloor * seaDrop;
     }
 
-    if (routeId === 'highland') {
+    if (isHighlandRoute(routeId)) {
       // Towering Scottish mountain peaks on outer rim + sunken central loch basin at (130, -25)
       const rimFactor = smoothstep(185, 410, radial);
       const peaks =
@@ -1718,7 +1719,7 @@ export function createTrackData(
       return 'meadow';
     }
 
-    if (routeId === 'highland' || routeId === 'procedural') {
+    if (isHighlandRoute(routeId) || routeId === 'procedural') {
       // Alpine heather ('clover') & bracken ('wheat') moors with pine stands
       const hNoise = valueNoise2D(x * 0.013 - 1.7, z * 0.013 + 4.2);
       if (hNoise > 0.68) return 'woodland';

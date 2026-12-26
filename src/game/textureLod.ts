@@ -149,6 +149,42 @@ export function getTextureLodDistances(
 }
 
 /**
+ * Shared uniforms across all distance-LOD materials so Noclip mode (Key '4') can freeze
+ * texture & procedural detail evaluation at the snapshot camera position without compiling
+ * separate shader programs or adding extra vertex varyings.
+ */
+export const sharedLodFreezeUniforms = {
+  /** View-space vector from current camera to the frozen snapshot camera ((0,0,0) when not frozen) */
+  uLodFrozenViewAnchor: { value: new THREE.Vector3(0, 0, 0) },
+  /** 1.0 when Noclip LOD freeze is active, 0.0 otherwise */
+  uLodFreezeActive: { value: 0 },
+  /** World-space camera position captured when Noclip was activated */
+  uLodFrozenWorldPos: { value: new THREE.Vector3(0, 0, 0) },
+};
+
+/**
+ * Updates the shared frozen LOD camera uniforms for the current frame.
+ * When `frozen` is true (Noclip mode), `vViewPosition + uLodFrozenViewAnchor` has the exact
+ * Euclidean length of the fragment's distance to `frozenWorldPos`.
+ */
+export function syncFrozenLodCameraUniforms(
+  frozen: boolean,
+  camera: THREE.Camera,
+  frozenWorldPos: THREE.Vector3
+): void {
+  sharedLodFreezeUniforms.uLodFreezeActive.value = frozen ? 1 : 0;
+  if (frozen) {
+    sharedLodFreezeUniforms.uLodFrozenWorldPos.value.copy(frozenWorldPos);
+    camera.updateMatrixWorld();
+    sharedLodFreezeUniforms.uLodFrozenViewAnchor.value
+      .copy(frozenWorldPos)
+      .applyMatrix4(camera.matrixWorldInverse);
+  } else {
+    sharedLodFreezeUniforms.uLodFrozenViewAnchor.value.set(0, 0, 0);
+  }
+}
+
+/**
  * Injects distance-based texture cutoff and seamless blurred far-color blending into a
  * Three.js standard/physical shader program. Beyond `fadeEnd`, texture2D(map) and bumpMap
  * fetches are skipped completely and replaced by the precomputed blurred linear texture color.
@@ -165,18 +201,22 @@ export function patchShaderWithDistanceTextureLod(
   shader.uniforms.uLodFarTexColor = { value: textureAverageLinear.clone() };
   shader.uniforms.uLodTexFadeStart = { value: fadeStart };
   shader.uniforms.uLodTexFadeEnd = { value: fadeEnd };
+  shader.uniforms.uLodFrozenViewAnchor = sharedLodFreezeUniforms.uLodFrozenViewAnchor;
 
+  const needsFrozenAnchorDecl = !shader.fragmentShader.includes('uLodFrozenViewAnchor');
   shader.fragmentShader = shader.fragmentShader
     .replace(
       '#include <common>',
       `#include <common>
        uniform vec3 uLodFarTexColor;
        uniform float uLodTexFadeStart;
-       uniform float uLodTexFadeEnd;`
+       uniform float uLodTexFadeEnd;${
+         needsFrozenAnchorDecl ? '\n       uniform vec3 uLodFrozenViewAnchor;' : ''
+       }`
     )
     .replace(
       '#include <map_fragment>',
-      `float vLodCamDist = length(vViewPosition);
+      `float vLodCamDist = length(vViewPosition + uLodFrozenViewAnchor);
        float vLodTexWeight = 1.0 - smoothstep(uLodTexFadeStart, uLodTexFadeEnd, vLodCamDist);
        #ifdef USE_MAP
          vec4 sampledDiffuseColor;

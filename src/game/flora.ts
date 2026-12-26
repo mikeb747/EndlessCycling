@@ -33,14 +33,21 @@ import {
   type PuddleSimulationState,
 } from './puddles';
 import type { AmbientTreeAnchor } from './ambientAudioModel';
-import { attachDistanceTextureLod } from './textureLod';
+import { attachDistanceTextureLod, sharedLodFreezeUniforms } from './textureLod';
 import { computeProceduralWindState } from './rideFeel';
 import { createCatEyeStudsSystem, createRoadVergeBlendSystem } from './roadDetails';
 import {
   createRoadsideShoulderDebrisSystem,
   type RoadsideShoulderDebrisSystem,
 } from './shoulderDebris';
+import { isHighlandRoute } from './biomes';
 import { WORKOUT_ZONE_COLORS } from './workoutRoute';
+import {
+  AUTUMN_ACCENT_COLOURS,
+  AUTUMN_ACCENT_TREE_FRACTION,
+  foliageVertexJitter,
+  STORYBOOK_CANOPY_SEGMENTS,
+} from './storybookStyle';
 import type { AtmosphereState, GraphicsConfig, RouteId, WeatherMode } from './types';
 
 /** Vertical clearance of High-preset tarmac leaf decals above road surface (Layer 2: +14mm). */
@@ -105,6 +112,8 @@ function attachWindSway(
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
     shader.uniforms.uWindDir = uniforms.uWindDir;
     shader.uniforms.uWindGust = uniforms.uWindGust;
+    shader.uniforms.uLodFreezeActive = sharedLodFreezeUniforms.uLodFreezeActive;
+    shader.uniforms.uLodFrozenWorldPos = sharedLodFreezeUniforms.uLodFrozenWorldPos;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -112,7 +121,9 @@ function attachWindSway(
          uniform float uWindTime;
          uniform float uWindStrength;
          uniform vec2 uWindDir;
-         uniform float uWindGust;`
+         uniform float uWindGust;
+         uniform float uLodFreezeActive;
+         uniform vec3 uLodFrozenWorldPos;`
       )
       .replace(
         '#include <begin_vertex>',
@@ -122,7 +133,8 @@ function attachWindSway(
          #ifdef USE_INSTANCING
            wpInst = instanceMatrix * wpInst;
          #endif
-         float windCamDist = length(cameraPosition - (modelMatrix * wpInst).xyz);
+         vec3 windLodAnchor = uLodFreezeActive > 0.5 ? uLodFrozenWorldPos : cameraPosition;
+         float windCamDist = length(windLodAnchor - (modelMatrix * wpInst).xyz);
          float windDistFade = 1.0 - smoothstep(65.0, 98.0, windCamDist);
          if (windDistFade > 0.001 && windLift > 0.0) {
            float gustTrav = dot(wpInst.xz, uWindDir) * 0.085;
@@ -152,12 +164,13 @@ function attachGrassFieldShading(
 ) {
   const isHigh = shadingLevel === 2;
   const isCoastal = routeId === 'coastal';
-  const isHighland = routeId === 'highland';
+  const isHighland = isHighlandRoute(routeId);
   const isWinter = routeId === 'winter';
   material.customProgramCacheKey = () => `grass-field-shading-L${shadingLevel}-${routeId}-v3`;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = uniforms.uWindTime;
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
+    shader.uniforms.uLodFrozenViewAnchor = sharedLodFreezeUniforms.uLodFrozenViewAnchor;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -174,12 +187,15 @@ function attachGrassFieldShading(
          vGrassWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
       );
 
+    const needsGrassAnchorDecl = !shader.fragmentShader.includes('uLodFrozenViewAnchor');
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
          uniform float uWindTime;
-         uniform float uWindStrength;
+         uniform float uWindStrength;${
+           needsGrassAnchorDecl ? '\n         uniform vec3 uLodFrozenViewAnchor;' : ''
+         }
          varying vec3 vGrassWorldPos;
          varying vec3 vGrassWorldNormal;
 
@@ -203,7 +219,7 @@ function attachGrassFieldShading(
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-         float grassCamDist = length(vViewPosition);
+         float grassCamDist = length(vViewPosition + uLodFrozenViewAnchor);
          // Smoothly attenuate high-frequency blade/snow detail with distance and early-out far hillsides (>240m)
          float nearFade = 1.0 - smoothstep(18.0, 95.0, grassCamDist);
          float midFade = 1.0 - smoothstep(55.0, 240.0, grassCamDist);
@@ -345,6 +361,8 @@ function attachLeafCanopyShading(
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
     shader.uniforms.uWindDir = uniforms.uWindDir;
     shader.uniforms.uWindGust = uniforms.uWindGust;
+    shader.uniforms.uLodFreezeActive = sharedLodFreezeUniforms.uLodFreezeActive;
+    shader.uniforms.uLodFrozenWorldPos = sharedLodFreezeUniforms.uLodFrozenWorldPos;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -354,6 +372,8 @@ function attachLeafCanopyShading(
          uniform float uWindStrength;
          uniform vec2 uWindDir;
          uniform float uWindGust;
+         uniform float uLodFreezeActive;
+         uniform vec3 uLodFrozenWorldPos;
          varying vec3 vLeafLocalPos;
          varying vec3 vLeafWorldNormal;
          varying vec3 vLeafViewNormal;
@@ -369,7 +389,8 @@ function attachLeafCanopyShading(
            wpInst = instanceMatrix * wpInst;
          #endif
          vLeafSeed = fract(sin(dot(wpInst.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
-         float leafCamDist = length(cameraPosition - (modelMatrix * wpInst).xyz);
+         vec3 leafLodAnchor = uLodFreezeActive > 0.5 ? uLodFrozenWorldPos : cameraPosition;
+         float leafCamDist = length(leafLodAnchor - (modelMatrix * wpInst).xyz);
          float leafWindFade = 1.0 - smoothstep(65.0, 98.0, leafCamDist);
          if (leafWindFade > 0.001) {
            float gustTrav = dot(wpInst.xz, uWindDir) * 0.075;
@@ -485,6 +506,9 @@ function attachBarkShading(
   material.customProgramCacheKey = () =>
     `oak-bark-shading-L${level}-${windUniforms ? 'wind-v2' : 'static'}`;
   material.onBeforeCompile = (shader) => {
+    shader.uniforms.uLodFrozenViewAnchor = sharedLodFreezeUniforms.uLodFrozenViewAnchor;
+    shader.uniforms.uLodFreezeActive = sharedLodFreezeUniforms.uLodFreezeActive;
+    shader.uniforms.uLodFrozenWorldPos = sharedLodFreezeUniforms.uLodFrozenWorldPos;
     if (windUniforms) {
       shader.uniforms.uWindTime = windUniforms.uWindTime;
       shader.uniforms.uWindStrength = windUniforms.uWindStrength;
@@ -495,6 +519,8 @@ function attachBarkShading(
       .replace(
         '#include <common>',
         `#include <common>
+         uniform float uLodFreezeActive;
+         uniform vec3 uLodFrozenWorldPos;
          ${
            windUniforms
              ? `uniform float uWindTime;
@@ -518,7 +544,8 @@ function attachBarkShading(
          ${
            windUniforms
              ? `float barkLift = max(0.0, position.y - 0.6);
-         float barkCamDist = length(cameraPosition - (modelMatrix * barkInstPos).xyz);
+         vec3 barkLodAnchor = uLodFreezeActive > 0.5 ? uLodFrozenWorldPos : cameraPosition;
+         float barkCamDist = length(barkLodAnchor - (modelMatrix * barkInstPos).xyz);
          float barkWindFade = 1.0 - smoothstep(65.0, 98.0, barkCamDist);
          if (barkWindFade > 0.001 && barkLift > 0.0) {
            float barkGustTrav = dot(barkInstPos.xz, uWindDir) * 0.075;
@@ -531,10 +558,13 @@ function attachBarkShading(
          }`
       );
 
+    const needsBarkAnchorDecl = !shader.fragmentShader.includes('uLodFrozenViewAnchor');
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
-        `#include <common>
+        `#include <common>${
+          needsBarkAnchorDecl ? '\n         uniform vec3 uLodFrozenViewAnchor;' : ''
+        }
          varying vec3 vBarkLocalPos;
          varying float vBarkSeed;`
       )
@@ -542,7 +572,7 @@ function attachBarkShading(
         '#include <color_fragment>',
         `#include <color_fragment>
          // Procedural vertical bark fissure relief faded smoothly toward its mean at distance to prevent pop-in
-         float barkCamDist = length(vViewPosition);
+         float barkCamDist = length(vViewPosition + uLodFrozenViewAnchor);
          float barkNearFade = 1.0 - smoothstep(${isHigh ? '55.0, 108.0' : '42.0, 82.0'}, barkCamDist);
          float barkAngle = atan(vBarkLocalPos.x, vBarkLocalPos.z);
          float furrowA = sin(barkAngle * 14.0 + sin(vBarkLocalPos.y * 2.6 + vBarkSeed * 6.28) * 1.4 + vBarkSeed * 12.0);
@@ -973,11 +1003,11 @@ function buildTerrainMesh(
     const rockTarget =
       track.routeId === 'coastal'
         ? colChalk
-        : track.routeId === 'highland' || track.routeId === 'procedural'
+        : isHighlandRoute(track.routeId) || track.routeId === 'procedural'
           ? colGranite
           : colRock;
     const summitStart =
-      track.routeId === 'highland'
+      isHighlandRoute(track.routeId)
         ? 40
         : track.routeId === 'procedural'
           ? 75
@@ -988,13 +1018,13 @@ function buildTerrainMesh(
       const tSummit = Math.min(1, (y - summitStart) / 28);
       temp.lerp(
         rockTarget,
-        tSummit * (track.routeId === 'highland' || track.routeId === 'procedural' ? 0.82 : 0.5)
+        tSummit * (isHighlandRoute(track.routeId) || track.routeId === 'procedural' ? 0.82 : 0.5)
       );
     }
     const steepStart =
       track.routeId === 'coastal'
         ? 0.06
-        : track.routeId === 'highland' || track.routeId === 'procedural'
+        : isHighlandRoute(track.routeId) || track.routeId === 'procedural'
           ? 0.1
           : 0.14;
     if (steep > steepStart) {
@@ -1021,6 +1051,9 @@ function buildTerrainMesh(
         ? (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * graphics.bumpScaleMultiplier
         : 0.14 * graphics.bumpScaleMultiplier,
     vertexColors: true,
+    // Storybook low-poly pass: faceted terrain facets catch the warm key
+    // light like the inspiration landscapes instead of a smooth sheet.
+    flatShading: true,
     roughness: isWinterTerrain ? 0.84 : useDetailedGrass ? 0.9 : 0.92,
     metalness: 0.0,
   });
@@ -2805,16 +2838,17 @@ export function createWorldFloraSystem(
   }
 
   // 4. Composite Multi-Part Broadleaf Oak & Woodland Trees (scaled by GraphicsQuality!)
-  // On Medium/High: smooth indexed SphereGeometry with multi-octave billowing foliage lobes & vertical AO
-  // On Low: lightweight faceted IcosahedronGeometry
+  // Storybook low-poly pass: chunkier faceted canopies on every preset
+  // (flat-shaded materials below) instead of smooth billowing spheres —
+  // matches the inspiration art and cuts canopy triangles roughly in half.
   function makeLeafyCluster(radius: number, ox: number, oy: number, oz: number, seed: number) {
+    const segs =
+      graphics.quality === 'high'
+        ? STORYBOOK_CANOPY_SEGMENTS.high
+        : STORYBOOK_CANOPY_SEGMENTS.medium;
     const geo: THREE.BufferGeometry =
       graphics.foliageDetail >= 2
-        ? new THREE.SphereGeometry(
-            radius,
-            graphics.quality === 'high' ? 14 : 10,
-            graphics.quality === 'high' ? 10 : 8
-          )
+        ? new THREE.SphereGeometry(radius, segs.width, segs.height)
         : new THREE.IcosahedronGeometry(radius, 1);
 
     const pAttr = geo.attributes.position as THREE.BufferAttribute;
@@ -2839,7 +2873,10 @@ export function createWorldFloraSystem(
         cols[v * 3 + 1] = THREE.MathUtils.lerp(baseShade, 2.45, snowCap);
         cols[v * 3 + 2] = THREE.MathUtils.lerp(baseShade * 1.04, 2.55, snowCap);
       } else {
-        const shade = 0.64 + upFrac * 0.42;
+        // Vertical AO gradient + deterministic per-vertex jitter so facets
+        // read as storybook colour patches rather than a smooth gradient.
+        const jitter = foliageVertexJitter(vx, vy, vz, seed);
+        const shade = (0.64 + upFrac * 0.42) * jitter;
         cols[v * 3] = shade * (0.93 + upFrac * 0.12);
         cols[v * 3 + 1] = shade;
         cols[v * 3 + 2] = shade * (0.95 - upFrac * 0.08);
@@ -2884,7 +2921,7 @@ export function createWorldFloraSystem(
 
   const useLeafShading = graphics.foliageShadingLevel >= 1;
   const leafBumpStrength =
-    (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * bumpMul;
+    (graphics.foliageShadingLevel === 2 ? 0.16 : 0.12) * bumpMul; // halved: facets, not micro-detail
 
   const leafMainMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -2892,7 +2929,8 @@ export function createWorldFloraSystem(
     bumpMap: useLeafShading ? textures.leafBump : null,
     bumpScale: useLeafShading ? leafBumpStrength : 0,
     vertexColors: true,
-    roughness: useLeafShading ? 0.8 : 0.82,
+    flatShading: true,
+    roughness: useLeafShading ? 0.86 : 0.88,
     metalness: 0.0,
   });
   const leafCrownMat = new THREE.MeshStandardMaterial({
@@ -2901,7 +2939,8 @@ export function createWorldFloraSystem(
     bumpMap: useLeafShading ? textures.leafBump : null,
     bumpScale: useLeafShading ? leafBumpStrength * 0.95 : 0,
     vertexColors: true,
-    roughness: useLeafShading ? 0.74 : 0.78,
+    flatShading: true,
+    roughness: useLeafShading ? 0.82 : 0.85,
     metalness: 0.0,
   });
   if (graphics.foliageShadingLevel !== 0) {
@@ -3035,6 +3074,21 @@ export function createWorldFloraSystem(
   const tallTopTints: THREE.Color[] = [];
   const tallCrownSunTint = new THREE.Color(biomePalette.tallCrownSunTint);
   const tallSageTint = new THREE.Color(biomePalette.tallSageTint);
+
+  // Storybook pass: a minority of broadleaf trees carry warm autumn accent
+  // canopies (inspiration palette) so the green valley has colour rhythm.
+  // Skipped on winter/coastal routes where it would fight the biome.
+  if (!isWinterRoute && !isCoastalRoute) {
+    for (let i = 0; i < trees.length; i++) {
+      if (hash2D(i, 977) < AUTUMN_ACCENT_TREE_FRACTION) {
+        const accent = new THREE.Color(
+          AUTUMN_ACCENT_COLOURS[i % AUTUMN_ACCENT_COLOURS.length]
+        );
+        trees[i].tint.copy(accent);
+        trees[i].crownTint.copy(accent).lerp(new THREE.Color('#f2c14e'), 0.35);
+      }
+    }
+  }
 
   for (let i = 0; i < trees.length; i++) {
     const t = trees[i];
@@ -3411,8 +3465,8 @@ export function createWorldFloraSystem(
     graphics.foliageDetail >= 2
       ? new THREE.SphereGeometry(
           0.95,
-          graphics.quality === 'high' ? 11 : 8,
-          graphics.quality === 'high' ? 8 : 6
+          graphics.quality === 'high' ? 8 : 7,
+          graphics.quality === 'high' ? 6 : 5
         )
       : new THREE.IcosahedronGeometry(0.95, 1);
   if (graphics.foliageDetail >= 2) {
@@ -3442,7 +3496,8 @@ export function createWorldFloraSystem(
     bumpMap: useLeafShading ? textures.leafBump : null,
     bumpScale: useLeafShading ? leafBumpStrength * 0.85 : 0,
     vertexColors: graphics.foliageDetail >= 2,
-    roughness: useLeafShading ? 0.82 : 0.86,
+    flatShading: true,
+    roughness: useLeafShading ? 0.88 : 0.9,
     metalness: 0.0,
   });
   if (graphics.foliageShadingLevel !== 0) {

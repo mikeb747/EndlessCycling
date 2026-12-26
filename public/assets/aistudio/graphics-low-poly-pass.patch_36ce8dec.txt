@@ -1,0 +1,396 @@
+diff --git a/src/game/engine.ts b/src/game/engine.ts
+--- a/src/game/engine.ts
++++ b/src/game/engine.ts
+@@ -50,6 +50,7 @@
+ } from './exporter';
+ import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
+ import { createMotionBlurPostProcessor } from './motionBlur';
++import { storybookCanvasFilter } from './storybookStyle';
+ import {
+   buildPelotonMiniDots,
+   computeDraftingState,
+@@ -230,6 +231,12 @@
+   renderer.domElement.style.display = 'block';
+   renderer.domElement.style.width = '100%';
+   renderer.domElement.style.height = '100%';
++  // Storybook colour grade on the canvas itself: applies identically whether
++  // the frame came through the composer or the direct-render bypass, costs
++  // no draw calls, and leaves the DOM HUD ungraded. Strength follows
++  // daylight (updated in the frame loop, cached to avoid style churn).
++  let storybookFilterDaylight = 1;
++  renderer.domElement.style.filter = storybookCanvasFilter(storybookFilterDaylight);
+   container.innerHTML = '';
+   container.appendChild(renderer.domElement);
+ 
+@@ -1527,7 +1534,13 @@
+       _carPos.z + atmo.moonDirection.z * 90
+     );
+ 
+-    scene.environmentIntensity = 0.16 + atmo.daylightFactor * 0.26;
++    // Matte storybook surfaces: keep the neutral room IBL low so it does not
++    // wash the saturated palette toward grey; sun + hemisphere do the work.
++    scene.environmentIntensity = 0.08 + atmo.daylightFactor * 0.14;
++    if (Math.abs(atmo.daylightFactor - storybookFilterDaylight) > 0.02) {
++      storybookFilterDaylight = atmo.daylightFactor;
++      renderer.domElement.style.filter = storybookCanvasFilter(storybookFilterDaylight);
++    }
+ 
+     // Sky & clouds update is synced right after camera orientation so shooting stars align cleanly ahead
+ 
+diff --git a/src/game/flora.ts b/src/game/flora.ts
+--- a/src/game/flora.ts
++++ b/src/game/flora.ts
+@@ -41,6 +41,12 @@
+   type RoadsideShoulderDebrisSystem,
+ } from './shoulderDebris';
+ import { WORKOUT_ZONE_COLORS } from './workoutRoute';
++import {
++  AUTUMN_ACCENT_COLOURS,
++  AUTUMN_ACCENT_TREE_FRACTION,
++  foliageVertexJitter,
++  STORYBOOK_CANOPY_SEGMENTS,
++} from './storybookStyle';
+ import type { AtmosphereState, GraphicsConfig, RouteId, WeatherMode } from './types';
+ 
+ /** Vertical clearance of High-preset tarmac leaf decals above road surface (Layer 2: +14mm). */
+@@ -1021,6 +1027,9 @@
+         ? (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * graphics.bumpScaleMultiplier
+         : 0.14 * graphics.bumpScaleMultiplier,
+     vertexColors: true,
++    // Storybook low-poly pass: faceted terrain facets catch the warm key
++    // light like the inspiration landscapes instead of a smooth sheet.
++    flatShading: true,
+     roughness: isWinterTerrain ? 0.84 : useDetailedGrass ? 0.9 : 0.92,
+     metalness: 0.0,
+   });
+@@ -2805,16 +2814,17 @@
+   }
+ 
+   // 4. Composite Multi-Part Broadleaf Oak & Woodland Trees (scaled by GraphicsQuality!)
+-  // On Medium/High: smooth indexed SphereGeometry with multi-octave billowing foliage lobes & vertical AO
+-  // On Low: lightweight faceted IcosahedronGeometry
++  // Storybook low-poly pass: chunkier faceted canopies on every preset
++  // (flat-shaded materials below) instead of smooth billowing spheres —
++  // matches the inspiration art and cuts canopy triangles roughly in half.
+   function makeLeafyCluster(radius: number, ox: number, oy: number, oz: number, seed: number) {
++    const segs =
++      graphics.quality === 'high'
++        ? STORYBOOK_CANOPY_SEGMENTS.high
++        : STORYBOOK_CANOPY_SEGMENTS.medium;
+     const geo: THREE.BufferGeometry =
+       graphics.foliageDetail >= 2
+-        ? new THREE.SphereGeometry(
+-            radius,
+-            graphics.quality === 'high' ? 14 : 10,
+-            graphics.quality === 'high' ? 10 : 8
+-          )
++        ? new THREE.SphereGeometry(radius, segs.width, segs.height)
+         : new THREE.IcosahedronGeometry(radius, 1);
+ 
+     const pAttr = geo.attributes.position as THREE.BufferAttribute;
+@@ -2839,7 +2849,10 @@
+         cols[v * 3 + 1] = THREE.MathUtils.lerp(baseShade, 2.45, snowCap);
+         cols[v * 3 + 2] = THREE.MathUtils.lerp(baseShade * 1.04, 2.55, snowCap);
+       } else {
+-        const shade = 0.64 + upFrac * 0.42;
++        // Vertical AO gradient + deterministic per-vertex jitter so facets
++        // read as storybook colour patches rather than a smooth gradient.
++        const jitter = foliageVertexJitter(vx, vy, vz, seed);
++        const shade = (0.64 + upFrac * 0.42) * jitter;
+         cols[v * 3] = shade * (0.93 + upFrac * 0.12);
+         cols[v * 3 + 1] = shade;
+         cols[v * 3 + 2] = shade * (0.95 - upFrac * 0.08);
+@@ -2884,7 +2897,7 @@
+ 
+   const useLeafShading = graphics.foliageShadingLevel >= 1;
+   const leafBumpStrength =
+-    (graphics.foliageShadingLevel === 2 ? 0.34 : 0.24) * bumpMul;
++    (graphics.foliageShadingLevel === 2 ? 0.16 : 0.12) * bumpMul; // halved: facets, not micro-detail
+ 
+   const leafMainMat = new THREE.MeshStandardMaterial({
+     color: 0xffffff,
+@@ -2892,7 +2905,8 @@
+     bumpMap: useLeafShading ? textures.leafBump : null,
+     bumpScale: useLeafShading ? leafBumpStrength : 0,
+     vertexColors: true,
+-    roughness: useLeafShading ? 0.8 : 0.82,
++    flatShading: true,
++    roughness: useLeafShading ? 0.86 : 0.88,
+     metalness: 0.0,
+   });
+   const leafCrownMat = new THREE.MeshStandardMaterial({
+@@ -2901,7 +2915,8 @@
+     bumpMap: useLeafShading ? textures.leafBump : null,
+     bumpScale: useLeafShading ? leafBumpStrength * 0.95 : 0,
+     vertexColors: true,
+-    roughness: useLeafShading ? 0.74 : 0.78,
++    flatShading: true,
++    roughness: useLeafShading ? 0.82 : 0.85,
+     metalness: 0.0,
+   });
+   if (graphics.foliageShadingLevel !== 0) {
+@@ -3036,6 +3051,21 @@
+   const tallCrownSunTint = new THREE.Color(biomePalette.tallCrownSunTint);
+   const tallSageTint = new THREE.Color(biomePalette.tallSageTint);
+ 
++  // Storybook pass: a minority of broadleaf trees carry warm autumn accent
++  // canopies (inspiration palette) so the green valley has colour rhythm.
++  // Skipped on winter/coastal routes where it would fight the biome.
++  if (!isWinterRoute && !isCoastalRoute) {
++    for (let i = 0; i < trees.length; i++) {
++      if (hash2D(i, 977) < AUTUMN_ACCENT_TREE_FRACTION) {
++        const accent = new THREE.Color(
++          AUTUMN_ACCENT_COLOURS[i % AUTUMN_ACCENT_COLOURS.length]
++        );
++        trees[i].tint.copy(accent);
++        trees[i].crownTint.copy(accent).lerp(new THREE.Color('#f2c14e'), 0.35);
++      }
++    }
++  }
++
+   for (let i = 0; i < trees.length; i++) {
+     const t = trees[i];
+     const useThirdTreeModel = isHighQuality && hash2D(i, 419) < 0.38;
+@@ -3411,8 +3441,8 @@
+     graphics.foliageDetail >= 2
+       ? new THREE.SphereGeometry(
+           0.95,
+-          graphics.quality === 'high' ? 11 : 8,
+-          graphics.quality === 'high' ? 8 : 6
++          graphics.quality === 'high' ? 8 : 7,
++          graphics.quality === 'high' ? 6 : 5
+         )
+       : new THREE.IcosahedronGeometry(0.95, 1);
+   if (graphics.foliageDetail >= 2) {
+@@ -3442,7 +3472,8 @@
+     bumpMap: useLeafShading ? textures.leafBump : null,
+     bumpScale: useLeafShading ? leafBumpStrength * 0.85 : 0,
+     vertexColors: graphics.foliageDetail >= 2,
+-    roughness: useLeafShading ? 0.82 : 0.86,
++    flatShading: true,
++    roughness: useLeafShading ? 0.88 : 0.9,
+     metalness: 0.0,
+   });
+   if (graphics.foliageShadingLevel !== 0) {
+diff --git a/src/game/proRiderModel.ts b/src/game/proRiderModel.ts
+--- a/src/game/proRiderModel.ts
++++ b/src/game/proRiderModel.ts
+@@ -1549,23 +1549,24 @@
+     shoeUpperTex.normalMap
+   );
+ 
++  // Storybook pass: velvety matte kit/skin, softer helmet gloss (no logos).
+   const jerseyMat = new THREE.MeshPhysicalMaterial({
+     map: jerseyTex.map,
+     normalMap: jerseyTex.normalMap,
+-    normalScale: new THREE.Vector2(1.35, 1.35),
+-    roughness: 0.48,
+-    metalness: 0.02,
+-    clearcoat: 0.14,
++    normalScale: new THREE.Vector2(0.7, 0.7),
++    roughness: 0.72,
++    metalness: 0.0,
++    clearcoat: 0.04,
+     clearcoatRoughness: 0.55,
+   });
+ 
+   const sleeveJerseyMat = new THREE.MeshPhysicalMaterial({
+     color: 0xf35b14,
+     normalMap: sleeveNormalMap,
+-    normalScale: new THREE.Vector2(1.05, 1.05),
+-    roughness: 0.48,
+-    metalness: 0.02,
+-    clearcoat: 0.14,
++    normalScale: new THREE.Vector2(0.6, 0.6),
++    roughness: 0.72,
++    metalness: 0.0,
++    clearcoat: 0.04,
+     clearcoatRoughness: 0.55,
+   });
+ 
+@@ -1586,22 +1587,22 @@
+   const calfSkinMat = new THREE.MeshStandardMaterial({
+     map: calfSkinTex.map,
+     normalMap: calfSkinTex.normalMap,
+-    normalScale: new THREE.Vector2(1.3, 1.3),
+-    roughness: 0.48,
++    normalScale: new THREE.Vector2(0.55, 0.55),
++    roughness: 0.68,
+     metalness: 0.02,
+   });
+ 
+   const armSkinMat = new THREE.MeshStandardMaterial({
+     map: armSkinTex.map,
+     normalMap: armSkinTex.normalMap,
+-    normalScale: new THREE.Vector2(1.1, 1.1),
+-    roughness: 0.50,
++    normalScale: new THREE.Vector2(0.5, 0.5),
++    roughness: 0.68,
+     metalness: 0.02,
+   });
+ 
+   const plainSkinMat = new THREE.MeshStandardMaterial({
+-    color: 0xefa877,
+-    roughness: 0.54,
++    color: 0xf2b183,
++    roughness: 0.7,
+     metalness: 0.02,
+   });
+ 
+@@ -1614,11 +1615,11 @@
+   const helmetOuterMat = new THREE.MeshPhysicalMaterial({
+     map: helmetTex.map,
+     normalMap: helmetTex.normalMap,
+-    normalScale: new THREE.Vector2(1.85, 1.85),
+-    roughness: 0.18,
+-    metalness: 0.05,
+-    clearcoat: 0.92,
+-    clearcoatRoughness: 0.10,
++    normalScale: new THREE.Vector2(0.9, 0.9),
++    roughness: 0.34,
++    metalness: 0.02,
++    clearcoat: 0.45,
++    clearcoatRoughness: 0.32,
+   });
+ 
+   const helmetEpsMat = new THREE.MeshStandardMaterial({
+diff --git a/src/game/skyAndWeather.ts b/src/game/skyAndWeather.ts
+--- a/src/game/skyAndWeather.ts
++++ b/src/game/skyAndWeather.ts
+@@ -913,7 +913,9 @@
+     vertexColors: true,
+     roughness: 0.94,
+     metalness: 0.0,
+-    flatShading: false,
++    // Storybook low-poly pass: faceted mountain ring like the inspiration
++    // landscapes; height/slope colour banding above does the painting.
++    flatShading: true,
+   });
+ 
+   // Procedural world-space stony granite crags, horizontal rock strata, alpine snow peaks & scree ridges
+diff --git a/src/game/storybookStyle.test.ts b/src/game/storybookStyle.test.ts
+new file mode 100644
+--- /dev/null
++++ b/src/game/storybookStyle.test.ts
+@@ -0,0 +1,45 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  AUTUMN_ACCENT_COLOURS,
++  AUTUMN_ACCENT_TREE_FRACTION,
++  computeStorybookGrade,
++  foliageVertexJitter,
++  storybookCanvasFilter,
++} from './storybookStyle';
++
++test('storybook grade is strongest in daylight and eases off at night', () => {
++  const day = computeStorybookGrade(1);
++  const night = computeStorybookGrade(0);
++  assert.ok(day.saturation > night.saturation);
++  assert.ok(day.saturation <= 1.25, 'day saturation stays tasteful');
++  assert.equal(night.warmth, 0, 'no warm sepia at night');
++  assert.ok(day.warmth > 0);
++});
++
++test('storybook grade clamps out-of-range daylight', () => {
++  assert.deepEqual(computeStorybookGrade(5), computeStorybookGrade(1));
++  assert.deepEqual(computeStorybookGrade(-2), computeStorybookGrade(0));
++  assert.deepEqual(computeStorybookGrade(Number.NaN), computeStorybookGrade(1));
++});
++
++test('canvas filter string is valid CSS with all four functions', () => {
++  const f = storybookCanvasFilter(1);
++  for (const fn of ['saturate(', 'contrast(', 'brightness(', 'sepia(']) {
++    assert.ok(f.includes(fn), `missing ${fn}`);
++  }
++});
++
++test('foliage jitter is deterministic and bounded', () => {
++  const a = foliageVertexJitter(1.2, 3.4, -0.7, 2.7);
++  assert.equal(a, foliageVertexJitter(1.2, 3.4, -0.7, 2.7));
++  for (let i = 0; i < 200; i++) {
++    const j = foliageVertexJitter(i * 0.37, i * -0.11, i * 0.53, 1.1);
++    assert.ok(j >= 0.9 && j <= 1.1, `jitter out of range: ${j}`);
++  }
++});
++
++test('autumn accents are a minority palette', () => {
++  assert.ok(AUTUMN_ACCENT_TREE_FRACTION > 0 && AUTUMN_ACCENT_TREE_FRACTION < 0.25);
++  assert.ok(AUTUMN_ACCENT_COLOURS.length >= 3);
++});
+diff --git a/src/game/storybookStyle.ts b/src/game/storybookStyle.ts
+new file mode 100644
+--- /dev/null
++++ b/src/game/storybookStyle.ts
+@@ -0,0 +1,71 @@
++/**
++ * Storybook / low-poly art direction (graphics pass, Dec 2026).
++ *
++ * Inspiration: soft rounded stylised 3D countryside (saturated greens, warm
++ * key light, puffy clouds, dry-stone walls and gates) blended with low-poly
++ * landscape art (flat-shaded faceted terrain and mountains, vertex-colour
++ * variation, blob/conifer trees, aerial-perspective fog, golden warmth).
++ *
++ * Everything tunable for that look lives here so the palette can be nudged
++ * in one place instead of hunting through engine/flora/sky code.
++ */
++
++export interface StorybookGrade {
++  /** CSS saturate() multiplier applied to the WebGL canvas. */
++  saturation: number;
++  /** CSS contrast() multiplier; kept gentle so shadows stay soft. */
++  contrast: number;
++  /** CSS brightness() multiplier. */
++  brightness: number;
++  /** CSS sepia() amount (0..1) used as a cheap warm split-tone. */
++  warmth: number;
++}
++
++/**
++ * Grade strength by daylight. Full storybook saturation in daylight,
++ * easing off at night so moonlit scenes do not turn neon, and slightly
++ * reduced in heavy weather is handled by the caller via daylightFactor.
++ */
++export function computeStorybookGrade(daylightFactor: number): StorybookGrade {
++  const day = Math.max(0, Math.min(1, Number.isFinite(daylightFactor) ? daylightFactor : 1));
++  return {
++    saturation: 1.04 + day * 0.16, // 1.04 night -> 1.20 day
++    contrast: 1.01 + day * 0.03, // 1.01 -> 1.04
++    brightness: 1.0 + day * 0.02,
++    warmth: day * 0.06, // warm key light feel in daylight only
++  };
++}
++
++export function storybookCanvasFilter(daylightFactor: number): string {
++  const g = computeStorybookGrade(daylightFactor);
++  return (
++    `saturate(${g.saturation.toFixed(3)}) ` +
++    `contrast(${g.contrast.toFixed(3)}) ` +
++    `brightness(${g.brightness.toFixed(3)}) ` +
++    `sepia(${g.warmth.toFixed(3)})`
++  );
++}
++
++/** Canopy geometry resolution: lower = chunkier facets, fewer triangles. */
++export const STORYBOOK_CANOPY_SEGMENTS = {
++  high: { width: 9, height: 7 },
++  medium: { width: 8, height: 6 },
++} as const;
++
++/** Fraction of broadleaf trees that get a warm autumn accent tint. */
++export const AUTUMN_ACCENT_TREE_FRACTION = 0.12;
++
++/** Warm accent colours mixed into a minority of canopies (inspiration palette). */
++export const AUTUMN_ACCENT_COLOURS = ['#d97b2f', '#e39a35', '#c85a2e', '#e8b13c'] as const;
++
++/**
++ * Deterministic per-vertex colour jitter for faceted foliage: breaks the
++ * smooth gradient into storybook patches without textures. Returns a
++ * multiplier around 1.0.
++ */
++export function foliageVertexJitter(x: number, y: number, z: number, seed: number): number {
++  const n =
++    Math.sin(x * 12.9898 + y * 78.233 + z * 37.719 + seed * 17.17) * 43758.5453;
++  const frac = n - Math.floor(n);
++  return 0.9 + frac * 0.2; // 0.90 .. 1.10
++}

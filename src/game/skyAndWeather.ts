@@ -6,8 +6,30 @@ import {
   type SharedCloudShaderUniforms,
   type VolumetricCloudTaaPipeline,
 } from './cloudTaaLod';
-import type { BiomeDefinition } from './biomes';
+import { resolvePackAssetUrl } from './assetPacks';
+import { isHighlandRoute, type BiomeDefinition } from './biomes';
 import type { AtmosphereState, GraphicsQuality, RouteId, WeatherMode } from './types';
+
+/**
+ * Pure equirectangular sky-dome UV projection from a 3D world direction vector.
+ * Matches standard 2:1 spherical panoramas (Poly Haven / Qwantani night sky) where
+ * zenith is v=1, horizon is v=0.5, and nadir is v=0.
+ */
+export function computeEquirectangularSkyUv(
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  yawOffsetRad = 0
+): { u: number; v: number } {
+  const len = Math.hypot(dirX, dirY, dirZ) || 1;
+  const x = dirX / len;
+  const y = Math.max(-1, Math.min(1, dirY / len));
+  const z = dirZ / len;
+  const rawU = (Math.atan2(z, x) + yawOffsetRad) / (Math.PI * 2) + 0.5;
+  const u = ((rawU % 1) + 1) % 1;
+  const v = Math.asin(y) / Math.PI + 0.5;
+  return { u, v };
+}
 
 export interface SkyCloudLayerParams {
   /** Continuous UV drift speed across the sky dome (units/sec) */
@@ -581,6 +603,10 @@ const SKY_VERT = /* glsl */ `
 
 const SKY_FRAG = /* glsl */ `
   uniform sampler2D uCloudTaaTex;
+  uniform sampler2D uSkyMap;
+  uniform float uUseSkyMap;
+  uniform float uSkyMapYawOffset;
+  uniform float uSkyMapIntensity;
   uniform vec2 uViewportInvSize;
   uniform float uCloudsActive;
   uniform vec3 uZenith;
@@ -605,6 +631,28 @@ const SKY_FRAG = /* glsl */ `
 
   void main() {
     vec3 dir = normalize(vWorldDir);
+
+    // Equirectangular panoramic sky dome mode (e.g. Highland Night using qwantani_night_4k.webp)
+    if (uUseSkyMap > 0.5) {
+      float phi = atan(dir.z, dir.x) + uSkyMapYawOffset;
+      float eqU = fract(phi / 6.28318530718 + 0.5);
+      float eqV = asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359 + 0.5;
+      // uSkyMap uses SRGBColorSpace so hardware sampling already returns linear RGB
+      vec3 linearCol = texture2D(uSkyMap, vec2(eqU, eqV)).rgb * uSkyMapIntensity;
+
+      if (uCloudsActive > 0.5 && dir.y > 0.004) {
+        vec2 screenUv = clamp(gl_FragCoord.xy * uViewportInvSize, vec2(0.001), vec2(0.999));
+        vec4 cloudSample = texture2D(uCloudTaaTex, screenUv);
+        vec3 cloudLinear = pow(max(cloudSample.rgb, vec3(0.0)), vec3(2.2)) * 0.88;
+        linearCol = linearCol * (1.0 - clamp(cloudSample.a, 0.0, 1.0)) + cloudLinear;
+      }
+
+      gl_FragColor = vec4(linearCol, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      return;
+    }
+
     float h = clamp(dir.y, 0.0, 1.0);
 
     // 1. Native full-resolution three-band stylized sky gradient
@@ -730,8 +778,9 @@ export function sampleMountainRingPoint(
   const northBoost = Math.max(0, -Math.cos(ang)) * 0.72;
   const basePeakH = (48 + crag * 134 + northBoost * 56) * (1 - valleyDip) * ridgeProfile;
 
+  const isHighland = isHighlandRoute(routeId);
   const heightScale =
-    routeId === 'highland'
+    isHighland
       ? 1.32
       : routeId === 'winter'
         ? 1.24
@@ -742,7 +791,7 @@ export function sampleMountainRingPoint(
             : 1.0;
   // Add dramatic rugged rocky ridges and serrated peaks on Highlands, Alpine Winter & high fells
   const cragLift =
-    routeId === 'highland'
+    isHighland
       ? (sharpPeak * 28 + subRidge * 14) * Math.pow(ridgeProfile, 1.35)
       : routeId === 'winter'
         ? (sharpPeak * 24 + subRidge * 11) * Math.pow(ridgeProfile, 1.35)
@@ -819,6 +868,7 @@ function createMountainRing(): {
     const posAttr = geo.attributes.position as THREE.BufferAttribute;
     const colAttr = geo.attributes.color as THREE.BufferAttribute;
     const routeId = biome?.id ?? 'dales';
+    const isHighland = isHighlandRoute(routeId);
     snowStyleUniform.value = routeId === 'winter' ? 1.0 : 0.0;
 
     if (routeId === 'coastal') {
@@ -827,7 +877,7 @@ function createMountainRing(): {
       colorRockDark.set('#5f635b');
       colorRockLight.set('#8f8d80'); // Weathered coastal chalk & limestone cliffs
       rockStyleUniform.value = 1.0;
-    } else if (routeId === 'highland') {
+    } else if (isHighland) {
       colorLow.set('#445930'); // Olive-green highland glen floor
       colorMid.set('#4d4347'); // Heather & russet moor slopes
       colorRockDark.set('#34393f'); // Dark Scottish granite crags (Buachaille Etive Mor)
@@ -868,7 +918,7 @@ function createMountainRing(): {
         posAttr.setXYZ(idx, sample.x, sample.y, sample.z);
 
         // Rich multi-band mountain coloring: lush base -> mid heather/fell -> exposed rocky stony summit & scree
-        const peakNorm = routeId === 'highland' ? 165 : routeId === 'coastal' ? 98 : 138;
+        const peakNorm = isHighland ? 165 : routeId === 'coastal' ? 98 : 138;
         const hFrac = Math.min(1, Math.max(0, sample.peakH / peakNorm));
         const screeStreak =
           Math.sin(ang * 23.0 + rt * 5.2) * 0.5 + 0.5;
@@ -882,7 +932,7 @@ function createMountainRing(): {
         }
 
         // Rocky exposed summit threshold (strongest on Highland stony mountain tops, subtle on high Dales crags)
-        const rockStart = routeId === 'highland' ? 0.34 : routeId === 'dales' ? 0.62 : 0.72;
+        const rockStart = isHighland ? 0.34 : routeId === 'dales' ? 0.62 : 0.72;
         const rockWeight = Math.min(
           1,
           Math.max(0, (hFrac - rockStart) / (1.0 - rockStart))
@@ -890,10 +940,10 @@ function createMountainRing(): {
         const rockSmooth = rockWeight * rockWeight * (3 - 2 * rockWeight);
         // Add scree chutes extending partway down Highland valleys
         const screeFactor =
-          routeId === 'highland'
+          isHighland
             ? Math.max(0, (hFrac - 0.24) * 1.1) * Math.pow(screeStreak, 3.2) * 0.65
             : 0;
-        const totalRock = Math.min(1, rockSmooth * (routeId === 'highland' ? 0.94 : 0.55) + screeFactor);
+        const totalRock = Math.min(1, rockSmooth * (isHighland ? 0.94 : 0.55) + screeFactor);
 
         rockCol.copy(colorRockDark).lerp(colorRockLight, 0.24 + cragPatch * 0.5 + screeStreak * 0.18);
         tempCol.lerp(rockCol, totalRock);
@@ -913,7 +963,9 @@ function createMountainRing(): {
     vertexColors: true,
     roughness: 0.94,
     metalness: 0.0,
-    flatShading: false,
+    // Storybook low-poly pass: faceted mountain ring like the inspiration
+    // landscapes; height/slope colour banding above does the painting.
+    flatShading: true,
   });
 
   // Procedural world-space stony granite crags, horizontal rock strata, alpine snow peaks & scree ridges
@@ -1058,8 +1110,23 @@ export function createSkyAndWeatherSystem(
     disposables.push(taaPipeline);
   }
 
+  // 1×1 fallback texture keeps uSkyMap bound cleanly on procedural-sky routes with zero WebGL warnings
+  const fallbackSkyTex = new THREE.DataTexture(new Uint8Array([12, 18, 34, 255]), 1, 1);
+  fallbackSkyTex.colorSpace = THREE.SRGBColorSpace;
+  fallbackSkyTex.needsUpdate = true;
+  disposables.push(fallbackSkyTex);
+
+  const skyTextureLoader = new THREE.TextureLoader();
+  const loadedSkyTextures = new Map<string, THREE.Texture>();
+  let activeSkyTexturePath: string | null = null;
+  let skyDisposed = false;
+
   const skyUniforms = {
     uCloudTaaTex: { value: taaPipeline ? taaPipeline.getTexture() : null },
+    uSkyMap: { value: fallbackSkyTex as THREE.Texture },
+    uUseSkyMap: { value: 0.0 },
+    uSkyMapYawOffset: { value: 0.0 },
+    uSkyMapIntensity: { value: 1.12 },
     uViewportInvSize: {
       value: new THREE.Vector2(
         1 / Math.max(1, _drawSize.x || initialDrawingWidth),
@@ -1694,6 +1761,56 @@ export function createSkyAndWeatherSystem(
     setBiome: (biome: BiomeDefinition) => {
       activeRouteId = biome.id;
       applyMountainBiome(biome);
+
+      const requestedSkyPath = biome.skyTexture ?? null;
+      activeSkyTexturePath = requestedSkyPath;
+      if (!requestedSkyPath) {
+        skyUniforms.uUseSkyMap.value = 0.0;
+        skyUniforms.uSkyMap.value = fallbackSkyTex;
+        return;
+      }
+
+      const cached = loadedSkyTextures.get(requestedSkyPath);
+      if (cached) {
+        skyUniforms.uSkyMap.value = cached;
+        skyUniforms.uUseSkyMap.value = 1.0;
+        return;
+      }
+
+      // Show procedural night sky seamlessly until async 4K panorama finishes decoding
+      skyUniforms.uUseSkyMap.value = 0.0;
+      const baseUrl =
+        typeof import.meta !== 'undefined' &&
+        (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL
+          ? (import.meta as unknown as { env?: { BASE_URL?: string } }).env!.BASE_URL!
+          : '/';
+      const resolvedUrl = resolvePackAssetUrl(baseUrl, '', requestedSkyPath);
+      skyTextureLoader.load(
+        resolvedUrl,
+        (tex) => {
+          if (skyDisposed) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          // Linear filtering without mipmaps avoids any equirectangular seam artifact at atan(z, x) wrap
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.generateMipmaps = false;
+          tex.needsUpdate = true;
+          loadedSkyTextures.set(requestedSkyPath, tex);
+          if (activeSkyTexturePath === requestedSkyPath) {
+            skyUniforms.uSkyMap.value = tex;
+            skyUniforms.uUseSkyMap.value = 1.0;
+          }
+        },
+        undefined,
+        () => {
+          // Keep procedural fallback if image fails to load
+        }
+      );
     },
     setSize: (drawingBufferWidth: number, drawingBufferHeight: number) => {
       const w = Math.max(2, Math.floor(drawingBufferWidth));
@@ -1728,7 +1845,12 @@ export function createSkyAndWeatherSystem(
         currentQuality,
         freezeLod
       );
+      // Keep panoramic night sky textures crystal clear on Clear/Sunny weather; only draw clouds in overcast/wet presets
+      const hideCloudsForClearPanorama =
+        skyUniforms.uUseSkyMap.value > 0.5 &&
+        (lastWeather === 'clear' || lastWeather === 'sunny' || lastWeather === undefined);
       const cloudsActive =
+        !hideCloudsForClearPanorama &&
         cloudsEnabled &&
         sharedCloudUniforms.uCloudLayerOpacity.value > 0.01 &&
         (sharedCloudUniforms.uCloudCoverage.value > 0.01 ||
@@ -1752,6 +1874,9 @@ export function createSkyAndWeatherSystem(
     },
     update,
     dispose: () => {
+      skyDisposed = true;
+      loadedSkyTextures.forEach((tex) => tex.dispose());
+      loadedSkyTextures.clear();
       disposables.forEach((d) => d.dispose());
     },
   };

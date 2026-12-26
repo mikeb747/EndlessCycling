@@ -60,6 +60,10 @@ export interface BiomeDefinition {
   birdCount: number;
   /** Optional large biome water feature (Coastal sea or Highland loch) */
   waterBody: BiomeWaterBody | null;
+  /** Optional equirectangular sky panorama path relative to public/ */
+  skyTexture?: string;
+  /** Optional default time-of-day auto-cycle state (defaults to true) */
+  defaultAutoCycleTime?: boolean;
   palette: BiomePalette;
 }
 
@@ -67,6 +71,7 @@ export const ROUTE_IDS: readonly RouteId[] = [
   'dales',
   'coastal',
   'highland',
+  'highland_night',
   'autumn',
   'procedural',
   'downtown',
@@ -81,12 +86,17 @@ export function isRouteId(value: unknown): value is RouteId {
     value === 'dales' ||
     value === 'coastal' ||
     value === 'highland' ||
+    value === 'highland_night' ||
     value === 'autumn' ||
     value === 'procedural' ||
     value === 'downtown' ||
     value === 'winter' ||
     value === 'test'
   );
+}
+
+export function isHighlandRoute(routeId: RouteId): boolean {
+  return routeId === 'highland' || routeId === 'highland_night';
 }
 
 export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
@@ -284,6 +294,78 @@ export const BIOME_CATALOG: Record<RouteId, BiomeDefinition> = {
       tallCrownSunTint: '#78a664',
       distantPineTint: [0.76, 0.88, 0.84],
       bushHueRange: [0.78, 0.85], // Rich purple heather bushes
+      bushSaturation: 0.36,
+      bushLightnessRange: [0.3, 0.42],
+      flowerPalette: ['#b784db', '#d6a8f0', '#f4f0e8', '#e8b959', '#9d6cc4'],
+      stoneWallTint: '#c8cdd0',
+      waterShallow: '#386f8c',
+      waterDeep: '#16354d',
+      birdColor: '#3a342e',
+      birdWingTipColor: '#1e1b18',
+    },
+  },
+
+  highland_night: {
+    id: 'highland_night',
+    name: 'Highland Night',
+    shortName: 'Highland Night',
+    subtitle: 'Starlit highland pass, Milky Way & loch',
+    defaultWeather: 'clear',
+    defaultTimeOfDay: 22.5,
+    defaultAutoCycleTime: false,
+    skyTexture: 'assets/packs/qwantani_night_4k.webp',
+    bridgeFraction: 0.62,
+    hasHayBales: false,
+    sheepFlockCount: 4,
+    birdCount: 18,
+    waterBody: {
+      kind: 'loch',
+      centerX: 130,
+      centerZ: -25,
+      width: 170,
+      depth: 190,
+      waterLevelY: 0.9,
+    },
+    checkpointLabels: [
+      'LOCH',
+      'GLEN',
+      'CAIRN',
+      'SUMMIT',
+      'BEN',
+      'HEATHER',
+      'BURN',
+      'PASS',
+    ],
+    controlPoints: [
+      // Exact duplicate of Highland mountain climb & loch circuit under the Qwantani night sky
+      { x: 0, z: 45, y: 2.8, zone: 'Lochside Brae', wallL: true, wallR: true },
+      { x: -6, z: -30, y: 4.5, zone: 'Lochside Brae', wallL: true, wallR: false },
+      { x: 10, z: -115, y: 9.2, zone: 'Glen Mist Rise', wallL: true, wallR: false },
+      { x: 50, z: -195, y: 15.8, zone: 'Glen Mist Rise', wallL: false, wallR: false },
+      { x: 120, z: -255, y: 22.4, zone: 'Cairn Switchback', wallL: true, wallR: false },
+      { x: 210, z: -275, y: 26.5, zone: 'Highland Summit', wallL: true, wallR: true },
+      { x: 290, z: -225, y: 24.0, zone: 'Highland Summit', wallL: true, wallR: true },
+      { x: 325, z: -135, y: 17.5, zone: 'Heather Descent', wallL: false, wallR: true },
+      { x: 300, z: -40, y: 10.6, zone: 'Heather Descent', wallL: false, wallR: true },
+      { x: 255, z: 50, y: 5.2, zone: 'Peat Burn Crossing', wallL: false, wallR: false },
+      { x: 200, z: 135, y: 3.4, zone: 'Peat Burn Crossing', wallL: false, wallR: false },
+      { x: 135, z: 195, y: 5.8, zone: 'Granite Tor', wallL: true, wallR: true },
+      { x: 55, z: 190, y: 6.4, zone: 'Granite Tor', wallL: true, wallR: true },
+      { x: -8, z: 135, y: 4.2, zone: 'Lochside Brae', wallL: true, wallR: true },
+    ],
+    palette: {
+      meadow: '#628546',
+      clover: '#7c5d82',
+      wheat: '#a67f48',
+      woodland: '#2e5234',
+      fell: '#5c5864',
+      rock: '#434b52',
+      treeCanopies: ['#264d2f', '#2f5e36', '#1f4028', '#3c683d', '#295432'],
+      treeCrownBoost: '#5e8f52',
+      tallSageTint: '#416944',
+      tallCrownSunTint: '#78a664',
+      distantPineTint: [0.76, 0.88, 0.84],
+      bushHueRange: [0.78, 0.85],
       bushSaturation: 0.36,
       bushLightnessRange: [0.3, 0.42],
       flowerPalette: ['#b784db', '#d6a8f0', '#f4f0e8', '#e8b959', '#9d6cc4'],

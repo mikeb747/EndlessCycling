@@ -19,6 +19,7 @@ import {
   evaluateSmallFloraPlacement,
   type RouteRoadsideEdgeProfile,
 } from './terrainPlacementRules';
+import { isHighlandRoute } from './biomes';
 import type { GraphicsConfig, RouteId } from './types';
 
 export interface KayKitForestLayer {
@@ -84,6 +85,15 @@ const BIOME_TINT_PROFILES: Record<RouteId, BiomeForestTintProfile> = {
     logTint: 0x7a6856,
   },
   highland: {
+    bushTints: [0xdccde6, 0xcfdcc8, 0xd4c3dc, 0xc8d4c2],
+    grassTints: [0xd8d6c4, 0xd4c9dc, 0xcdd6c0],
+    rockTints: [0xcad0d6, 0xb8c0c8, 0xd6dce0],
+    pineTints: [0x224b2e, 0x2b5a34, 0x1b3e26],
+    oakTints: [0x345f39, 0x416c40, 0x2c5231],
+    birchTints: [0x587f4b, 0x6a9054, 0x496d3f],
+    logTint: 0x57483c,
+  },
+  highland_night: {
     bushTints: [0xdccde6, 0xcfdcc8, 0xd4c3dc, 0xc8d4c2],
     grassTints: [0xd8d6c4, 0xd4c9dc, 0xcdd6c0],
     rockTints: [0xcad0d6, 0xb8c0c8, 0xd6dce0],
@@ -291,7 +301,7 @@ export function generateCountrysidePlacements(
 
       // KayKit Rocks & Boulders (multi-point footprint grounding + deep settling + slope tilt!)
       const rockChance =
-        track.routeId === 'highland' || isProcedural
+        isHighlandRoute(track.routeId) || isProcedural
           ? 0.62 * density
           : isCoastal
             ? 0.48 * density
@@ -359,7 +369,7 @@ export function generateCountrysidePlacements(
           const pineThreshold =
             isWinter
               ? 0.68
-              : track.routeId === 'highland' || isProcedural
+              : isHighlandRoute(track.routeId) || isProcedural
                 ? 0.58
                 : track.routeId === 'autumn'
                   ? 0.22

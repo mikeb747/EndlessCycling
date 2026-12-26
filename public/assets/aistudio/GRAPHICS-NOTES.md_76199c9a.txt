@@ -1,0 +1,98 @@
+# EndlessCycling — graphics pass notes (storybook / low-poly)
+
+## What the current version already does well
+
+This is not a bare-bones scene. Vanilla three.js (no react-three-fiber),
+React UI, procedural everything: terrain ribbon + patchwork valley, dry-stone
+walls with coping stones, hedgerows, oaks/birches/pines, sheep, hay bales,
+water, mountain ring, sky dome with volumetric clouds, weather, full
+day/night atmosphere keyframes, ACES tone mapping, PCF soft shadows
+(512/1024/2048 by preset), motion-blur/bloom composer, distance fog shader,
+heavy instancing, quality presets. Atmosphere palettes are already tuned
+toward saturated daylight and golden hour.
+
+## Gap vs the inspiration images
+
+1. **Too much micro-detail, not enough clean shape.** Leaf/bark/grass bump
+   maps, multi-octave smooth canopies and detailed normal maps push it
+   toward "detailed realism"; the inspiration is chunky facets, flat colour
+   patches and soft rounded forms.
+2. **ACES + neutral room IBL desaturate.** The RoomEnvironment image-based
+   light greys the matte palette; there is no final colour grade, and the
+   composer is bypassed when stationary, so any shader grade would pop.
+3. **Smooth shading everywhere.** Mountains explicitly `flatShading: false`,
+   terrain and canopies smooth — the opposite of the faceted low-poly art.
+4. **All-green canopy palette.** Inspiration mixes green with autumn
+   orange/amber accents for colour rhythm.
+5. **Rider materials too glossy** (clearcoat kit, mirror helmet) vs the
+   velvety matte children's-animation look. (No brand logos added — the
+   inspiration kit logos are not copied; several inspiration images are
+   watermarked stock, used as reference only.)
+
+## What this patch changes (6 files, +~230/−~30 lines)
+
+- **New `src/game/storybookStyle.ts`** — all tuning in one place: grade
+  strength by daylight, canopy segment counts, autumn accent fraction and
+  colours, deterministic foliage vertex jitter. Plus unit tests.
+- **Colour grade** (`engine.ts`): CSS filter on the WebGL canvas
+  (saturate 1.04 night → 1.20 day, gentle contrast/brightness, warm sepia
+  in daylight). Applies identically on composer and direct-render paths,
+  zero draw calls, HUD unaffected. Room IBL intensity roughly halved so
+  matte colours stay saturated.
+- **Faceted foliage** (`flora.ts`): canopy sphere segments 14×10 → 9×7
+  (high) and 10×8 → 8×6 (medium) — roughly half the canopy triangles —
+  flat-shaded leaf/bush materials, leaf bump halved, per-vertex colour
+  jitter for patchy storybook facets, bushes chunkier + flat-shaded.
+- **Autumn accents** (`flora.ts`): ~12% of broadleaf trees get warm
+  orange/amber canopies (skipped on winter/coastal routes).
+- **Faceted terrain + mountains** (`flora.ts`, `skyAndWeather.ts`):
+  `flatShading: true` on terrain and mountain-ring materials; existing
+  height/slope colour banding now reads as low-poly facets.
+- **Matte rider** (`proRiderModel.ts`): kit/skin roughness up, normal-map
+  strength down, helmet clearcoat softened. Proportions unchanged.
+
+Performance: no new draw calls, no new assets, canopy/bush triangle counts
+down; CSS filter is compositor work. Gameplay, weather and day/night
+behaviour untouched.
+
+## Tuning knobs
+
+- Grade: `computeStorybookGrade` in `storybookStyle.ts` (saturation etc.).
+- Canopy chunkiness: `STORYBOOK_CANOPY_SEGMENTS`.
+- Autumn mix: `AUTUMN_ACCENT_TREE_FRACTION`, `AUTUMN_ACCENT_COLOURS`.
+- Foliage patchiness: `foliageVertexJitter` range (0.90–1.10).
+
+## Verification and limits
+
+Changed files parse cleanly (Bun transpiler, parse-only). Patch verified
+with `git apply` against a pristine copy of `src/` and diffed identical.
+**Not** installed/built/run here (execution-risk block on running this
+repo's code, same as EndlessHorizon) — Mike's CI (`npm run lint`, tests,
+build) and a visual ride are the real check. Eyeball: grade strength at
+midday vs dusk, terrain facet size on High, autumn fraction.
+
+## Suggested next passes (priority order)
+
+1. **Rider proportions** — bigger head/helmet, shorter torso, chunkier
+   limbs toward the caricatured inspiration (medium effort, high impact;
+   touches IK/pedal geometry, needs visual iteration).
+2. **Puffy sprite clouds** — billboarded rounded cloud puffs in daylight
+   to complement the volumetric sky (low effort, high impact).
+3. **Seasonal palette switch** — spring/summer/autumn/winter canopy +
+   terrain palettes reusing the accent system (low–medium, high impact).
+4. **Water stylisation** — flat turquoise with white facet sparkle bands
+   instead of reflective realism (medium, medium).
+5. **GLB hero rider** — authored stylised rider/bike replacing code-built
+   model (high effort, highest ceiling; keep triangle/draw-call budgets).
+6. **Asset diet** — `public/` is ~31 MB; audit like the EndlessHorizon
+   cleanup (low effort, load-time win).
+
+## Apply
+
+```bash
+cd EndlessCycling
+git checkout -b graphics-low-poly-pass
+git apply graphics-low-poly-pass.patch
+npm install --legacy-peer-deps   # or your usual install
+npm run lint && npm run build
+```

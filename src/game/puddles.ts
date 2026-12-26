@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { sharedLodFreezeUniforms } from './textureLod';
 import { hash2D, ROAD_HALF_WIDTH, ROAD_SURFACE_OFFSET, type TrackData } from './track';
 import type { AtmosphereState, WeatherMode } from './types';
 
@@ -323,6 +324,8 @@ export function attachRoadWetnessAndPuddleShader(
     shader.uniforms.uSkyZenithColor = uniforms.uSkyZenithColor;
     shader.uniforms.uSunColor = uniforms.uSunColor;
     shader.uniforms.uSunDirection = uniforms.uSunDirection;
+    shader.uniforms.uLodFreezeActive = sharedLodFreezeUniforms.uLodFreezeActive;
+    shader.uniforms.uLodFrozenWorldPos = sharedLodFreezeUniforms.uLodFrozenWorldPos;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -371,6 +374,8 @@ export function attachRoadWetnessAndPuddleShader(
          uniform vec3 uSkyZenithColor;
          uniform vec3 uSunColor;
          uniform vec3 uSunDirection;
+         uniform float uLodFreezeActive;
+         uniform vec3 uLodFrozenWorldPos;
 
          varying vec3 vRoadWorldPos;
          varying vec3 vRoadWorldNormal;
@@ -447,7 +452,8 @@ export function attachRoadWetnessAndPuddleShader(
 
          // Sparse, mutually-exclusive asphalt patches OR cracks (50% of road completely clean; never both at once)
          float wearRoughDelta = 0.0;
-         float wearCamDist = length(cameraPosition - vRoadWorldPos);
+         vec3 roadLodCamPos = uLodFreezeActive > 0.5 ? uLodFrozenWorldPos : cameraPosition;
+         float wearCamDist = length(roadLodCamPos - vRoadWorldPos);
          if (uWearIntensity > 0.01 && wearCamDist < 98.0 && tarmacCore > 0.01) {
            // Partition road into ~42m stretches: 50% clean (hMode < 0.5), 25% patched-only, 25% cracked-only
            float bandCoord = vRoadRibbonUv.y * 0.25;
@@ -669,14 +675,14 @@ export function attachRoadWetnessAndPuddleShader(
         '#include <opaque_fragment>',
         `// Subtle glass-bead retro-reflection on white lane markings at dusk, night, or fog (diminished where markings have faded)
          if (lanePaintMask > 0.02 && (uNightGlow > 0.04 || uHeadlightActive > 0.5)) {
-           float paintDist = length(cameraPosition - vRoadWorldPos);
+           float paintDist = length(roadLodCamPos - vRoadWorldPos);
            float paintBeam = smoothstep(2.0, 7.0, paintDist) * (1.0 - smoothstep(42.0, 88.0, paintDist));
            float paintRetro = (uNightGlow * 0.22 + uHeadlightActive * (0.18 + uNightGlow * 0.34)) * paintBeam * lanePaintMask * markingRetention;
            outgoingLight += vec3(0.95, 0.96, 0.92) * paintRetro;
          }
          // Controlled wet-asphalt & puddle reflection (50% softer reflectivity; zero flat-decal seams + Toksvig Specular AA)
          if (uWetReflection > 0.005 || roadPuddleMask > 0.005) {
-           float roadCamDist = length(cameraPosition - vRoadWorldPos);
+           float roadCamDist = length(roadLodCamPos - vRoadWorldPos);
            float reflDistFade = 1.0 - smoothstep(45.0, 195.0, roadCamDist);
            vec3 viewDirW = normalize(cameraPosition - vRoadWorldPos);
            vec3 worldN = normalize(vRoadWorldNormal + vec3(roadRipple.x * 0.09, 0.0, roadRipple.y * 0.09));
@@ -718,7 +724,7 @@ export function attachRoadWetnessAndPuddleShader(
            outgoingLight = mix(outgoingLight, envSky + specGlint + nightGlint, reflWeight) + (specGlint + nightGlint) * reflDistFade * mossReflDamp * 0.12;
          } else if (uHotHeatShimmer > 0.01) {
            // Subtle summer asphalt heat-mirage shimmer in the far lane at shallow grazing angles
-           float mirageDist = length(cameraPosition - vRoadWorldPos);
+           float mirageDist = length(roadLodCamPos - vRoadWorldPos);
            float mirageBand = smoothstep(34.0, 82.0, mirageDist) * (1.0 - smoothstep(130.0, 215.0, mirageDist));
            if (mirageBand > 0.005) {
              vec3 mView = normalize(cameraPosition - vRoadWorldPos);
@@ -777,6 +783,7 @@ export function buildRoadPuddlesMesh(
     shader.uniforms.uSkyZenithColor = uniforms.uSkyZenithColor;
     shader.uniforms.uSunColor = uniforms.uSunColor;
     shader.uniforms.uSunDirection = uniforms.uSunDirection;
+    shader.uniforms.uLodFrozenViewAnchor = sharedLodFreezeUniforms.uLodFrozenViewAnchor;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -812,6 +819,7 @@ export function buildRoadPuddlesMesh(
          vPuddleWorldNormal = normalize(mat3(modelMatrix) * puddleWn);`
       );
 
+    const needsPuddleAnchorDecl = !shader.fragmentShader.includes('uLodFrozenViewAnchor');
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
@@ -824,7 +832,9 @@ export function buildRoadPuddlesMesh(
          uniform vec3 uSkyHorizonColor;
          uniform vec3 uSkyZenithColor;
          uniform vec3 uSunColor;
-         uniform vec3 uSunDirection;
+         uniform vec3 uSunDirection;${
+           needsPuddleAnchorDecl ? '\n         uniform vec3 uLodFrozenViewAnchor;' : ''
+         }
 
          varying vec3 vPuddleWorldPos;
          varying vec3 vPuddleWorldNormal;
@@ -908,7 +918,7 @@ export function buildRoadPuddlesMesh(
          vec3 waterCol = mix(wetRimCol, pSkyCol + rippleHighlight + pSpecCol, clamp(0.42 + pFresnel * 0.58, 0.0, 1.0));
          outgoingLight = mix(wetRimCol, waterCol, waterCore);
 
-         float distFade = 1.0 - smoothstep(50.0, 185.0, length(vViewPosition));
+         float distFade = 1.0 - smoothstep(50.0, 185.0, length(vViewPosition + uLodFrozenViewAnchor));
          float puddleAlpha = mix(dampRing * 0.32, clamp(0.46 + pFresnel * 0.46 + rippleCrest * 0.18, 0.0, 0.92), waterCore)
            * clamp(uPuddleReflection * 1.1, 0.0, 1.0)
            * distFade;

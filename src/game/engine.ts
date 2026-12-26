@@ -50,6 +50,7 @@ import {
 } from './exporter';
 import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
 import { createMotionBlurPostProcessor } from './motionBlur';
+import { storybookCanvasFilter } from './storybookStyle';
 import {
   buildPelotonMiniDots,
   computeDraftingState,
@@ -89,6 +90,7 @@ import {
 import { SHOULDER_DEBRIS_ROAD_CLEARANCE } from './shoulderDebris';
 import { createSkyAndWeatherSystem } from './skyAndWeather';
 import { createSunFlareSystem } from './sunFlare';
+import { syncFrozenLodCameraUniforms } from './textureLod';
 import { createProceduralTextures } from './textures';
 import { createTireSpraySystem } from './tireSpray';
 import {
@@ -148,6 +150,8 @@ export interface DrivingGameEngine {
   setCameraMode: (mode: CameraMode) => void;
   setFreeCamEnabled: (enabled: boolean) => void;
   isFreeCamEnabled: () => boolean;
+  setNoclipEnabled: (enabled: boolean) => void;
+  isNoclipEnabled: () => boolean;
   getFreeCamSpeed: () => number;
   getRideStats: () => RideStatsSnapshot;
   resetRideStats: () => void;
@@ -230,6 +234,12 @@ export function createDrivingGameEngine(
   renderer.domElement.style.display = 'block';
   renderer.domElement.style.width = '100%';
   renderer.domElement.style.height = '100%';
+  // Storybook colour grade on the canvas itself: applies identically whether
+  // the frame came through the composer or the direct-render bypass, costs
+  // no draw calls, and leaves the DOM HUD ungraded. Strength follows
+  // daylight (updated in the frame loop, cached to avoid style churn).
+  let storybookFilterDaylight = 1;
+  renderer.domElement.style.filter = storybookCanvasFilter(storybookFilterDaylight);
   container.innerHTML = '';
   container.appendChild(renderer.domElement);
 
@@ -312,7 +322,11 @@ export function createDrivingGameEngine(
     worldFlora.sampleTerrainMeshHeight
   );
   let pelotonRiders: PelotonRiderState[] = createInitialPeloton(activeTrack);
-  let pelotonMesh = createPelotonMeshSystem(pelotonRiders, initialShadowsOn);
+  let pelotonMesh = createPelotonMeshSystem(
+    pelotonRiders,
+    initialShadowsOn,
+    distanceFogUniforms
+  );
   const vehicleRig = createVehicleCockpitRig(textures, isSoftwareGl);
   vehicleRig.setRiderModel(advancedGraphics.riderModel);
   vehicleRig.setBikeModel(advancedGraphics.bikeModel);
@@ -866,7 +880,9 @@ export function createDrivingGameEngine(
   let env: EnvironmentSettings = { ...initialEnv };
   let orbitState: OrbitCameraState = createDefaultOrbitCameraState();
   let freeCamEnabled = false;
+  let noclipEnabled = false;
   let freeCamState: FreeCamState | null = null;
+  const _frozenNoclipCamPos = new THREE.Vector3();
   const rideStats = createRideStatsAccumulator(activeTrack.routeId);
   let vehicleState: VehicleState = createInitialVehicleState(activeTrack);
   let currentDraft: DraftingState = {
@@ -904,11 +920,11 @@ export function createDrivingGameEngine(
       e.code === 'ArrowRight' ||
       e.code === 'Space'
     ) {
-      if ((phase === 'playing' || freeCamEnabled) && !isInputControl) {
+      if ((phase === 'playing' || freeCamEnabled || noclipEnabled) && !isInputControl) {
         e.preventDefault();
       }
     }
-    if (phase === 'playing' && !freeCamEnabled) {
+    if (phase === 'playing' && !freeCamEnabled && !noclipEnabled) {
       audio.unlock();
       // Virtual Shifting shortcuts: '=' / '+' / ArrowUp -> shift up, '-' / ArrowDown -> shift down
       if (!e.repeat && !isInputControl) {
@@ -960,7 +976,7 @@ export function createDrivingGameEngine(
   let lastPinchDist = 0;
 
   function isOrbitInteractive(): boolean {
-    return freeCamEnabled || (phase === 'playing' && cameraMode === 'orbit');
+    return freeCamEnabled || noclipEnabled || (phase === 'playing' && cameraMode === 'orbit');
   }
 
   function syncOrbitCursor() {
@@ -1007,7 +1023,7 @@ export function createDrivingGameEngine(
     const dy = e.clientY - prev.y;
     activeOrbitPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    if (freeCamEnabled && freeCamState) {
+    if ((freeCamEnabled || noclipEnabled) && freeCamState) {
       if (activeOrbitPointers.size === 1) {
         freeCamState = applyFreeCamPointerDrag(freeCamState, dx, dy);
       }
@@ -1042,7 +1058,7 @@ export function createDrivingGameEngine(
   function onOrbitWheel(e: WheelEvent) {
     if (!isOrbitInteractive()) return;
     e.preventDefault();
-    if (freeCamEnabled && freeCamState) {
+    if ((freeCamEnabled || noclipEnabled) && freeCamState) {
       freeCamState = applyFreeCamWheelSpeed(freeCamState, e.deltaY);
       return;
     }
@@ -1315,12 +1331,14 @@ export function createDrivingGameEngine(
     let cpuAudioMs = 0;
     let cpuRenderMs = 0;
 
-    if (phase !== 'paused') {
+    const simPaused = phase === 'paused' || noclipEnabled;
+
+    if (!simPaused) {
       elapsedSeconds += dt;
     }
 
     // Auto-cycle time of day smoothly if enabled (~1 full 24h cycle every 96 seconds)
-    if (phase !== 'paused' && env.autoCycleTime) {
+    if (!simPaused && env.autoCycleTime) {
       env.timeOfDay = (env.timeOfDay + dt * 0.25) % 24;
       timeSyncAccum += dt;
       if (timeSyncAccum >= 0.25) {
@@ -1330,7 +1348,7 @@ export function createDrivingGameEngine(
     }
 
     // Storm lightning controller
-    if (phase !== 'paused' && env.weather === 'storm') {
+    if (!simPaused && env.weather === 'storm') {
       nextLightningTimer -= dt;
       if (nextLightningTimer <= 0) {
         lightningFlash = 1.0;
@@ -1338,7 +1356,7 @@ export function createDrivingGameEngine(
         audio.playThunder();
       }
       lightningFlash = Math.max(0, lightningFlash - dt * 3.8);
-    } else {
+    } else if (!noclipEnabled) {
       lightningFlash = 0;
     }
 
@@ -1346,15 +1364,15 @@ export function createDrivingGameEngine(
     const lightActive =
       env.lightOverride !== null ? env.lightOverride : atmo.autoLight;
 
-    // Advance AI peloton riders along the closed circuit (paused when menu is open)
-    if (phase !== 'paused') {
+    // Advance AI peloton riders along the closed circuit (paused when menu is open or noclip is active)
+    if (!simPaused) {
       pelotonRiders = stepPeloton(pelotonRiders, activeTrack, dt, vehicleState);
     }
 
     // Update cyclist physics: live player control during playing (with drafting slipstream), smooth autopilot on Title screen
     let input: DrivingInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
     let activeDrivenPowerWatts: number | undefined = undefined;
-    if (phase === 'playing') {
+    if (!noclipEnabled && phase === 'playing') {
       input = freeCamEnabled
         ? { throttle: 0, brake: 0, steer: 0, handbrake: false }
         : readDrivingInput();
@@ -1427,7 +1445,7 @@ export function createDrivingGameEngine(
         lastWallThudTime = elapsedSeconds;
         audio.playWallThud();
       }
-    } else if (phase === 'title') {
+    } else if (!noclipEnabled && phase === 'title') {
       currentDraft = {
         draftStrength: 0,
         targetRiderId: null,
@@ -1443,12 +1461,17 @@ export function createDrivingGameEngine(
       vehicleState = stepRes.state;
     }
 
-    // Hide rider's own head/torso only in 1st-person Rider view when not in Free Cam
-    vehicleRig.setFirstPersonMode(!freeCamEnabled && phase !== 'title' && cameraMode === 'cockpit');
+    // Hide rider's own head/torso only in 1st-person Rider view when not in Free Cam / Noclip
+    if (!noclipEnabled) {
+      vehicleRig.setFirstPersonMode(
+        !freeCamEnabled && phase !== 'title' && cameraMode === 'cockpit'
+      );
+    }
 
     // Update cyclist animations (steering fork, spinning aero wheels, speed-scaled IK pedaling, torso lean, live bike computer, central Light)
     const nightBacklight = 1 - atmo.daylightFactor;
     const isPedaling =
+      !simPaused &&
       (phase === 'playing' || phase === 'title') &&
       (input.throttle > 0 || (activeDrivenPowerWatts !== undefined && activeDrivenPowerWatts > 1)) &&
       vehicleState.speed > 0.15;
@@ -1458,18 +1481,20 @@ export function createDrivingGameEngine(
           Math.max(18, Math.min(120, vehicleState.cadenceRpm * (0.78 + 0.28 * speedRatio)))
         )
       : 0;
-    vehicleRig.update(
-      phase === 'paused' ? 0 : dt,
-      vehicleState.speed,
-      vehicleState.wheelTurn,
-      vehicleState.steerAngle,
-      phase === 'playing' || phase === 'title' ? input.steer : 0,
-      dynamicCadenceRpm,
-      isPedaling,
-      vehicleState.gear,
-      lightActive,
-      nightBacklight
-    );
+    if (!noclipEnabled) {
+      vehicleRig.update(
+        simPaused ? 0 : dt,
+        vehicleState.speed,
+        vehicleState.wheelTurn,
+        vehicleState.steerAngle,
+        phase === 'playing' || phase === 'title' ? input.steer : 0,
+        dynamicCadenceRpm,
+        isPedaling,
+        vehicleState.gear,
+        lightActive,
+        nightBacklight
+      );
+    }
 
     // Compute speed-scaled bike pedal sway (top of frame rocks left-right as rider pedals) & camera shake
     const rideFeel = computeBikeSwayAndCameraShake({
@@ -1482,7 +1507,7 @@ export function createDrivingGameEngine(
       elapsed: elapsedSeconds,
       cameraMode,
     });
-    if (phase !== 'paused') {
+    if (!simPaused) {
       smoothedFrameSway = THREE.MathUtils.damp(
         smoothedFrameSway,
         rideFeel.frameSwayRoll,
@@ -1491,17 +1516,19 @@ export function createDrivingGameEngine(
       );
     }
 
-    syncVehicleTransform(vehicleState, smoothedFrameSway);
-    _carPos.set(vehicleState.x, vehicleVisualY, vehicleState.z);
-    pelotonMesh.update(
-      pelotonRiders,
-      currentDraft,
-      _carPos,
-      vehicleState.heading,
-      elapsedSeconds,
-      renderer.shadowMap.enabled,
-      !freeCamEnabled && activeTrack.routeId === 'procedural'
-    );
+    if (!noclipEnabled) {
+      syncVehicleTransform(vehicleState, smoothedFrameSway);
+      _carPos.set(vehicleState.x, vehicleVisualY, vehicleState.z);
+      pelotonMesh.update(
+        pelotonRiders,
+        currentDraft,
+        _carPos,
+        vehicleState.heading,
+        elapsedSeconds,
+        renderer.shadowMap.enabled,
+        !freeCamEnabled && activeTrack.routeId === 'procedural'
+      );
+    }
 
     // Update atmosphere lights, distance-based atmospheric fog shader & tone mapping
     renderer.toneMappingExposure = atmo.exposure;
@@ -1527,20 +1554,28 @@ export function createDrivingGameEngine(
       _carPos.z + atmo.moonDirection.z * 90
     );
 
-    scene.environmentIntensity = 0.16 + atmo.daylightFactor * 0.26;
+    // Matte storybook surfaces: keep the neutral room IBL low so it does not
+    // wash the saturated palette toward grey; sun + hemisphere do the work.
+    scene.environmentIntensity = 0.08 + atmo.daylightFactor * 0.14;
+    if (Math.abs(atmo.daylightFactor - storybookFilterDaylight) > 0.02) {
+      storybookFilterDaylight = atmo.daylightFactor;
+      renderer.domElement.style.filter = storybookCanvasFilter(storybookFilterDaylight);
+    }
 
     // Sky & clouds update is synced right after camera orientation so shooting stars align cleanly ahead
 
     // --- Camera Choreography ---
-    const isProceduralForwardOnly = activeTrack.routeId === 'procedural' && !freeCamEnabled;
-    if (freeCamEnabled && freeCamState) {
-      // Free-Fly World Camera (Key '3'): fly freely anywhere in the 3D world with WASD/Arrows + mouse drag
+    const isProceduralForwardOnly =
+      activeTrack.routeId === 'procedural' && !freeCamEnabled && !noclipEnabled;
+    if ((freeCamEnabled || noclipEnabled) && freeCamState) {
+      // Free-Fly World Camera (Key '3') & Noclip Camera (Key '4'):
+      // In Noclip mode, omit groundHeightAt so the camera can fly unobstructed anywhere without terrain clamping.
       const freeMove = readFreeCamInput();
       freeCamState = stepFreeCamState(
         freeCamState,
         freeMove,
         dt,
-        worldFlora.sampleTerrainMeshHeight
+        noclipEnabled ? undefined : worldFlora.sampleTerrainMeshHeight
       );
       const freePose = computeFreeCamPose(freeCamState);
       const freeTargetFov = Math.max(58, Math.min(92, advancedGraphics.fov));
@@ -1732,64 +1767,75 @@ export function createDrivingGameEngine(
 
     // Sync 3D spatial audio listener, sun flare & distance-based fog shader uniforms to rendered camera pose
     camera.updateMatrixWorld();
+    syncFrozenLodCameraUniforms(noclipEnabled, camera, _frozenNoclipCamPos);
     sunFlare.update(env.weather, atmo, camera, camera.aspect, activeTrack);
     camera.getWorldPosition(_camWorldPos);
     const distanceFogParams = computeDistanceFogParams(atmo, env.weather, env.timeOfDay);
-    syncDistanceFogUniforms(distanceFogUniforms, distanceFogParams, _camWorldPos.y);
+    syncDistanceFogUniforms(
+      distanceFogUniforms,
+      distanceFogParams,
+      noclipEnabled ? _frozenNoclipCamPos.y : _camWorldPos.y
+    );
     camera.getWorldDirection(_camWorldForward);
     _camWorldUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
     vehicleRig.getFrontLightWorldRay(_bikeLightPos, _bikeLightDir);
 
     // Light-space texel-snapped directional shadow rig shifted 12m ahead along active camera view
-    _shadowFwdXZ.x = _camWorldForward.x;
-    _shadowFwdXZ.z = _camWorldForward.z;
-    computeSnappedShadowRig(
-      freeCamEnabled ? _camWorldPos : _carPos,
-      _shadowFwdXZ,
-      atmo.sunDirection,
-      activeShadowSpan,
-      currentGraphics.shadowMapSize,
-      _shadowRig
-    );
-    sunLight.position.set(
-      _shadowRig.lightX,
-      Math.max(_shadowRig.targetY + 12, _shadowRig.lightY),
-      _shadowRig.lightZ
-    );
-    sunLight.target.position.set(_shadowRig.targetX, _shadowRig.targetY, _shadowRig.targetZ);
-    sunLight.target.updateMatrixWorld();
+    // (Frozen in place during Noclip so shadow maps never re-render or shift as you fly around)
+    if (!noclipEnabled) {
+      _shadowFwdXZ.x = _camWorldForward.x;
+      _shadowFwdXZ.z = _camWorldForward.z;
+      computeSnappedShadowRig(
+        freeCamEnabled ? _camWorldPos : _carPos,
+        _shadowFwdXZ,
+        atmo.sunDirection,
+        activeShadowSpan,
+        currentGraphics.shadowMapSize,
+        _shadowRig
+      );
+      sunLight.position.set(
+        _shadowRig.lightX,
+        Math.max(_shadowRig.targetY + 12, _shadowRig.lightY),
+        _shadowRig.lightZ
+      );
+      sunLight.target.position.set(_shadowRig.targetX, _shadowRig.targetY, _shadowRig.targetZ);
+      sunLight.target.updateMatrixWorld();
 
-    if (renderer.shadowMap.enabled) {
-      const movedTexel =
-        _shadowRig.texelU !== lastShadowTexelU || _shadowRig.texelV !== lastShadowTexelV;
-      const sunMoved =
-        Math.abs(atmo.sunDirection.x - lastShadowSunX) > 0.002 ||
-        Math.abs(atmo.sunDirection.y - lastShadowSunY) > 0.002;
-      if (forceShadowRefresh || sunMoved) {
-        renderer.shadowMap.needsUpdate = true;
-        forceShadowRefresh = false;
-        lastShadowTexelU = _shadowRig.texelU;
-        lastShadowTexelV = _shadowRig.texelV;
-        lastShadowCarX = _carPos.x;
-        lastShadowCarZ = _carPos.z;
-        lastShadowSunX = atmo.sunDirection.x;
-        lastShadowSunY = atmo.sunDirection.y;
-        shadowMoveFrameCounter = 0;
-      } else if (movedTexel || ((phase === 'playing' || phase === 'title') && Math.abs(vehicleState.speed) > 0.05)) {
-        shadowMoveFrameCounter++;
-        const dx = _carPos.x - lastShadowCarX;
-        const dz = _carPos.z - lastShadowCarZ;
-        const movedDistSq = dx * dx + dz * dz;
-        // Refresh immediately on large texel jumps (>= 8 texels) or adaptively at 30 Hz / 0.15m movement
-        const texelJump =
-          Math.abs(_shadowRig.texelU - lastShadowTexelU) >= 8 ||
-          Math.abs(_shadowRig.texelV - lastShadowTexelV) >= 8;
-        if (texelJump || (movedDistSq >= 0.0225 && shadowMoveFrameCounter % 2 === 0)) {
+      if (renderer.shadowMap.enabled) {
+        const movedTexel =
+          _shadowRig.texelU !== lastShadowTexelU || _shadowRig.texelV !== lastShadowTexelV;
+        const sunMoved =
+          Math.abs(atmo.sunDirection.x - lastShadowSunX) > 0.002 ||
+          Math.abs(atmo.sunDirection.y - lastShadowSunY) > 0.002;
+        if (forceShadowRefresh || sunMoved) {
           renderer.shadowMap.needsUpdate = true;
+          forceShadowRefresh = false;
           lastShadowTexelU = _shadowRig.texelU;
           lastShadowTexelV = _shadowRig.texelV;
           lastShadowCarX = _carPos.x;
           lastShadowCarZ = _carPos.z;
+          lastShadowSunX = atmo.sunDirection.x;
+          lastShadowSunY = atmo.sunDirection.y;
+          shadowMoveFrameCounter = 0;
+        } else if (
+          movedTexel ||
+          ((phase === 'playing' || phase === 'title') && Math.abs(vehicleState.speed) > 0.05)
+        ) {
+          shadowMoveFrameCounter++;
+          const dx = _carPos.x - lastShadowCarX;
+          const dz = _carPos.z - lastShadowCarZ;
+          const movedDistSq = dx * dx + dz * dz;
+          // Refresh immediately on large texel jumps (>= 8 texels) or adaptively at 30 Hz / 0.15m movement
+          const texelJump =
+            Math.abs(_shadowRig.texelU - lastShadowTexelU) >= 8 ||
+            Math.abs(_shadowRig.texelV - lastShadowTexelV) >= 8;
+          if (texelJump || (movedDistSq >= 0.0225 && shadowMoveFrameCounter % 2 === 0)) {
+            renderer.shadowMap.needsUpdate = true;
+            lastShadowTexelU = _shadowRig.texelU;
+            lastShadowTexelV = _shadowRig.texelV;
+            lastShadowCarX = _carPos.x;
+            lastShadowCarZ = _carPos.z;
+          }
         }
       }
     }
@@ -1801,17 +1847,20 @@ export function createDrivingGameEngine(
     }
 
     // Update volumetric sky, clouds, rain/snowfall & 30-min night shooting stars aligned with viewer heading
-    skyWeather.update(
-      phase === 'paused' ? 0 : dt,
-      elapsedSeconds,
-      atmo,
-      freeCamEnabled ? _camWorldPos : _carPos,
-      vehicleState.speed,
-      env.weather,
-      env.timeOfDay,
-      _camWorldForward,
-      lightningFlash
-    );
+    // (Skipped during Noclip so sky particles, rain, and clouds stay completely frozen)
+    if (!noclipEnabled) {
+      skyWeather.update(
+        simPaused ? 0 : dt,
+        elapsedSeconds,
+        atmo,
+        freeCamEnabled ? _camWorldPos : _carPos,
+        vehicleState.speed,
+        env.weather,
+        env.timeOfDay,
+        _camWorldForward,
+        lightningFlash
+      );
+    }
     if (measurePerf) {
       const now = performance.now();
       cpuSkyMs = now - tMark;
@@ -1819,74 +1868,80 @@ export function createDrivingGameEngine(
     }
 
     // Update speed- and weather-scaled tire water/dirt/mud/snow spray particles behind the tires
-    tireSpray.update({
-      dt: phase === 'paused' ? 0 : dt,
-      vehicleX: vehicleState.x,
-      vehicleY: vehicleVisualY,
-      vehicleZ: vehicleState.z,
-      heading: vehicleState.heading,
-      speedMs: vehicleState.speed,
-      steerAngle: vehicleState.steerAngle,
-      onRoad: vehicleState.onRoad,
-      distanceFromRoadCenter: vehicleRoadDistance,
-      weather: env.weather,
-      routeId: activeTrack.routeId,
-      atmo,
-      cameraQuaternion: camera.quaternion,
-      active: phase === 'playing' || phase === 'title',
-    });
+    if (!noclipEnabled) {
+      tireSpray.update({
+        dt: simPaused ? 0 : dt,
+        vehicleX: vehicleState.x,
+        vehicleY: vehicleVisualY,
+        vehicleZ: vehicleState.z,
+        heading: vehicleState.heading,
+        speedMs: vehicleState.speed,
+        steerAngle: vehicleState.steerAngle,
+        onRoad: vehicleState.onRoad,
+        distanceFromRoadCenter: vehicleRoadDistance,
+        weather: env.weather,
+        routeId: activeTrack.routeId,
+        atmo,
+        cameraQuaternion: camera.quaternion,
+        active: phase === 'playing' || phase === 'title',
+      });
+    }
     if (measurePerf) {
       const now = performance.now();
       cpuSprayMs = now - tMark;
       tMark = now;
     }
 
-    // Update wind-swaying flora, dynamic rain puddles, asphalt wear & bike-light-reactive cat-eye studs
-    worldFlora.update(
-      elapsedSeconds,
-      atmo.windStrength,
-      atmo.roadWetness,
-      Math.max(nightBacklight, env.weather === 'fog' ? 0.55 : 0),
-      env.weather,
-      phase === 'paused' ? 0 : dt,
-      atmo,
-      freeCamEnabled ? _camWorldPos : _carPos,
-      lightActive,
-      _camWorldPos,
-      _camWorldForward,
-      env.timeOfDay,
-      _bikeLightPos,
-      _bikeLightDir,
-      vehicleState.heading,
-      freeCamEnabled
-    );
-    ambientLife.update(
-      elapsedSeconds,
-      phase === 'paused' ? 0 : dt,
-      atmo,
-      env.weather,
-      freeCamEnabled ? _camWorldPos : _carPos,
-      vehicleState.heading
-    );
-    if (downtownCity) {
-      downtownCity.update(Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0));
-    }
-    if (coastalLandmarks) {
-      coastalLandmarks.update(
+    // Update wind-swaying flora, dynamic rain puddles, asphalt wear & bike-light-reactive cat-eye studs.
+    // Skipped completely during Noclip so road drawRange, FOV-culled chunks, cat-eyes, and particles
+    // remain frozen at the exact snapshot when Noclip (Key '4') was activated.
+    if (!noclipEnabled) {
+      worldFlora.update(
         elapsedSeconds,
-        Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0)
+        atmo.windStrength,
+        atmo.roadWetness,
+        Math.max(nightBacklight, env.weather === 'fog' ? 0.55 : 0),
+        env.weather,
+        simPaused ? 0 : dt,
+        atmo,
+        freeCamEnabled ? _camWorldPos : _carPos,
+        lightActive,
+        _camWorldPos,
+        _camWorldForward,
+        env.timeOfDay,
+        _bikeLightPos,
+        _bikeLightDir,
+        vehicleState.heading,
+        freeCamEnabled
       );
-    }
-    if (winterLandmarks) {
-      winterLandmarks.update(
+      ambientLife.update(
         elapsedSeconds,
-        phase === 'paused' ? 0 : dt,
-        Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0),
-        atmo.windStrength
+        simPaused ? 0 : dt,
+        atmo,
+        env.weather,
+        freeCamEnabled ? _camWorldPos : _carPos,
+        vehicleState.heading
       );
-    }
-    if (kaykitForest) {
-      kaykitForest.updateFovCulling(_carPos.x, _carPos.z, vehicleState.heading, freeCamEnabled);
+      if (downtownCity) {
+        downtownCity.update(Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0));
+      }
+      if (coastalLandmarks) {
+        coastalLandmarks.update(
+          elapsedSeconds,
+          Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0)
+        );
+      }
+      if (winterLandmarks) {
+        winterLandmarks.update(
+          elapsedSeconds,
+          simPaused ? 0 : dt,
+          Math.max(nightBacklight, env.weather === 'fog' ? 0.45 : 0),
+          atmo.windStrength
+        );
+      }
+      if (kaykitForest) {
+        kaykitForest.updateFovCulling(_carPos.x, _carPos.z, vehicleState.heading, freeCamEnabled);
+      }
     }
     if (measurePerf) {
       const now = performance.now();
@@ -1904,28 +1959,30 @@ export function createDrivingGameEngine(
     _listenerPose.upY = _camWorldUp.y;
     _listenerPose.upZ = _camWorldUp.z;
 
-    audio.update({
-      rpm: vehicleState.rpm,
-      cadenceRpm: vehicleState.cadenceRpm,
-      speedMs: vehicleState.speed,
-      throttle:
-        (activeDrivenPowerWatts !== undefined && activeDrivenPowerWatts > 1) ||
-        (externalPowerWatts !== null && externalPowerWatts > 1)
-          ? 1
-          : input.throttle,
-      gearRatio: vehicleState.gearRatio,
-      virtualGear: vehicleState.virtualGear,
-      rainIntensity: atmo.rainIntensity,
-      onRoad: vehicleState.onRoad,
-      timeOfDay: env.timeOfDay,
-      weather: env.weather,
-      windStrength: atmo.windStrength,
-      daylightFactor: atmo.daylightFactor,
-      routeId: activeTrack.routeId,
-      dt: phase === 'paused' ? 0 : dt,
-      elapsed: elapsedSeconds,
-      listener: _listenerPose,
-    });
+    if (!noclipEnabled) {
+      audio.update({
+        rpm: vehicleState.rpm,
+        cadenceRpm: vehicleState.cadenceRpm,
+        speedMs: vehicleState.speed,
+        throttle:
+          (activeDrivenPowerWatts !== undefined && activeDrivenPowerWatts > 1) ||
+          (externalPowerWatts !== null && externalPowerWatts > 1)
+            ? 1
+            : input.throttle,
+        gearRatio: vehicleState.gearRatio,
+        virtualGear: vehicleState.virtualGear,
+        rainIntensity: atmo.rainIntensity,
+        onRoad: vehicleState.onRoad,
+        timeOfDay: env.timeOfDay,
+        weather: env.weather,
+        windStrength: atmo.windStrength,
+        daylightFactor: atmo.daylightFactor,
+        routeId: activeTrack.routeId,
+        dt: simPaused ? 0 : dt,
+        elapsed: elapsedSeconds,
+        listener: _listenerPose,
+      });
+    }
     if (measurePerf) {
       const now = performance.now();
       cpuAudioMs = now - tMark;
@@ -1933,8 +1990,8 @@ export function createDrivingGameEngine(
     }
 
     motionBlur.update(
-      phase === 'paused' ? 0 : dt,
-      vehicleState.speed,
+      simPaused ? 0 : dt,
+      noclipEnabled ? 0 : vehicleState.speed,
       vehicleState.steerAngle,
       cameraMode,
       phase,
@@ -1945,8 +2002,8 @@ export function createDrivingGameEngine(
       renderer,
       camera,
       frameDeltaMs,
-      phase === 'paused' ? 0 : rawDt,
-      benchmark.running || phase === 'paused'
+      simPaused ? 0 : rawDt,
+      benchmark.running || simPaused
     );
     motionBlur.render();
     if (measurePerf) {
@@ -2052,7 +2109,7 @@ export function createDrivingGameEngine(
       if (prevPhase !== nextPhase) {
         skyWeather.invalidateCloudHistory();
       }
-      audio.setPaused(nextPhase !== 'playing');
+      audio.setPaused(nextPhase !== 'playing' || noclipEnabled);
       if (nextPhase === 'title' && prevPhase !== 'title') {
         cameraInitialized = false;
       }
@@ -2108,7 +2165,9 @@ export function createDrivingGameEngine(
       applyPerfTogglesToScene();
 
       freeCamEnabled = false;
+      noclipEnabled = false;
       freeCamState = null;
+      syncFrozenLodCameraUniforms(false, camera, _frozenNoclipCamPos);
       workoutElapsedSec = 0;
 
       const freshVehicle = createInitialVehicleState(activeTrack);
@@ -2219,23 +2278,31 @@ export function createDrivingGameEngine(
       snapFollowCamera();
     },
     setFreeCamEnabled: (enabled: boolean) => {
-      if (freeCamEnabled === enabled) return;
+      if (freeCamEnabled === enabled && (!enabled || !noclipEnabled)) return;
+      const wasNoclip = noclipEnabled;
       freeCamEnabled = enabled;
+      if (enabled && noclipEnabled) {
+        noclipEnabled = false;
+        syncFrozenLodCameraUniforms(false, camera, _frozenNoclipCamPos);
+        audio.setPaused(phase !== 'playing');
+      }
       clearInputs();
       activeOrbitPointers.clear();
       if (enabled) {
-        camera.updateMatrixWorld();
-        camera.getWorldPosition(_camWorldPos);
-        camera.getWorldDirection(_camWorldForward);
-        freeCamState = createFreeCamStateFromPose(
-          _camWorldPos.x,
-          _camWorldPos.y,
-          _camWorldPos.z,
-          _camWorldForward.x,
-          _camWorldForward.y,
-          _camWorldForward.z
-        );
-      } else {
+        if (!wasNoclip || !freeCamState) {
+          camera.updateMatrixWorld();
+          camera.getWorldPosition(_camWorldPos);
+          camera.getWorldDirection(_camWorldForward);
+          freeCamState = createFreeCamStateFromPose(
+            _camWorldPos.x,
+            _camWorldPos.y,
+            _camWorldPos.z,
+            _camWorldForward.x,
+            _camWorldForward.y,
+            _camWorldForward.z
+          );
+        }
+      } else if (!noclipEnabled) {
         freeCamState = null;
         snapFollowCamera();
       }
@@ -2244,6 +2311,46 @@ export function createDrivingGameEngine(
       syncOrbitCursor();
     },
     isFreeCamEnabled: () => freeCamEnabled,
+    setNoclipEnabled: (enabled: boolean) => {
+      if (noclipEnabled === enabled && (!enabled || !freeCamEnabled)) return;
+      const wasFreeCam = freeCamEnabled;
+      noclipEnabled = enabled;
+      if (enabled && freeCamEnabled) {
+        freeCamEnabled = false;
+      }
+      clearInputs();
+      activeOrbitPointers.clear();
+      if (enabled) {
+        camera.updateMatrixWorld();
+        camera.getWorldPosition(_camWorldPos);
+        camera.getWorldDirection(_camWorldForward);
+        // Freeze the texture/detail LOD anchor at the exact camera world position when Noclip is entered
+        _frozenNoclipCamPos.copy(_camWorldPos);
+        syncFrozenLodCameraUniforms(true, camera, _frozenNoclipCamPos);
+        if (!wasFreeCam || !freeCamState) {
+          freeCamState = createFreeCamStateFromPose(
+            _camWorldPos.x,
+            _camWorldPos.y,
+            _camWorldPos.z,
+            _camWorldForward.x,
+            _camWorldForward.y,
+            _camWorldForward.z
+          );
+        }
+        audio.setPaused(true);
+      } else {
+        syncFrozenLodCameraUniforms(false, camera, _frozenNoclipCamPos);
+        audio.setPaused(phase !== 'playing');
+        if (!freeCamEnabled) {
+          freeCamState = null;
+          snapFollowCamera();
+        }
+        skyWeather.invalidateCloudHistory();
+        forceShadowRefresh = true;
+      }
+      syncOrbitCursor();
+    },
+    isNoclipEnabled: () => noclipEnabled,
     getFreeCamSpeed: () => (freeCamState ? Math.round(freeCamState.speed) : 24),
     getRideStats: () => rideStats.getSnapshot(),
     resetRideStats: () => {

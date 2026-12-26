@@ -23,6 +23,7 @@ interface DrivingHudProps {
   onToggleDock: () => void;
   onToggleGraph: () => void;
   onSelectCamera: (mode: CameraMode) => void;
+  onActivateNoclip?: () => void;
   onShiftUp: () => void;
   onShiftDown: () => void;
   onSkipWorkoutInterval?: (delta: -1 | 1) => void;
@@ -70,6 +71,7 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
   onToggleDock,
   onToggleGraph,
   onSelectCamera,
+  onActivateNoclip,
   onShiftUp,
   onShiftDown,
   onSkipWorkoutInterval,
@@ -662,6 +664,30 @@ export const DrivingHud: React.FC<DrivingHudProps> = ({
                   </button>
                 );
               })}
+              {onActivateNoclip && (
+                <>
+                  <div className="my-0.5 border-t border-[rgba(246,243,232,0.14)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="Noclip camera"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onActivateNoclip();
+                      setCameraMenuOpen(false);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2 text-[#e8efe9] hover:bg-[rgba(246,243,232,0.1)]"
+                  >
+                    <div className="flex flex-col leading-tight">
+                      <span className="text-xs font-semibold">Noclip</span>
+                      <span className="text-[10px] text-[#a5b5a8]">
+                        Freeze game &amp; details [4]
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-bold text-[#e9b44c]">4</span>
+                  </button>
+                </>
+              )}
             </div>
           )}
 

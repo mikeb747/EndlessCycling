@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type * as THREE from 'three';
 import {
   buildPelotonMiniDots,
   computeDraftingState,
@@ -179,4 +180,75 @@ test('4-cyclist paceline rides single-file at 60 km/h drafting each other contin
     `expected strong draft behind 60 km/h train tail, got ${draftBehindTrain.draftStrength}`
   );
   assert.equal(draftBehindTrain.targetRiderId, tail.id);
+});
+
+test('cyclist_30f1e77f.js builds grounded rider facing -Z, animates cleanly, and recolors only orange kit accents', async () => {
+  const THREE = await import('three');
+  const { createCyclist } = await import('../../public/assets/aistudio/cyclist_30f1e77f.js');
+  const { recolorCyclistKit } = await import('./pelotonMesh');
+
+  const cyclist = createCyclist(THREE);
+  cyclist.object.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(cyclist.object);
+
+  // Tires sit flush at ground level (y ≈ 0) and full cyclist height is ~1.55m
+  assert.ok(Math.abs(box.min.y) < 0.03, `expected tires near y=0, got min.y=${box.min.y}`);
+  assert.ok(box.max.y > 1.45 && box.max.y < 1.75, `unexpected cyclist height max.y=${box.max.y}`);
+  // Model spans ~1.7m front-to-back along Z
+  assert.ok(box.max.z - box.min.z > 1.5 && box.max.z - box.min.z < 2.0);
+
+  // Verify orange vertices exist before recoloring and are completely swapped to target jersey color
+  const orange = new THREE.Color(0xf4500f);
+  const cobalt = new THREE.Color('#1d84b5');
+  const white = new THREE.Color(0xf2f2ee);
+  const match = (r: number, g: number, b: number, c: THREE.Color) =>
+    Math.abs(r - c.r) < 0.012 && Math.abs(g - c.g) < 0.012 && Math.abs(b - c.b) < 0.012;
+
+  let orangeBefore = 0;
+  let whiteBefore = 0;
+  cyclist.object.traverse((obj: THREE.Object3D) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const col = mesh.geometry?.getAttribute?.('color');
+    if (col) {
+      for (let i = 0; i < col.count; i++) {
+        if (match(col.getX(i), col.getY(i), col.getZ(i), orange)) orangeBefore++;
+        if (match(col.getX(i), col.getY(i), col.getZ(i), white)) whiteBefore++;
+      }
+    }
+  });
+  assert.ok(orangeBefore > 0, 'expected orange jersey vertices in cyclist_30f1e77f.js');
+  assert.ok(whiteBefore > 0, 'expected white helmet/frame/sock vertices in cyclist_30f1e77f.js');
+
+  recolorCyclistKit(cyclist.object, '#1d84b5');
+
+  let orangeAfter = 0;
+  let cobaltAfter = 0;
+  let whiteAfter = 0;
+  cyclist.object.traverse((obj: THREE.Object3D) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const col = mesh.geometry?.getAttribute?.('color');
+    if (col) {
+      for (let i = 0; i < col.count; i++) {
+        const r = col.getX(i), g = col.getY(i), b = col.getZ(i);
+        if (match(r, g, b, orange)) orangeAfter++;
+        if (match(r, g, b, cobalt)) cobaltAfter++;
+        if (match(r, g, b, white)) whiteAfter++;
+      }
+    }
+    const mat = mesh.material as THREE.MeshStandardMaterial;
+    if (mat?.color && !mat.vertexColors) {
+      assert.equal(match(mat.color.r, mat.color.g, mat.color.b, orange), false, 'moving band/tab material should be recolored');
+    }
+  });
+  assert.equal(orangeAfter, 0, 'all orange vertex accents should be replaced');
+  assert.equal(cobaltAfter, orangeBefore, 'every orange vertex should map cleanly to cobalt jersey color');
+  assert.equal(whiteAfter, whiteBefore, 'white frame/helmet/socks/shoes must remain untouched');
+
+  // Calling update advances animation smoothly with finite transforms
+  cyclist.update(0.25, 92, 0, 12.5);
+  cyclist.object.updateMatrixWorld(true);
+  const movedBox = new THREE.Box3().setFromObject(cyclist.object);
+  assert.ok(Number.isFinite(movedBox.min.y) && Number.isFinite(movedBox.max.y));
 });

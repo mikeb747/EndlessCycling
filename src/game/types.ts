@@ -17,6 +17,7 @@ export type RouteId =
   | 'dales'
   | 'coastal'
   | 'highland'
+  | 'highland_night'
   | 'autumn'
   | 'procedural'
   | 'downtown'

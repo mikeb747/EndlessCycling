@@ -10,11 +10,13 @@ import {
   computeOrbitCameraPose,
   computeShowcaseCameraPose,
   createDefaultOrbitCameraState,
+  createFreeCamStateFromPose,
   getCameraModeLabel,
   MAX_ORBIT_DISTANCE,
   MAX_ORBIT_PITCH,
   MIN_ORBIT_DISTANCE,
   MIN_ORBIT_PITCH,
+  stepFreeCamState,
   stepOrbitCameraState,
 } from './cameraModel';
 
@@ -100,4 +102,14 @@ test('computeShowcaseCameraPose and computeChaseCameraPose stay strictly above s
 
   const chaseClamped = computeChaseCameraPose(10, 4, -15, 0, 0, 0, () => 9.0);
   assert.ok(chaseClamped.posY >= 9.55, 'Chase camera must clear steep terrain crests by >= 0.55m');
+});
+
+test('stepFreeCamState clamps above ground in Free Cam (3) and allows unobstructed noclip flight when groundHeightAt is omitted (4)', () => {
+  const start = createFreeCamStateFromPose(0, 2, 0, 0, 0, 1, 24);
+  const descendMove = { forward: 0, right: 0, up: -1, boost: false };
+  const clamped = stepFreeCamState(start, descendMove, 0.1, () => 5.0);
+  assert.ok(clamped.y >= 5.55, 'Free Cam (3) clamps camera above terrain floor');
+
+  const noclipped = stepFreeCamState(start, descendMove, 0.1, undefined);
+  assert.ok(noclipped.y < 0, 'Noclip (4) flies freely through terrain without floor clamping');
 });

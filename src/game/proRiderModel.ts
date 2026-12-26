@@ -1549,23 +1549,24 @@ export function createProRiderModel(
     shoeUpperTex.normalMap
   );
 
+  // Storybook pass: velvety matte kit/skin, softer helmet gloss (no logos).
   const jerseyMat = new THREE.MeshPhysicalMaterial({
     map: jerseyTex.map,
     normalMap: jerseyTex.normalMap,
-    normalScale: new THREE.Vector2(1.35, 1.35),
-    roughness: 0.48,
-    metalness: 0.02,
-    clearcoat: 0.14,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughness: 0.72,
+    metalness: 0.0,
+    clearcoat: 0.04,
     clearcoatRoughness: 0.55,
   });
 
   const sleeveJerseyMat = new THREE.MeshPhysicalMaterial({
     color: 0xf35b14,
     normalMap: sleeveNormalMap,
-    normalScale: new THREE.Vector2(1.05, 1.05),
-    roughness: 0.48,
-    metalness: 0.02,
-    clearcoat: 0.14,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughness: 0.72,
+    metalness: 0.0,
+    clearcoat: 0.04,
     clearcoatRoughness: 0.55,
   });
 
@@ -1586,22 +1587,22 @@ export function createProRiderModel(
   const calfSkinMat = new THREE.MeshStandardMaterial({
     map: calfSkinTex.map,
     normalMap: calfSkinTex.normalMap,
-    normalScale: new THREE.Vector2(1.3, 1.3),
-    roughness: 0.48,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.68,
     metalness: 0.02,
   });
 
   const armSkinMat = new THREE.MeshStandardMaterial({
     map: armSkinTex.map,
     normalMap: armSkinTex.normalMap,
-    normalScale: new THREE.Vector2(1.1, 1.1),
-    roughness: 0.50,
+    normalScale: new THREE.Vector2(0.5, 0.5),
+    roughness: 0.68,
     metalness: 0.02,
   });
 
   const plainSkinMat = new THREE.MeshStandardMaterial({
-    color: 0xefa877,
-    roughness: 0.54,
+    color: 0xf2b183,
+    roughness: 0.7,
     metalness: 0.02,
   });
 
@@ -1614,11 +1615,11 @@ export function createProRiderModel(
   const helmetOuterMat = new THREE.MeshPhysicalMaterial({
     map: helmetTex.map,
     normalMap: helmetTex.normalMap,
-    normalScale: new THREE.Vector2(1.85, 1.85),
-    roughness: 0.18,
-    metalness: 0.05,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.10,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughness: 0.34,
+    metalness: 0.02,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.32,
   });
 
   const helmetEpsMat = new THREE.MeshStandardMaterial({

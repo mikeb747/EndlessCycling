@@ -267,6 +267,7 @@ export default function App() {
       ...INITIAL_ENV,
       timeOfDay: biome.id === 'dales' ? INITIAL_ENV.timeOfDay : biome.defaultTimeOfDay,
       weather: biome.id === 'dales' ? INITIAL_ENV.weather : biome.defaultWeather,
+      autoCycleTime: biome.defaultAutoCycleTime ?? INITIAL_ENV.autoCycleTime,
     };
   });
   const [initialGraphicsPrefs] = useState(() => {
@@ -301,6 +302,7 @@ export default function App() {
   const [pendingStart, setPendingStart] = useState(false);
   const [advancedGraphicsOpen, setAdvancedGraphicsOpen] = useState(false);
   const [freeCamActive, setFreeCamActive] = useState(false);
+  const [noclipActive, setNoclipActive] = useState(false);
   const [endRideConfirmOpen, setEndRideConfirmOpen] = useState(false);
   const [rideSummaryStats, setRideSummaryStats] = useState<RideStatsSnapshot | null>(null);
 
@@ -320,6 +322,7 @@ export default function App() {
   const hudRef = useRef<HudSnapshot>(hud);
   const routeLoadStateRef = useRef<RouteLoadState>(routeLoadState);
   const freeCamActiveRef = useRef<boolean>(freeCamActive);
+  const noclipActiveRef = useRef<boolean>(noclipActive);
   const advancedGraphicsOpenRef = useRef<boolean>(advancedGraphicsOpen);
   const endRideConfirmOpenRef = useRef<boolean>(endRideConfirmOpen);
   const rideSummaryStatsRef = useRef<RideStatsSnapshot | null>(rideSummaryStats);
@@ -334,6 +337,7 @@ export default function App() {
   hudRef.current = hud;
   routeLoadStateRef.current = routeLoadState;
   freeCamActiveRef.current = freeCamActive;
+  noclipActiveRef.current = noclipActive;
   advancedGraphicsOpenRef.current = advancedGraphicsOpen;
   endRideConfirmOpenRef.current = endRideConfirmOpen;
   rideSummaryStatsRef.current = rideSummaryStats;
@@ -427,9 +431,11 @@ export default function App() {
   const beginRideNow = useCallback(() => {
     const biome = trackRef.current.biome;
     const curEnv = envRef.current;
+    const targetAutoCycle = biome.defaultAutoCycleTime ?? INITIAL_ENV.autoCycleTime;
     const needsEnvReset =
       Math.abs(curEnv.timeOfDay - biome.defaultTimeOfDay) > 0.05 ||
       curEnv.weather !== biome.defaultWeather ||
+      curEnv.autoCycleTime !== targetAutoCycle ||
       curEnv.lightOverride !== null;
 
     if (needsEnvReset) {
@@ -437,6 +443,7 @@ export default function App() {
         ...curEnv,
         timeOfDay: biome.defaultTimeOfDay,
         weather: biome.defaultWeather,
+        autoCycleTime: targetAutoCycle,
         lightOverride: null,
       };
       setEnv(startEnv);
@@ -469,6 +476,7 @@ export default function App() {
       if (nextRouteId === trackRef.current.routeId) return;
       setPendingStart(false);
       setFreeCamActive(false);
+      setNoclipActive(false);
       setEndRideConfirmOpen(false);
       setRideSummaryStats(null);
       const nextTrack = getOrCreateTrack(nextRouteId);
@@ -491,6 +499,7 @@ export default function App() {
         ...envRef.current,
         timeOfDay: biome.defaultTimeOfDay,
         weather: biome.defaultWeather,
+        autoCycleTime: biome.defaultAutoCycleTime ?? INITIAL_ENV.autoCycleTime,
         lightOverride: null,
       };
       setRouteId(nextRouteId);
@@ -546,6 +555,7 @@ export default function App() {
 
       setPendingStart(false);
       setFreeCamActive(false);
+      setNoclipActive(false);
       setEndRideConfirmOpen(false);
       setRideSummaryStats(null);
       setRouteId('test');
@@ -659,7 +669,9 @@ export default function App() {
   const handleRestart = useCallback(() => {
     engineRef.current?.unlockAudio();
     engineRef.current?.setFreeCamEnabled(false);
+    engineRef.current?.setNoclipEnabled(false);
     setFreeCamActive(false);
+    setNoclipActive(false);
     setEndRideConfirmOpen(false);
     setRideSummaryStats(null);
     engineRef.current?.resetVehicle(true);
@@ -672,7 +684,9 @@ export default function App() {
 
   const handleBackToTitle = useCallback(() => {
     engineRef.current?.setFreeCamEnabled(false);
+    engineRef.current?.setNoclipEnabled(false);
     setFreeCamActive(false);
+    setNoclipActive(false);
     setEndRideConfirmOpen(false);
     setRideSummaryStats(null);
     engineRef.current?.resetVehicle(true);
@@ -683,14 +697,30 @@ export default function App() {
   const handleToggleFreeCam = useCallback((nextEnabled?: boolean) => {
     setFreeCamActive((prev) => {
       const target = nextEnabled !== undefined ? nextEnabled : !prev;
+      if (target) {
+        setNoclipActive(false);
+      }
       engineRef.current?.setFreeCamEnabled(target);
+      return target;
+    });
+  }, []);
+
+  const handleToggleNoclip = useCallback((nextEnabled?: boolean) => {
+    setNoclipActive((prev) => {
+      const target = nextEnabled !== undefined ? nextEnabled : !prev;
+      if (target) {
+        setFreeCamActive(false);
+      }
+      engineRef.current?.setNoclipEnabled(target);
       return target;
     });
   }, []);
 
   const handleRequestEndRide = useCallback(() => {
     engineRef.current?.setFreeCamEnabled(false);
+    engineRef.current?.setNoclipEnabled(false);
     setFreeCamActive(false);
+    setNoclipActive(false);
     setAdvancedGraphicsOpen(false);
     setPhase('paused');
     engineRef.current?.setPhase('paused');
@@ -951,6 +981,11 @@ export default function App() {
           setAdvancedGraphicsOpen(false);
           return;
         }
+        if (noclipActiveRef.current) {
+          e.preventDefault();
+          handleToggleNoclip(false);
+          return;
+        }
         if (freeCamActiveRef.current) {
           e.preventDefault();
           handleToggleFreeCam(false);
@@ -975,8 +1010,16 @@ export default function App() {
         return;
       }
 
-      // While Free Cam is active, movement keys (WASD/Arrows/Space/C) fly the camera rather than triggering ride actions
-      if (freeCamActiveRef.current) {
+      // Press 4 to open/toggle Noclip Cam (fly around while freezing the game and locking drawn textures/details)
+      if (e.code === 'Digit4' || e.code === 'Numpad4') {
+        if (endRideConfirmOpenRef.current || rideSummaryStatsRef.current) return;
+        e.preventDefault();
+        handleToggleNoclip();
+        return;
+      }
+
+      // While Free Cam or Noclip is active, movement keys (WASD/Arrows/Space/C) fly the camera rather than triggering ride actions
+      if (freeCamActiveRef.current || noclipActiveRef.current) {
         return;
       }
 
@@ -1027,12 +1070,15 @@ export default function App() {
     handleResume,
     handleCancelEndRide,
     handleToggleFreeCam,
+    handleToggleNoclip,
     handleCycleCamera,
     handleToggleMute,
     handleResetToRoad,
     handleUpdateEnv,
     handleTogglePerfAnalyzer,
   ]);
+
+  const flyingCamActive = freeCamActive || noclipActive;
 
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#1a2822]">
@@ -1043,9 +1089,9 @@ export default function App() {
         className="fixed inset-0 w-full h-full"
       />
 
-      <CinemaLetterbox phase={freeCamActive ? 'playing' : phase} />
+      <CinemaLetterbox phase={flyingCamActive ? 'playing' : phase} />
 
-      {phase === 'title' && !freeCamActive && (
+      {phase === 'title' && !flyingCamActive && (
         <TitleOverlay
           routeId={routeId}
           graphicsQuality={graphicsQuality}
@@ -1061,7 +1107,7 @@ export default function App() {
         />
       )}
 
-      {phase !== 'title' && !freeCamActive && (
+      {phase !== 'title' && !flyingCamActive && (
         <DrivingHud
           hud={hud}
           env={env}
@@ -1075,6 +1121,7 @@ export default function App() {
           onToggleDock={() => setDockExpanded((prev) => !prev)}
           onToggleGraph={() => setGraphOpen((prev) => !prev)}
           onSelectCamera={handleSelectCamera}
+          onActivateNoclip={() => handleToggleNoclip(true)}
           onShiftUp={handleShiftUp}
           onShiftDown={handleShiftDown}
           onSkipWorkoutInterval={handleSkipWorkoutInterval}
@@ -1087,37 +1134,17 @@ export default function App() {
         />
       )}
 
-      {freeCamActive && <FreeCamHud onExit={() => handleToggleFreeCam(false)} />}
-
-      {advancedGraphics.fpsOverlay && fps !== null && (
-        <div
-          data-testid="fps-overlay"
-          aria-label={`Frames per second: ${fps}`}
-          className={`fixed pointer-events-none select-none rounded-lg bg-[rgba(20,31,25,0.88)] border border-[rgba(246,243,232,0.18)] px-2.5 py-1 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1.5 ${
-            phase === 'title' && !freeCamActive
-              ? 'top-[66px] right-4 sm:top-[84px] sm:right-5 z-20'
-              : 'top-4 right-4 sm:top-5 sm:right-5 z-20 hud-enter-top-right'
-          }`}
-        >
-          <span
-            className={`font-mono-num text-xs font-bold leading-none ${
-              fps >= 50
-                ? 'text-[#7ee288]'
-                : fps >= 30
-                  ? 'text-[#e9b44c]'
-                  : 'text-[#f07a6a]'
-            }`}
-          >
-            {fps}
-          </span>
-          <span className="text-[10px] font-semibold tracking-wider uppercase text-[#c2cfc5] leading-none">
-            FPS
-          </span>
-        </div>
+      {flyingCamActive && (
+        <FreeCamHud
+          mode={noclipActive ? 'noclip' : 'freecam'}
+          onExit={() =>
+            noclipActive ? handleToggleNoclip(false) : handleToggleFreeCam(false)
+          }
+        />
       )}
 
       {phase === 'paused' &&
-        !freeCamActive &&
+        !flyingCamActive &&
         !endRideConfirmOpen &&
         !rideSummaryStats &&
         !workoutModalOpen && (
@@ -1197,6 +1224,29 @@ export default function App() {
         />
       )}
       <OfflineIndicator />
+
+      {advancedGraphics.fpsOverlay && fps !== null && (
+        <div
+          data-testid="fps-overlay"
+          aria-label={`Frames per second: ${fps}`}
+          className="fixed top-[1.6px] right-[1.6px] sm:top-[2px] sm:right-[2px] z-[9999] pointer-events-none select-none rounded-md bg-[rgba(20,31,25,0.92)] border border-[rgba(246,243,232,0.2)] px-1.5 py-0.5 shadow-[0_6px_16px_rgba(10,18,14,0.34)] flex items-baseline gap-1"
+        >
+          <span
+            className={`relative z-[9999] font-mono-num text-xs font-bold leading-none ${
+              fps >= 50
+                ? 'text-[#7ee288]'
+                : fps >= 30
+                  ? 'text-[#e9b44c]'
+                  : 'text-[#f07a6a]'
+            }`}
+          >
+            {fps}
+          </span>
+          <span className="relative z-[9999] text-[10px] font-semibold tracking-wider uppercase text-[#c2cfc5] leading-none">
+            FPS
+          </span>
+        </div>
+      )}
     </main>
   );
 }

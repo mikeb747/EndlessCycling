@@ -4,20 +4,22 @@ import {
   BIOME_CATALOG,
   DEFAULT_ROUTE_ID,
   getBiomeDefinition,
+  isHighlandRoute,
   isRouteId,
   ROUTE_IDS,
 } from './biomes';
 import { createTrackData, ROAD_HALF_WIDTH, WALL_OFFSET } from './track';
-import { sampleMountainRingPoint } from './skyAndWeather';
+import { computeEquirectangularSkyUv, sampleMountainRingPoint } from './skyAndWeather';
 import { computeAtmosphere } from './atmosphere';
 import { computeDistanceFogParams } from './distanceFog';
 import { generateSheepPlacements, getCoastalLighthousePlacement } from './ambientLife';
 
-test('all 8 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
+test('all 9 routes/biomes are registered with valid metadata and distinct elevation profiles', () => {
   assert.deepEqual(ROUTE_IDS, [
     'dales',
     'coastal',
     'highland',
+    'highland_night',
     'autumn',
     'procedural',
     'downtown',
@@ -27,12 +29,16 @@ test('all 8 routes/biomes are registered with valid metadata and distinct elevat
   assert.equal(DEFAULT_ROUTE_ID, 'dales');
   assert.equal(isRouteId('coastal'), true);
   assert.equal(isRouteId('highland'), true);
+  assert.equal(isRouteId('highland_night'), true);
   assert.equal(isRouteId('autumn'), true);
   assert.equal(isRouteId('procedural'), true);
   assert.equal(isRouteId('downtown'), true);
   assert.equal(isRouteId('winter'), true);
   assert.equal(isRouteId('test'), true);
   assert.equal(isRouteId('desert'), false);
+  assert.equal(isHighlandRoute('highland'), true);
+  assert.equal(isHighlandRoute('highland_night'), true);
+  assert.equal(isHighlandRoute('dales'), false);
 
   const peaks: Record<string, number> = {};
   for (const id of ROUTE_IDS) {
@@ -171,4 +177,45 @@ test('coastal lighthouse sits grounded off-road and clearly inside the start-poi
 
   assert.ok(dist >= 110 && dist <= 220, `expected lighthouse 110..220m from coastal start, got ${dist.toFixed(1)}m`);
   assert.ok(angleDeg <= 24, `expected lighthouse within 24 deg of start forward view, got ${angleDeg.toFixed(1)} deg`);
+});
+
+test('highland_night duplicates Highland geometry/terrain/loch/mountains and uses qwantani_night_4k.webp sky', () => {
+  const highland = createTrackData('highland');
+  const highlandNight = createTrackData('highland_night');
+
+  assert.equal(BIOME_CATALOG.highland_night.skyTexture, 'assets/packs/qwantani_night_4k.webp');
+  assert.equal(BIOME_CATALOG.highland_night.defaultWeather, 'clear');
+  assert.equal(BIOME_CATALOG.highland_night.defaultAutoCycleTime, false);
+  assert.ok(
+    BIOME_CATALOG.highland_night.defaultTimeOfDay >= 21 || BIOME_CATALOG.highland_night.defaultTimeOfDay <= 4,
+    'highland_night should default to nighttime lighting'
+  );
+  assert.equal(BIOME_CATALOG.highland.skyTexture, undefined);
+
+  assert.equal(highlandNight.totalLength, highland.totalLength);
+  assert.equal(highlandNight.points.length, highland.points.length);
+  assert.deepEqual(BIOME_CATALOG.highland_night.waterBody, BIOME_CATALOG.highland.waterBody);
+
+  // Terrain elevation, loch basin, and mountain ring must match Highland identically
+  assert.equal(
+    highlandNight.baseValleyHeightAt(130, -25),
+    highland.baseValleyHeightAt(130, -25)
+  );
+  assert.equal(
+    highlandNight.baseValleyHeightAt(420, -280),
+    highland.baseValleyHeightAt(420, -280)
+  );
+  assert.deepEqual(
+    sampleMountainRingPoint(Math.PI * 0.5, 0.5, 'highland_night'),
+    sampleMountainRingPoint(Math.PI * 0.5, 0.5, 'highland')
+  );
+
+  // Equirectangular sky UV math maps zenith->v=1, horizon->v=0.5, nadir->v=0, north->u=0.25
+  const zenith = computeEquirectangularSkyUv(0, 1, 0);
+  const horizonNorth = computeEquirectangularSkyUv(0, 0, -1);
+  const nadir = computeEquirectangularSkyUv(0, -1, 0);
+  assert.ok(Math.abs(zenith.v - 1) < 1e-6);
+  assert.ok(Math.abs(horizonNorth.v - 0.5) < 1e-6);
+  assert.ok(Math.abs(horizonNorth.u - 0.25) < 1e-6);
+  assert.ok(Math.abs(nadir.v - 0) < 1e-6);
 });
