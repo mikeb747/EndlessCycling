@@ -1695,6 +1695,18 @@ export function createTrackData(
       height = height * (1 - channelMask) + Math.min(height - 2.6, bedTargetY) * channelMask;
     }
 
+    // Carve the John o' Groats harbour cove strictly seaward (west) of the coastal road promenade
+    // so the stone quay wall, breakwater piers, and moored fishing boats float cleanly in open water.
+    if (routeId === 'coastal' && x < -44.2 && z > 72 && z < 144) {
+      const coveX = smoothstep(-44.6, -50.8, x);
+      const coveZ = smoothstep(74, 83, z) * (1 - smoothstep(133, 142, z));
+      const coveMask = coveX * coveZ;
+      if (coveMask > 0) {
+        const basinTargetY = -5.4;
+        height = height * (1 - coveMask) + Math.min(height, basinTargetY) * coveMask;
+      }
+    }
+
     return height;
   }
 

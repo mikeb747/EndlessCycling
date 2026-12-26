@@ -84,9 +84,10 @@ test('coastal landmarks sit clear of tarmac, clear of the headland lighthouse, a
 
   for (const site of sites) {
     const rq = coastal.queryRoad(site.x, site.z);
+    const minClear = site.id === 'john-ogroats-village' ? ROAD_HALF_WIDTH + 8 : ROAD_HALF_WIDTH + 20;
     assert.ok(
-      rq.distance > ROAD_HALF_WIDTH + 20,
-      `${site.id} should stay well clear of cliff road tarmac (got ${rq.distance.toFixed(1)}m)`
+      rq.distance > minClear,
+      `${site.id} should stay clear of cliff road tarmac (got ${rq.distance.toFixed(1)}m)`
     );
 
     const distToLighthouse = Math.hypot(site.x - lighthouse.x, site.z - lighthouse.z);
@@ -102,8 +103,8 @@ test('coastal landmarks sit clear of tarmac, clear of the headland lighthouse, a
   }
 
   assert.equal(COASTAL_LANDMARK_SITES.duncansbyStacks.x, -112);
-  assert.equal(COASTAL_LANDMARK_SITES.johnOGroatsVillage.x, -56);
-  assert.equal(COASTAL_LANDMARK_SITES.keissCastle.x, -48);
+  assert.equal(COASTAL_LANDMARK_SITES.johnOGroatsVillage.x, -22);
+  assert.equal(COASTAL_LANDMARK_SITES.keissCastle.x, -54);
 });
 
 test('createCoastalLandmarksSystem builds all 3 named landmark groups, animates, and disposes cleanly', () => {
@@ -114,9 +115,11 @@ test('createCoastalLandmarksSystem builds all 3 named landmark groups, animates,
   const sys = createCoastalLandmarksSystem(coastal, textures, graphics);
   assert.equal(sys.sites.length, 3);
   assert.ok(sys.group.getObjectByName('DuncansbySeaStacks'), 'missing DuncansbySeaStacks group');
+  const village = sys.group.getObjectByName('JohnOGroatsVillageHarbour');
+  assert.ok(village, 'missing JohnOGroatsVillageHarbour group');
   assert.ok(
-    sys.group.getObjectByName('JohnOGroatsVillageHarbour'),
-    'missing JohnOGroatsVillageHarbour group'
+    Math.abs(village.rotation.y - Math.PI * 0.5) < 0.05,
+    'village houses must be rotated to face west toward the sea'
   );
   assert.ok(sys.group.getObjectByName('KeissCastleRuin'), 'missing KeissCastleRuin group');
 
@@ -124,7 +127,7 @@ test('createCoastalLandmarksSystem builds all 3 named landmark groups, animates,
   sys.group.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) meshCount++;
   });
-  assert.ok(meshCount >= 40, `expected rich multi-part coastal landmarks (got ${meshCount} meshes)`);
+  assert.ok(meshCount >= 70, `expected rich multi-part coastal landmarks with back windows (got ${meshCount} meshes)`);
 
   // Animate at dusk/night and daytime without errors
   sys.update(1.5, 0.85);

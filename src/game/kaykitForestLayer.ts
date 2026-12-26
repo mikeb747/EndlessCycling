@@ -179,8 +179,20 @@ export function generateCountrysidePlacements(
   const birches: PlacementSample[] = [];
   const logs: PlacementSample[] = [];
 
+  const isClearOfCoastalVillage = (x: number, z: number): boolean => {
+    if (!isCoastal) return true;
+    // Exclude John o' Groats village terrace + front yard (houses face west from x=-21.8 to -13.2, z=83..131)
+    if (x > -29 && x < -4 && z > 76 && z < 136) return false;
+    // Exclude harbour cove & quay apron seaward of the coastal road
+    if (x > -84 && x < -44 && z > 74 && z < 142) return false;
+    // Exclude Keiss Castle ruin headland
+    if (x > -68 && x < -40 && z > -238 && z < -210) return false;
+    return true;
+  };
+
   const isClearOfRoad = (x: number, z: number, minClearance: number): boolean => {
     if (isCoastal && x < -26) return false;
+    if (!isClearOfCoastalVillage(x, z)) return false;
     const rq = track.queryRoad(x, z);
     return rq.distance >= minClearance;
   };
@@ -210,7 +222,7 @@ export function generateCountrysidePlacements(
           : ROAD_HALF_WIDTH + 1.45 + hash2D(i, salt + 3) * (isDales ? 3.8 : 5.4);
         const bx = pt.x + pt.rx * side * dist;
         const bz = pt.z + pt.rz * side * dist;
-        if (!(isCoastal && bx < -26)) {
+        if (!(isCoastal && bx < -26) && isClearOfCoastalVillage(bx, bz)) {
           const rq = track.queryRoad(bx, bz);
           const actualLat = Math.abs(rq.lateralOffset);
           const actualEdge =

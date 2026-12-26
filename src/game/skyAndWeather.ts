@@ -9,6 +9,13 @@ import {
 import { resolvePackAssetUrl } from './assetPacks';
 import { isHighlandRoute, type BiomeDefinition } from './biomes';
 import type { AtmosphereState, GraphicsQuality, RouteId, WeatherMode } from './types';
+import {
+  computeFellRockWeight,
+  fellPaletteFor,
+  fellPatchNoise,
+  fellRidgeFactor,
+  FELL_TUNING,
+} from './storybookStyle';
 
 /**
  * Pure equirectangular sky-dome UV projection from a 3D world direction vector.
@@ -607,6 +614,8 @@ const SKY_FRAG = /* glsl */ `
   uniform float uUseSkyMap;
   uniform float uSkyMapYawOffset;
   uniform float uSkyMapIntensity;
+  uniform float uSkyMapContrast;
+  uniform float uSkyMapBlackPoint;
   uniform vec2 uViewportInvSize;
   uniform float uCloudsActive;
   uniform vec3 uZenith;
@@ -637,8 +646,12 @@ const SKY_FRAG = /* glsl */ `
       float phi = atan(dir.z, dir.x) + uSkyMapYawOffset;
       float eqU = fract(phi / 6.28318530718 + 0.5);
       float eqV = asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359 + 0.5;
-      // uSkyMap uses SRGBColorSpace so hardware sampling already returns linear RGB
-      vec3 linearCol = texture2D(uSkyMap, vec2(eqU, eqV)).rgb * uSkyMapIntensity;
+      // uSkyMap uses SRGBColorSpace so hardware sampling already returns linear RGB;
+      // subtract lifted grey horizon floor and apply gentle contrast so night blacks look deep
+      // while keeping the Milky Way and stars crisp and sparkling
+      vec3 rawSky = max(texture2D(uSkyMap, vec2(eqU, eqV)).rgb, vec3(0.0));
+      vec3 liftedSky = max(rawSky - vec3(uSkyMapBlackPoint), vec3(0.0)) / max(0.001, 1.0 - uSkyMapBlackPoint);
+      vec3 linearCol = pow(liftedSky, vec3(uSkyMapContrast)) * uSkyMapIntensity;
 
       if (uCloudsActive > 0.5 && dir.y > 0.004) {
         vec2 screenUv = clamp(gl_FragCoord.xy * uViewportInvSize, vec2(0.001), vec2(0.999));
@@ -766,17 +779,16 @@ export function sampleMountainRingPoint(
   const rad = innerR + (outerR - innerR) * rt;
   const ridgeProfile = Math.sin(rt * Math.PI);
 
-  const wave1 = Math.sin(ang * 3.0 + 0.7) * 0.5 + 0.5;
   const wave2 = Math.sin(ang * 7.0 - 1.3) * 0.5 + 0.5;
-  const wave3 = Math.sin(ang * 13.0 + 2.4) * 0.5 + 0.5;
   const sharpPeak = Math.pow(Math.sin(ang * 5.0 + 1.15) * 0.5 + 0.5, 2.2);
   const subRidge = Math.abs(Math.sin(ang * 11.0 - 0.6 + rt * 1.4));
-  const crag = 0.42 * wave1 + 0.30 * wave2 + 0.16 * wave3 + 0.12 * sharpPeak;
+  // Multi-peak ridgeline with real saddles (storybook fells), not a dome.
+  const crag = fellRidgeFactor(ang) * 0.82 + 0.18 * wave2;
 
   // Dramatic flanking fells on left & right of northern valley opening (-Z)
   const valleyDip = Math.exp(-Math.pow(Math.sin(ang - Math.PI) * 2.2, 2)) * 0.42;
   const northBoost = Math.max(0, -Math.cos(ang)) * 0.72;
-  const basePeakH = (48 + crag * 134 + northBoost * 56) * (1 - valleyDip) * ridgeProfile;
+  const basePeakH = (40 + crag * 172 + northBoost * 50) * (1 - valleyDip) * ridgeProfile;
 
   const isHighland = isHighlandRoute(routeId);
   const heightScale =
@@ -816,238 +828,200 @@ export function sampleMountainRingPoint(
   return { x, y, z, peakH };
 }
 
+/**
+ * Background fells: three merged ridge layers in one mesh (one draw call).
+ * Depth technique — overlap the silhouettes: a big, dark, saturated near
+ * fell layer (430-720m, the shared sampleMountainRingPoint ring) overlaps
+ * a mid ridge (580-860m, taller, half-hazed) which overlaps the far ridge
+ * (720-980m, tallest, pre-hazed blue-purple). Each layer is phase-shifted
+ * so its peaks sit in the nearer layer's saddles, and value steps
+ * (near darkest/most saturated -> far lightest/haziest) separate them.
+ * Colour is flat-shaded vertex colour only — saturated green slopes,
+ * sunlit patches, warm rock on steep crags — no fine noise shader.
+ */
 function createMountainRing(): {
   mesh: THREE.Mesh;
   mat: THREE.MeshStandardMaterial;
   applyBiome: (biome: BiomeDefinition) => void;
 } {
-  // Encircling distant mountain silhouette with craggy rocky summits & scree gullies (radius 430–720m)
-  const radialSegs = 128;
-  const heightSegs = 16;
+  const radialSegs = 192;
+  const heightSegs = 18;
+  const layers = [
+    { innerR: 430, outerR: 720, heightScale: 1, phase: 0, far: false, haze: 0 },
+    {
+      innerR: 580,
+      outerR: 860,
+      heightScale: FELL_TUNING.midRidgeHeightScale,
+      phase: -FELL_TUNING.farRidgePhase * 0.7,
+      far: false,
+      haze: 0.45,
+    },
+    {
+      innerR: 720,
+      outerR: 980,
+      heightScale: FELL_TUNING.farRidgeHeightScale,
+      phase: FELL_TUNING.farRidgePhase,
+      far: true,
+      haze: 1,
+    },
+  ] as const;
+  const vertsPerLayer = (heightSegs + 1) * (radialSegs + 1);
 
-  const positions: number[] = [];
-  const colors: number[] = [];
+  const positions = new Float32Array(vertsPerLayer * layers.length * 3);
+  const colors = new Float32Array(vertsPerLayer * layers.length * 3);
   const indices: number[] = [];
 
-  for (let r = 0; r <= heightSegs; r++) {
-    const rt = r / heightSegs;
-    for (let a = 0; a <= radialSegs; a++) {
-      const ang = (a / radialSegs) * Math.PI * 2;
-      const sample = sampleMountainRingPoint(ang, rt, 'dales');
-      positions.push(sample.x, sample.y, sample.z);
-      colors.push(0.2, 0.35, 0.2);
-    }
-  }
-
-  for (let r = 0; r < heightSegs; r++) {
-    for (let a = 0; a < radialSegs; a++) {
-      const i0 = r * (radialSegs + 1) + a;
-      const i1 = i0 + 1;
-      const i2 = i0 + (radialSegs + 1);
-      const i3 = i2 + 1;
-      indices.push(i0, i2, i1, i1, i2, i3);
+  for (let l = 0; l < layers.length; l++) {
+    const base = l * vertsPerLayer;
+    for (let r = 0; r < heightSegs; r++) {
+      for (let a = 0; a < radialSegs; a++) {
+        const i0 = base + r * (radialSegs + 1) + a;
+        const i1 = i0 + 1;
+        const i2 = i0 + (radialSegs + 1);
+        const i3 = i2 + 1;
+        indices.push(i0, i2, i1, i1, i2, i3);
+      }
     }
   }
 
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.setIndex(indices);
 
-  const colorLow = new THREE.Color('#3a6930');
-  const colorMid = new THREE.Color('#2c522d');
-  const colorRockDark = new THREE.Color('#52585e');
-  const colorRockLight = new THREE.Color('#80878d');
+  const colLow = new THREE.Color();
+  const colMid = new THREE.Color();
+  const colHigh = new THREE.Color();
+  const colSunlit = new THREE.Color();
+  const colRock = new THREE.Color();
+  const colRockLight = new THREE.Color();
+  const colFarLow = new THREE.Color();
+  const colFarHigh = new THREE.Color();
   const tempCol = new THREE.Color();
   const rockCol = new THREE.Color();
 
-  const rockStyleUniform = { value: 0.0 }; // 0 = granite/slate, 1 = chalk/limestone
-  const snowStyleUniform = { value: 0.0 }; // 1 = alpine snow-draped winter peaks
+  function layerSample(
+    layer: (typeof layers)[number],
+    ang: number,
+    rt: number,
+    routeId: RouteId
+  ): { x: number; y: number; z: number; peakH: number } {
+    if (layer.haze === 0) return sampleMountainRingPoint(ang, rt, routeId);
+    // Mid/far ridges reuse the near ring's height field, phase-shifted so
+    // their peaks sit in the nearer saddles, scaled up and pushed out.
+    const near = sampleMountainRingPoint(ang + layer.phase, rt, routeId);
+    const rad = layer.innerR + (layer.outerR - layer.innerR) * rt;
+    const peakH = near.peakH * layer.heightScale;
+    let y = (routeId === 'downtown' ? -10 : -8) + peakH;
+    const x = 110 + Math.sin(ang) * rad;
+    const z = -60 + Math.cos(ang) * rad;
+    if (routeId === 'coastal') {
+      const oceanMask = Math.max(0, Math.min(1, (85 - x) / 210));
+      const smoothMask = oceanMask * oceanMask * (3 - 2 * oceanMask);
+      y = y * (1 - smoothMask) + -26 * smoothMask;
+    }
+    return { x, y, z, peakH };
+  }
 
   function applyBiome(biome?: BiomeDefinition) {
     const posAttr = geo.attributes.position as THREE.BufferAttribute;
     const colAttr = geo.attributes.color as THREE.BufferAttribute;
     const routeId = biome?.id ?? 'dales';
     const isHighland = isHighlandRoute(routeId);
-    snowStyleUniform.value = routeId === 'winter' ? 1.0 : 0.0;
+    const palette = fellPaletteFor(routeId);
+    colLow.set(palette.low);
+    colMid.set(palette.mid);
+    colHigh.set(palette.high);
+    colSunlit.set(palette.sunlit);
+    colRock.set(palette.rock);
+    colRockLight.set(palette.rockLight);
+    colFarLow.set(palette.farLow);
+    colFarHigh.set(palette.farHigh);
 
-    if (routeId === 'coastal') {
-      colorLow.set('#3d663e');
-      colorMid.set('#35563c');
-      colorRockDark.set('#5f635b');
-      colorRockLight.set('#8f8d80'); // Weathered coastal chalk & limestone cliffs
-      rockStyleUniform.value = 1.0;
-    } else if (isHighland) {
-      colorLow.set('#445930'); // Olive-green highland glen floor
-      colorMid.set('#4d4347'); // Heather & russet moor slopes
-      colorRockDark.set('#34393f'); // Dark Scottish granite crags (Buachaille Etive Mor)
-      colorRockLight.set('#63696f'); // Exposed stony summit granite & scree
-      rockStyleUniform.value = 0.0;
-    } else if (routeId === 'winter') {
-      colorLow.set('#bed4e8'); // Shaded snow-draped lower alpine slopes
-      colorMid.set('#dceaf7'); // Sunlit powdery snow flanks
-      colorRockDark.set('#414c5a'); // Dramatic dark alpine granite ridges
-      colorRockLight.set('#f1f7fe'); // Gleaming snow-capped alpine peaks
-      rockStyleUniform.value = 0.0;
-    } else if (routeId === 'autumn') {
-      colorLow.set('#6c4724');
-      colorMid.set('#573720');
-      colorRockDark.set('#4c453e');
-      colorRockLight.set('#6e675e');
-      rockStyleUniform.value = 0.0;
-    } else if (routeId === 'downtown') {
-      colorLow.set('#545d68');
-      colorMid.set('#616b78');
-      colorRockDark.set('#4b5460');
-      colorRockLight.set('#737e8c');
-      rockStyleUniform.value = 0.0;
-    } else {
-      colorLow.set('#35632c');
-      colorMid.set('#284c29');
-      colorRockDark.set('#444a47'); // Yorkshire gritstone & dark limestone crags
-      colorRockLight.set('#686e68');
-      rockStyleUniform.value = 0.15;
-    }
-
+    const peakNorm = isHighland ? 200 : routeId === 'coastal' ? 120 : 170;
     let idx = 0;
-    for (let r = 0; r <= heightSegs; r++) {
-      const rt = r / heightSegs;
-      for (let a = 0; a <= radialSegs; a++) {
-        const ang = (a / radialSegs) * Math.PI * 2;
-        const sample = sampleMountainRingPoint(ang, rt, routeId);
-        posAttr.setXYZ(idx, sample.x, sample.y, sample.z);
+    for (const layer of layers) {
+      for (let r = 0; r <= heightSegs; r++) {
+        const rt = r / heightSegs;
+        for (let a = 0; a <= radialSegs; a++) {
+          const ang = (a / radialSegs) * Math.PI * 2;
+          const sample = layerSample(layer, ang, rt, routeId);
+          posAttr.setXYZ(idx, sample.x, sample.y, sample.z);
 
-        // Rich multi-band mountain coloring: lush base -> mid heather/fell -> exposed rocky stony summit & scree
-        const peakNorm = isHighland ? 165 : routeId === 'coastal' ? 98 : 138;
-        const hFrac = Math.min(1, Math.max(0, sample.peakH / peakNorm));
-        const screeStreak =
-          Math.sin(ang * 23.0 + rt * 5.2) * 0.5 + 0.5;
-        const cragPatch =
-          Math.cos(ang * 17.0 - rt * 8.4) * 0.5 + 0.5;
+          const hFrac = Math.min(1, Math.max(0, sample.peakH / peakNorm));
+          const patch = fellPatchNoise(ang + layer.phase, rt);
 
-        if (hFrac < 0.46) {
-          tempCol.copy(colorLow).lerp(colorMid, hFrac / 0.46);
-        } else {
-          tempCol.copy(colorMid);
+          if (layer.far) {
+            // Pre-hazed blue-purple, lightest value step; patch noise
+            // keeps faint fell shading.
+            tempCol.copy(colFarLow).lerp(colFarHigh, hFrac);
+            tempCol.offsetHSL(0, -0.04, 0.05 + (patch - 0.5) * 0.045);
+          } else {
+            // Green fell bands by height, sunlit patches by large noise.
+            if (hFrac < 0.45) {
+              tempCol.copy(colLow).lerp(colMid, hFrac / 0.45);
+            } else {
+              tempCol.copy(colMid).lerp(colHigh, (hFrac - 0.45) / 0.55);
+            }
+            tempCol.lerp(colSunlit, Math.max(0, patch - 0.55) * 0.55);
+            tempCol.offsetHSL(0, 0, (patch - 0.5) * 0.03);
+
+            // Rock only where the face is steep (finite-difference slope).
+            const dAng = 0.02;
+            const dRt = 0.04;
+            const yA = layerSample(layer, ang + dAng, rt, routeId).y;
+            const yB = layerSample(layer, ang - dAng, rt, routeId).y;
+            const yC = layerSample(layer, ang, Math.min(1, rt + dRt), routeId).y;
+            const yD = layerSample(layer, ang, Math.max(0, rt - dRt), routeId).y;
+            const rad = layer.innerR + (layer.outerR - layer.innerR) * rt;
+            const gradAng = (yA - yB) / (2 * dAng * rad);
+            const gradRt = (yC - yD) / (2 * dRt * (layer.outerR - layer.innerR));
+            const grad = Math.sqrt(gradAng * gradAng + gradRt * gradRt);
+            const slope = 1 - 1 / Math.sqrt(1 + grad * grad);
+            const rockWeight = computeFellRockWeight(slope, hFrac, patch);
+            if (rockWeight > 0.01) {
+              rockCol.copy(colRock).lerp(colRockLight, patch * 0.7);
+              tempCol.lerp(rockCol, rockWeight);
+            }
+            if (layer.haze > 0) {
+              // Mid ridge: half-hazed towards the far blue-purple, a
+              // clear value step behind the near fells.
+              rockCol.copy(colFarLow).lerp(colFarHigh, hFrac);
+              tempCol.lerp(rockCol, layer.haze);
+              tempCol.offsetHSL(0, -0.02, 0.02);
+            } else {
+              // Near fells: darkest, most saturated silhouette.
+              tempCol.offsetHSL(0, 0.05, -0.035);
+            }
+          }
+
+          colAttr.setXYZ(idx, tempCol.r, tempCol.g, tempCol.b);
+          idx++;
         }
-
-        // Rocky exposed summit threshold (strongest on Highland stony mountain tops, subtle on high Dales crags)
-        const rockStart = isHighland ? 0.34 : routeId === 'dales' ? 0.62 : 0.72;
-        const rockWeight = Math.min(
-          1,
-          Math.max(0, (hFrac - rockStart) / (1.0 - rockStart))
-        );
-        const rockSmooth = rockWeight * rockWeight * (3 - 2 * rockWeight);
-        // Add scree chutes extending partway down Highland valleys
-        const screeFactor =
-          isHighland
-            ? Math.max(0, (hFrac - 0.24) * 1.1) * Math.pow(screeStreak, 3.2) * 0.65
-            : 0;
-        const totalRock = Math.min(1, rockSmooth * (isHighland ? 0.94 : 0.55) + screeFactor);
-
-        rockCol.copy(colorRockDark).lerp(colorRockLight, 0.24 + cragPatch * 0.5 + screeStreak * 0.18);
-        tempCol.lerp(rockCol, totalRock);
-
-        colAttr.setXYZ(idx, tempCol.r, tempCol.g, tempCol.b);
-        idx++;
       }
     }
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
     geo.computeVertexNormals();
+    geo.computeBoundingSphere();
   }
 
   applyBiome();
 
   const mat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.94,
+    roughness: 0.95,
     metalness: 0.0,
-    // Storybook low-poly pass: faceted mountain ring like the inspiration
-    // landscapes; height/slope colour banding above does the painting.
+    // Large flat-shaded facets; hemisphere + environment fill keep the
+    // fells readable at dusk instead of a near-black silhouette.
     flatShading: true,
+    envMapIntensity: 0.55,
   });
-
-  // Procedural world-space stony granite crags, horizontal rock strata, alpine snow peaks & scree ridges
-  mat.customProgramCacheKey = () => 'mountain-ring-rock-v2';
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uMountainRockStyle = rockStyleUniform;
-    shader.uniforms.uMountainSnowStyle = snowStyleUniform;
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-         varying vec3 vMtnWorldPos;
-         varying vec3 vMtnWorldNormal;`
-      )
-      .replace(
-        '#include <project_vertex>',
-        `#include <project_vertex>
-         vec4 mtnWp = modelMatrix * vec4(transformed, 1.0);
-         vMtnWorldPos = mtnWp.xyz;
-         vMtnWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
-      );
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-         uniform float uMountainRockStyle;
-         uniform float uMountainSnowStyle;
-         varying vec3 vMtnWorldPos;
-         varying vec3 vMtnWorldNormal;
-
-         float mtnHash(vec2 p) {
-           p = fract(p * vec2(127.1, 311.7));
-           p += dot(p, p + 34.5);
-           return fract(p.x * p.y);
-         }
-         float mtnNoise(vec2 p) {
-           vec2 i = floor(p);
-           vec2 f = fract(p);
-           vec2 u = f * f * (3.0 - 2.0 * f);
-           return mix(
-             mix(mtnHash(i), mtnHash(i + vec2(1.0, 0.0)), u.x),
-             mix(mtnHash(i + vec2(0.0, 1.0)), mtnHash(i + vec2(1.0, 1.0)), u.x),
-             u.y
-           );
-         }`
-      )
-      .replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
-         float mtnSlope = clamp(1.0 - vMtnWorldNormal.y, 0.0, 1.0);
-         float mtnAlt = smoothstep(52.0, 132.0, vMtnWorldPos.y);
-         float rockMask = clamp(smoothstep(0.14, 0.38, mtnSlope) * 0.72 + mtnAlt * 0.62, 0.0, 1.0);
-         // Craggy granite facets + layered strata + alpine scree grain (true linear RGB so hills never turn white)
-         float cragA = mtnNoise(vMtnWorldPos.xz * 0.032 + vec2(0.0, vMtnWorldPos.y * 0.065));
-         float cragB = mtnNoise(vMtnWorldPos.xz * 0.095 - vec2(vMtnWorldPos.y * 0.11, 0.0));
-         float strata = sin(vMtnWorldPos.y * 0.42 + cragA * 4.5) * 0.5 + 0.5;
-         float rockyTex = cragA * 0.5 + cragB * 0.35 + strata * 0.15;
-         vec3 graniteDark = vec3(0.038, 0.044, 0.052);
-         vec3 graniteLight = vec3(0.165, 0.175, 0.182);
-         vec3 chalkDark = vec3(0.13, 0.135, 0.118);
-         vec3 chalkLight = vec3(0.32, 0.31, 0.265);
-         vec3 rockBase = mix(
-           mix(graniteDark, graniteLight, smoothstep(0.18, 0.85, rockyTex)),
-           mix(chalkDark, chalkLight, smoothstep(0.22, 0.82, rockyTex)),
-           uMountainRockStyle
-         );
-         // Crevice darkening inside gullies so peaks have crisp rocky relief
-         float crevice = mix(0.74, 1.15, smoothstep(0.15, 0.85, cragB));
-         if (uMountainSnowStyle > 0.5) {
-           // Alpine Winter peaks: bright snow-blanketed faces with exposed dark granite cliffs on sheer slopes
-           float cliffFace = smoothstep(0.26, 0.48, mtnSlope + (cragB - 0.5) * 0.14);
-           vec3 alpineSnow = mix(vec3(0.56, 0.68, 0.80), vec3(0.84, 0.90, 0.97), smoothstep(0.2, 0.85, cragA + mtnAlt * 0.25));
-           diffuseColor.rgb = mix(alpineSnow, rockBase * crevice * 1.12, cliffFace * 0.78);
-         } else {
-           diffuseColor.rgb = mix(diffuseColor.rgb * mix(0.84, 1.12, cragA), rockBase * crevice, rockMask * 0.72);
-         }`
-      );
-  };
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = false;
   mesh.castShadow = false;
+  mesh.frustumCulled = false;
   return { mesh, mat, applyBiome };
 }
 
@@ -1126,7 +1100,9 @@ export function createSkyAndWeatherSystem(
     uSkyMap: { value: fallbackSkyTex as THREE.Texture },
     uUseSkyMap: { value: 0.0 },
     uSkyMapYawOffset: { value: 0.0 },
-    uSkyMapIntensity: { value: 1.12 },
+    uSkyMapIntensity: { value: 0.85 },
+    uSkyMapContrast: { value: 1.25 },
+    uSkyMapBlackPoint: { value: 0.055 },
     uViewportInvSize: {
       value: new THREE.Vector2(
         1 / Math.max(1, _drawSize.x || initialDrawingWidth),

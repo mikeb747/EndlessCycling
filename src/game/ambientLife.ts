@@ -15,6 +15,7 @@ import {
   createDistantBirdFlockSystem,
 } from './birdFlocks';
 import { createDalesPlaneSystem } from './dalesPlane';
+import { ART_TECHNIQUES } from './storybookStyle';
 
 export interface AmbientLifeSystem {
   group: THREE.Group;
@@ -64,6 +65,9 @@ interface WaterUniformSet {
   uShallowCol: { value: THREE.Color };
   uDeepCol: { value: THREE.Color };
   uSkyCol: { value: THREE.Color };
+  /** Green bank/tree-line colour reflected near shores (water technique). */
+  uBankCol: { value: THREE.Color };
+  uDaylight: { value: number };
   uLighthousePos: { value: THREE.Vector2 };
 }
 
@@ -338,6 +342,8 @@ function attachFlowingWaterShader(
     shader.uniforms.uShallowCol = uniforms.uShallowCol;
     shader.uniforms.uDeepCol = uniforms.uDeepCol;
     shader.uniforms.uSkyCol = uniforms.uSkyCol;
+    shader.uniforms.uBankCol = uniforms.uBankCol;
+    shader.uniforms.uDaylight = uniforms.uDaylight;
     shader.uniforms.uLighthousePos = uniforms.uLighthousePos;
 
     shader.vertexShader = shader.vertexShader
@@ -368,6 +374,8 @@ function attachFlowingWaterShader(
         uniform vec3 uShallowCol;
         uniform vec3 uDeepCol;
         uniform vec3 uSkyCol;
+        uniform vec3 uBankCol;
+        uniform float uDaylight;
         uniform vec2 uLighthousePos;
         varying vec3 vWaterWorldPos;
 
@@ -458,9 +466,15 @@ function attachFlowingWaterShader(
         // Subtle open-ocean dark-indigo depth pockets for natural satellite-like water richness
         baseWater *= mix(0.84, 1.12, clamp(macroPatch * 0.65 + midPatch * 0.35, 0.0, 1.0));
 
-        // Fresnel sky reflection modulated by organic wave normal
+        // Water technique: reflect the bank as well as the sky. Near the
+        // coast the reflection is dark green bank/tree-line in elongated
+        // ripple streaks; offshore it becomes pure sky reflection.
         float fresnel = pow(1.0 - max(dot(viewDirW, waveNormal), 0.0), 3.6);
-        baseWater = mix(baseWater, uSkyCol, clamp(fresnel * 0.38, 0.0, 0.46));
+        float bankStreak = waterNoise(vec2(vWaterWorldPos.x * 0.32, vWaterWorldPos.z * 0.035) + vec2(tOcean * 0.05, 0.0));
+        float bankMix = clamp(coastFactor * (0.55 + 0.45 * bankStreak) * ${ART_TECHNIQUES.bankReflection.toFixed(3)} * (0.45 + 0.55 * fresnel), 0.0, 0.75);
+        vec3 bankRefl = uBankCol * (0.32 + 0.5 * uDaylight) * (0.75 + 0.5 * bankStreak);
+        vec3 reflectionCol = mix(uSkyCol, bankRefl, bankMix);
+        baseWater = mix(baseWater, reflectionCol, clamp(fresnel * 0.42 + bankMix * 0.22, 0.0, 0.55));
 
         // Irregular organic breaking surf near the rocky coast & lighthouse skerry + scattered whitecaps
         float surfNoise = waterFbm3(vWaterWorldPos.xz * 0.085 + vec2(tOcean * 0.34, -tOcean * 0.22));
@@ -493,7 +507,14 @@ function attachFlowingWaterShader(
         float ripple = fA * 0.56 + fB * 0.44;
         float fresnel = pow(1.0 - max(dot(viewDirW, vec3(0.0, 1.0, 0.0)), 0.0), 3.4);
         vec3 baseWater = mix(uDeepCol, uShallowCol, clamp(ripple * 0.72 + 0.2, 0.0, 1.0));
-        baseWater = mix(baseWater, uSkyCol, clamp(fresnel * 0.32, 0.0, 0.38));
+        // Water technique: a brook/loch reflects its green banks and tree
+        // line as much as the sky — dark green streaks elongated along
+        // the flow, sky reflection only in the open ripple patches.
+        float bankStreak = waterNoise(vec2(vWaterWorldPos.x * 0.3, vWaterWorldPos.z * 0.04) + vec2(tFlow * 0.06, 0.0));
+        float bankMix = clamp((0.5 + 0.5 * bankStreak) * ${ART_TECHNIQUES.bankReflection.toFixed(3)} * (0.45 + 0.55 * fresnel), 0.0, 0.75);
+        vec3 bankRefl = uBankCol * (0.32 + 0.5 * uDaylight) * (0.75 + 0.5 * bankStreak);
+        vec3 reflectionCol = mix(uSkyCol, bankRefl, bankMix);
+        baseWater = mix(baseWater, reflectionCol, clamp(fresnel * 0.36 + bankMix * 0.24, 0.0, 0.52));
         float foamCrest = smoothstep(0.74, 0.92, ripple) * (0.4 + 0.6 * detailFade);
         baseWater += vec3(0.24, 0.3, 0.34) * foamCrest;
         vec3 halfVec = normalize(normalize(uSunDir) + viewDirW);
@@ -504,7 +525,7 @@ function attachFlowingWaterShader(
       );
   };
   material.customProgramCacheKey = () =>
-    `water-v2-${isOcean ? 'ocean' : 'inland'}-${flowSpeed.toFixed(2)}-${waveScale.toFixed(2)}`;
+    `water-v3-bank-${isOcean ? 'ocean' : 'inland'}-${flowSpeed.toFixed(2)}-${waveScale.toFixed(2)}`;
 }
 
 /**
@@ -535,6 +556,11 @@ export function createAmbientLifeSystem(
     uShallowCol: { value: new THREE.Color(palette.waterShallow) },
     uDeepCol: { value: new THREE.Color(palette.waterDeep) },
     uSkyCol: { value: new THREE.Color(0x9bd3f5) },
+    // Bank reflection colour: woodland green darkened like a reflection.
+    uBankCol: {
+      value: new THREE.Color(palette.woodland).lerp(new THREE.Color(palette.meadow), 0.35),
+    },
+    uDaylight: { value: 1 },
     uLighthousePos: {
       value: new THREE.Vector2(
         lighthousePlacement ? lighthousePlacement.x : -9999,
@@ -1628,6 +1654,7 @@ export function createAmbientLifeSystem(
         atmo.skyHorizon.g,
         atmo.skyHorizon.b
       );
+      waterUniforms.uDaylight.value = atmo.daylightFactor;
 
       // Animate Coastal Lighthouse rotating beacon & dusk/fog intensity
       if (lighthouseRotor) {

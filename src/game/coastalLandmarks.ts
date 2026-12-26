@@ -26,8 +26,8 @@ export interface CoastalLandmarksSystem {
  */
 export const COASTAL_LANDMARK_SITES = {
   duncansbyStacks: { x: -112, z: -176 },
-  johnOGroatsVillage: { x: -56, z: 108 },
-  keissCastle: { x: -48, z: -224 },
+  johnOGroatsVillage: { x: -22, z: 108 },
+  keissCastle: { x: -54, z: -224 },
 } as const;
 
 export function getCoastalLandmarkPlacements(track: TrackData): CoastalLandmarkSite[] {
@@ -40,7 +40,9 @@ export function getCoastalLandmarkPlacements(track: TrackData): CoastalLandmarkS
   const castlePos = COASTAL_LANDMARK_SITES.keissCastle;
 
   const villageTerrainY = track.groundHeightAt(villagePos.x, villagePos.z);
-  const villagePlateauY = Math.max(villageTerrainY + 1.2, waterY + 5.2);
+  const villageRoadQuery = track.queryRoad(villagePos.x, villagePos.z);
+  const villageRoadY = track.points[villageRoadQuery.sampleIndex]?.y ?? villageTerrainY;
+  const villagePlateauY = Math.max(villageTerrainY + 0.5, villageRoadY - 0.1, waterY + 5.2);
 
   const castleTerrainY = track.groundHeightAt(castlePos.x, castlePos.z);
   const castleCliffY = Math.max(castleTerrainY + 2.6, waterY + 10.5);
@@ -362,41 +364,42 @@ export function createCoastalLandmarksSystem(
   if (villageSite) {
     const villageGroup = new THREE.Group();
     villageGroup.name = 'JohnOGroatsVillageHarbour';
-    // Orient village row facing seaward/west-northwest so the iconic silhouette greets cyclists along the coast
+    // Rotate village 90° CCW (+PI/2) so front facades (local -Z) face due west (-X) toward the sea,
+    // with the coastal cliff road passing directly in front between the houses (east) and harbour quay (west).
     villageGroup.position.set(villageSite.x, villageSite.y, villageSite.z);
-    villageGroup.rotation.y = 0.22;
+    villageGroup.rotation.y = Math.PI * 0.5;
 
     const baseDrop = villageSite.y - villageSite.foundationY;
     const waterLocalY = waterY - villageSite.y;
 
-    // 2a. Grassy coastal bluff terrace & dry-stone retaining bank supporting the buildings
-    const bluffGeo = trackGeo(new THREE.BoxGeometry(58, baseDrop, 26));
+    // 2a. Grassy coastal bluff terrace & dry-stone retaining bank strictly behind (east of) the road
+    const bluffGeo = trackGeo(new THREE.BoxGeometry(58, baseDrop, 14));
     const bluffMesh = new THREE.Mesh(bluffGeo, harbourStoneMat);
-    bluffMesh.position.set(0, -baseDrop * 0.5, 4);
+    bluffMesh.position.set(0, -baseDrop * 0.5, 5.5);
     bluffMesh.receiveShadow = graphics.shadowsEnabled;
     villageGroup.add(bluffMesh);
 
-    const turfCapGeo = trackGeo(new THREE.BoxGeometry(59.2, 1.35, 27.2));
+    const turfCapGeo = trackGeo(new THREE.BoxGeometry(58.3, 0.7, 14.3));
     const turfCap = new THREE.Mesh(turfCapGeo, grassyBankMat);
-    turfCap.position.set(0, -0.35, 4);
+    turfCap.position.set(0, -0.04, 5.5);
     turfCap.receiveShadow = graphics.shadowsEnabled;
     villageGroup.add(turfCap);
 
-    // 2b. Concrete & stone harbour quay wall + breakwater pier wrapping the calm boat basin
+    // 2b. Concrete & stone harbour quay wall + breakwater pier on the seaward (west) side of the road
     const quayH = waterLocalY + 2.6 - -baseDrop;
     const quayMainGeo = trackGeo(new THREE.BoxGeometry(56, Math.max(4, quayH), 11));
     const quayMain = new THREE.Mesh(quayMainGeo, harbourStoneMat);
-    quayMain.position.set(0, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -13.5);
+    quayMain.position.set(0, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -28.5);
     quayMain.receiveShadow = graphics.shadowsEnabled;
     villageGroup.add(quayMain);
 
     const pierArmGeo = trackGeo(new THREE.BoxGeometry(7.2, Math.max(4, quayH), 26));
     const pierArmWest = new THREE.Mesh(pierArmGeo, harbourStoneMat);
-    pierArmWest.position.set(-24.5, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -26);
+    pierArmWest.position.set(-24.5, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -41);
     villageGroup.add(pierArmWest);
 
     const pierArmEast = new THREE.Mesh(pierArmGeo, harbourStoneMat);
-    pierArmEast.position.set(24.5, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -24);
+    pierArmEast.position.set(24.5, waterLocalY + 2.6 - Math.max(4, quayH) * 0.5, -39);
     villageGroup.add(pierArmEast);
 
     // 2c. Iconic White Scottish-Baronial Hotel (Main Wing + Octagonal Conical Turret + Dormers + Chimneys)
@@ -425,22 +428,32 @@ export function createCoastalLandmarksSystem(
     hotelRoof.castShadow = castShadows;
     hotelGroup.add(hotelRoof);
 
-    // 4 Signature white crow-stepped dormer gables along the seaward hotel roof
+    // 4 Signature white crow-stepped dormer gables along both seaward front and inland back roof slopes
     const dormerBoxGeo = trackGeo(new THREE.BoxGeometry(2.1, 2.3, 1.8));
     const dormerCapGeo = trackGeo(new THREE.ConeGeometry(1.45, 1.4, 4));
     dormerCapGeo.rotateY(Math.PI * 0.25);
+    const dormerWinGeo = trackGeo(new THREE.BoxGeometry(0.92, 1.35, 0.14));
     for (let d = 0; d < 4; d++) {
       const dx = -3.8 + d * 4.0;
       const dBox = new THREE.Mesh(dormerBoxGeo, whiteHarlMat);
       dBox.position.set(dx, 8.9, -3.7);
       const dCap = new THREE.Mesh(dormerCapGeo, whiteHarlMat);
       dCap.position.set(dx, 10.65, -3.7);
-      const dWin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.92, 1.35, 0.14)), windowMat);
+      const dWin = new THREE.Mesh(dormerWinGeo, windowMat);
       dWin.position.set(dx, 8.85, -4.58);
       hotelGroup.add(dBox, dCap, dWin);
+
+      // Rear dormer gable + window facing inland
+      const dBoxB = new THREE.Mesh(dormerBoxGeo, whiteHarlMat);
+      dBoxB.position.set(dx, 8.9, 3.7);
+      const dCapB = new THREE.Mesh(dormerCapGeo, whiteHarlMat);
+      dCapB.position.set(dx, 10.65, 3.7);
+      const dWinB = new THREE.Mesh(dormerWinGeo, windowMat);
+      dWinB.position.set(dx, 8.85, 4.58);
+      hotelGroup.add(dBoxB, dCapB, dWinB);
     }
 
-    // Two rows of tall hotel windows on the white facade
+    // Two rows of tall hotel windows on both front (seaward) and back (inland) facades
     const hotelWinGeo = trackGeo(new THREE.BoxGeometry(1.05, 1.75, 0.14));
     for (let w = 0; w < 5; w++) {
       const wx = -4.6 + w * 3.45;
@@ -448,7 +461,11 @@ export function createCoastalLandmarksSystem(
       wBot.position.set(wx, 2.5, -4.32);
       const wTop = new THREE.Mesh(hotelWinGeo, windowMat);
       wTop.position.set(wx, 5.7, -4.32);
-      hotelGroup.add(wBot, wTop);
+      const wBotBack = new THREE.Mesh(hotelWinGeo, windowMat);
+      wBotBack.position.set(wx, 2.5, 4.32);
+      const wTopBack = new THREE.Mesh(hotelWinGeo, windowMat);
+      wTopBack.position.set(wx, 5.7, 4.32);
+      hotelGroup.add(wBot, wTop, wBotBack, wTopBack);
     }
 
     // Chimneys with warm ochre pots
@@ -486,8 +503,8 @@ export function createCoastalLandmarksSystem(
     spireFinial.position.set(-7.6, 17.6, -0.6);
     hotelGroup.add(spireFinial);
 
-    // Turret windows & mini lucarne dormers around the octagonal drum
-    for (let f = 0; f < 5; f++) {
+    // Turret windows wrapping around all 8 faces of the octagonal drum
+    for (let f = 0; f < 8; f++) {
       const ang = -Math.PI * 0.85 + f * (Math.PI * 0.25);
       const tx = -7.6 + Math.cos(ang) * 4.05;
       const tz = -0.6 + Math.sin(ang) * 4.05;
@@ -558,14 +575,20 @@ export function createCoastalLandmarksSystem(
       roofR.rotation.z = -lodgeRoofAngle;
       lodge.add(roofL, roofR);
 
-      // Large modern Nordic coastal windows facing the harbour
+      // Large modern Nordic coastal windows facing the sea (front) and matching windows on the back (inland)
       const w1 = new THREE.Mesh(lodgeWinGeo, windowMat);
       w1.position.set(-1.1, 2.2, -lodgeDepth * 0.5 - 0.05);
       const w2 = new THREE.Mesh(lodgeWinGeo, windowMat);
       w2.position.set(1.1, 2.2, -lodgeDepth * 0.5 - 0.05);
       const w3 = new THREE.Mesh(lodgeWinGeo, windowMat);
       w3.position.set(idx === 0 ? 0.9 : 0, 5.2, -lodgeDepth * 0.5 - 0.05);
-      lodge.add(w1, w2, w3);
+      const w1b = new THREE.Mesh(lodgeWinGeo, windowMat);
+      w1b.position.set(-1.1, 2.2, lodgeDepth * 0.5 + 0.05);
+      const w2b = new THREE.Mesh(lodgeWinGeo, windowMat);
+      w2b.position.set(1.1, 2.2, lodgeDepth * 0.5 + 0.05);
+      const w3b = new THREE.Mesh(lodgeWinGeo, windowMat);
+      w3b.position.set(idx === 0 ? 0.9 : 0, 5.2, lodgeDepth * 0.5 + 0.05);
+      lodge.add(w1, w2, w3, w1b, w2b, w3b);
 
       villageGroup.add(lodge);
     }
@@ -658,9 +681,9 @@ export function createCoastalLandmarksSystem(
       return boat;
     };
 
-    // Crimson & Cobalt Scottish Trawler moored along the east pier
+    // Crimson & Cobalt Scottish Trawler moored along the east pier (seaward basin)
     const trawler = buildFishingBoat(0xc82624, 0x2278c9, true);
-    trawler.position.set(14.5, waterLocalY + 0.12, -23.5);
+    trawler.position.set(14.5, waterLocalY + 0.12, -38.5);
     trawler.rotation.y = 0.25;
     villageGroup.add(trawler);
     bobbingBoats.push({
@@ -670,9 +693,9 @@ export function createCoastalLandmarksSystem(
       phase: 0.4,
     });
 
-    // White coastal cabin cruiser moored along the west harbour wall
+    // White coastal cabin cruiser moored along the west harbour wall (seaward basin)
     const cruiser = buildFishingBoat(0xf0eee8, 0xc4312b, false);
-    cruiser.position.set(-12.5, waterLocalY + 0.1, -24.5);
+    cruiser.position.set(-12.5, waterLocalY + 0.1, -39.5);
     cruiser.rotation.y = -0.35;
     cruiser.scale.setScalar(0.84);
     villageGroup.add(cruiser);
@@ -693,7 +716,7 @@ export function createCoastalLandmarksSystem(
       creel.position.set(
         23.5 + (c % 2) * 1.3,
         waterLocalY + 2.95 + Math.floor(c / 3) * 0.74,
-        -19.5 - (c % 3) * 1.8
+        -34.5 - (c % 3) * 1.8
       );
       creel.rotation.y = 0.15 * c;
       villageGroup.add(creel);

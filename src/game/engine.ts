@@ -52,6 +52,11 @@ import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } 
 import { createMotionBlurPostProcessor } from './motionBlur';
 import { storybookCanvasFilter } from './storybookStyle';
 import {
+  applyPainterlyToObject,
+  createPainterlyUniforms,
+  syncPainterlyUniforms,
+} from './artTechniques';
+import {
   buildPelotonMiniDots,
   computeDraftingState,
   createInitialPeloton,
@@ -304,6 +309,14 @@ export function createDrivingGameEngine(
   let activeTrack: TrackData = track;
   const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
   const distanceFogUniforms = createDistanceFogUniforms();
+  const painterlyUniforms = createPainterlyUniforms();
+  // Painterly art techniques (six greens, blue shade, night compression)
+  // ride along with distance fog on every world group; rider/peloton get
+  // reduced strength so kit colours stay readable after dark.
+  const applyWorldShaders = (root: THREE.Object3D, strength = 1) => {
+    applyPainterlyToObject(root, painterlyUniforms, strength);
+    applyDistanceFogToObject(root, distanceFogUniforms);
+  };
   const _drawBufSize = new THREE.Vector2();
   renderer.getDrawingBufferSize(_drawBufSize);
   const skyWeather = createSkyAndWeatherSystem(
@@ -334,11 +347,11 @@ export function createDrivingGameEngine(
   const sunFlare = createSunFlareSystem();
 
   // Attach custom distance-based atmospheric fog shader to terrain, hills, flora, ambient life, peloton & bike
-  applyDistanceFogToObject(skyWeather.group, distanceFogUniforms);
-  applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
-  applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
-  applyDistanceFogToObject(pelotonMesh.group, distanceFogUniforms);
-  applyDistanceFogToObject(vehicleRig.root, distanceFogUniforms);
+  applyWorldShaders(skyWeather.group);
+  applyWorldShaders(worldFlora.group);
+  applyWorldShaders(ambientLife.group);
+  applyWorldShaders(pelotonMesh.group, 0.45);
+  applyWorldShaders(vehicleRig.root, 0.45);
 
   let kaykitForest: KayKitForestLayer | null = null;
   let downtownCity: DowntownCitySystem | null = null;
@@ -412,7 +425,7 @@ export function createDrivingGameEngine(
         getCachedAssetPack('downtown-city')
       );
       downtownCity = city;
-      applyDistanceFogToObject(city.group, distanceFogUniforms);
+      applyWorldShaders(city.group);
       scene.add(city.group);
       applyPerfTogglesToScene();
 
@@ -420,7 +433,7 @@ export function createDrivingGameEngine(
         if (disposed || gen !== assetPackGeneration || downtownCity !== city) return;
         if (pack.totalLoaded > 0) {
           city.applyLoadedPack(pack);
-          applyDistanceFogToObject(city.group, distanceFogUniforms);
+          applyWorldShaders(city.group);
         }
         finishRouteLoad();
       });
@@ -437,7 +450,7 @@ export function createDrivingGameEngine(
       });
       const landmarks = createCoastalLandmarksSystem(activeTrack, textures, currentGraphics);
       coastalLandmarks = landmarks;
-      applyDistanceFogToObject(landmarks.group, distanceFogUniforms);
+      applyWorldShaders(landmarks.group);
       scene.add(landmarks.group);
     } else if (routeId === 'winter') {
       emitRouteLoadState({
@@ -453,7 +466,7 @@ export function createDrivingGameEngine(
         worldFlora.roadsideEdgeProfile
       );
       winterLandmarks = winterProps;
-      applyDistanceFogToObject(winterProps.group, distanceFogUniforms);
+      applyWorldShaders(winterProps.group);
       scene.add(winterProps.group);
     } else {
       emitRouteLoadState({
@@ -471,7 +484,7 @@ export function createDrivingGameEngine(
       worldFlora.roadsideEdgeProfile
     );
     kaykitForest = forest;
-    applyDistanceFogToObject(forest.group, distanceFogUniforms);
+    applyWorldShaders(forest.group);
     scene.add(forest.group);
     applyPerfTogglesToScene();
 
@@ -479,7 +492,7 @@ export function createDrivingGameEngine(
       if (disposed || gen !== assetPackGeneration || kaykitForest !== forest) return;
       if (pack.totalLoaded > 0) {
         forest.applyLoadedPack(pack);
-        applyDistanceFogToObject(forest.group, distanceFogUniforms);
+        applyWorldShaders(forest.group);
       }
       finishRouteLoad();
     });
@@ -1543,6 +1556,7 @@ export function createDrivingGameEngine(
       atmo.hemiGroundColor.b
     );
     hemiLight.intensity = atmo.hemiIntensity;
+    syncPainterlyUniforms(painterlyUniforms, atmo);
 
     sunLight.color.setRGB(atmo.sunColor.r, atmo.sunColor.g, atmo.sunColor.b);
     sunLight.intensity = atmo.sunIntensity;
@@ -2144,7 +2158,7 @@ export function createDrivingGameEngine(
       scene.remove(worldFlora.group);
       worldFlora.dispose();
       worldFlora = createWorldFloraSystem(activeTrack, textures, currentGraphics);
-      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+      applyWorldShaders(worldFlora.group);
       scene.add(worldFlora.group);
 
       scene.remove(ambientLife.group);
@@ -2155,7 +2169,7 @@ export function createDrivingGameEngine(
         currentGraphics,
         worldFlora.sampleTerrainMeshHeight
       );
-      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+      applyWorldShaders(ambientLife.group);
       scene.add(ambientLife.group);
 
       // Reposition shared universal peloton riders without tearing down & rebuilding shared meshes
@@ -2225,7 +2239,7 @@ export function createDrivingGameEngine(
       scene.remove(worldFlora.group);
       worldFlora.dispose();
       worldFlora = createWorldFloraSystem(activeTrack, textures, nextCfg);
-      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+      applyWorldShaders(worldFlora.group);
       scene.add(worldFlora.group);
 
       scene.remove(ambientLife.group);
@@ -2236,7 +2250,7 @@ export function createDrivingGameEngine(
         nextCfg,
         worldFlora.sampleTerrainMeshHeight
       );
-      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+      applyWorldShaders(ambientLife.group);
       scene.add(ambientLife.group);
 
       audio.setTreeAnchors(worldFlora.treeAnchors);

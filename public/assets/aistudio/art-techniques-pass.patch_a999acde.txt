@@ -1,0 +1,945 @@
+From 7dd104ed1772bd9bdf9d060c0f11d7020576a642 Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sat, 26 Dec 2026 19:23:48 +0000
+Subject: [PATCH] Painterly art techniques pass: six greens, blue shade,
+ overlap ridges, night compression, bank reflection
+
+---
+ src/game/ambientLife.ts         |  35 ++++-
+ src/game/artTechniques.test.ts  |  78 +++++++++++
+ src/game/artTechniques.ts       | 236 ++++++++++++++++++++++++++++++++
+ src/game/distanceFog.ts         |  18 ++-
+ src/game/engine.ts              |  44 ++++--
+ src/game/skyAndWeather.ts       |  47 +++++--
+ src/game/storybookStyle.test.ts |  52 +++++++
+ src/game/storybookStyle.ts      | 115 +++++++++++++++-
+ 8 files changed, 588 insertions(+), 37 deletions(-)
+ create mode 100644 src/game/artTechniques.test.ts
+ create mode 100644 src/game/artTechniques.ts
+
+diff --git a/src/game/ambientLife.ts b/src/game/ambientLife.ts
+index 99c6a64..e55e201 100644
+--- a/src/game/ambientLife.ts
++++ b/src/game/ambientLife.ts
+@@ -15,6 +15,7 @@ import {
+   createDistantBirdFlockSystem,
+ } from './birdFlocks';
+ import { createDalesPlaneSystem } from './dalesPlane';
++import { ART_TECHNIQUES } from './storybookStyle';
+ 
+ export interface AmbientLifeSystem {
+   group: THREE.Group;
+@@ -64,6 +65,9 @@ interface WaterUniformSet {
+   uShallowCol: { value: THREE.Color };
+   uDeepCol: { value: THREE.Color };
+   uSkyCol: { value: THREE.Color };
++  /** Green bank/tree-line colour reflected near shores (water technique). */
++  uBankCol: { value: THREE.Color };
++  uDaylight: { value: number };
+   uLighthousePos: { value: THREE.Vector2 };
+ }
+ 
+@@ -338,6 +342,8 @@ function attachFlowingWaterShader(
+     shader.uniforms.uShallowCol = uniforms.uShallowCol;
+     shader.uniforms.uDeepCol = uniforms.uDeepCol;
+     shader.uniforms.uSkyCol = uniforms.uSkyCol;
++    shader.uniforms.uBankCol = uniforms.uBankCol;
++    shader.uniforms.uDaylight = uniforms.uDaylight;
+     shader.uniforms.uLighthousePos = uniforms.uLighthousePos;
+ 
+     shader.vertexShader = shader.vertexShader
+@@ -368,6 +374,8 @@ function attachFlowingWaterShader(
+         uniform vec3 uShallowCol;
+         uniform vec3 uDeepCol;
+         uniform vec3 uSkyCol;
++        uniform vec3 uBankCol;
++        uniform float uDaylight;
+         uniform vec2 uLighthousePos;
+         varying vec3 vWaterWorldPos;
+ 
+@@ -458,9 +466,15 @@ function attachFlowingWaterShader(
+         // Subtle open-ocean dark-indigo depth pockets for natural satellite-like water richness
+         baseWater *= mix(0.84, 1.12, clamp(macroPatch * 0.65 + midPatch * 0.35, 0.0, 1.0));
+ 
+-        // Fresnel sky reflection modulated by organic wave normal
++        // Water technique: reflect the bank as well as the sky. Near the
++        // coast the reflection is dark green bank/tree-line in elongated
++        // ripple streaks; offshore it becomes pure sky reflection.
+         float fresnel = pow(1.0 - max(dot(viewDirW, waveNormal), 0.0), 3.6);
+-        baseWater = mix(baseWater, uSkyCol, clamp(fresnel * 0.38, 0.0, 0.46));
++        float bankStreak = waterNoise(vec2(vWaterWorldPos.x * 0.32, vWaterWorldPos.z * 0.035) + vec2(tOcean * 0.05, 0.0));
++        float bankMix = clamp(coastFactor * (0.55 + 0.45 * bankStreak) * ${ART_TECHNIQUES.bankReflection.toFixed(3)} * (0.45 + 0.55 * fresnel), 0.0, 0.75);
++        vec3 bankRefl = uBankCol * (0.32 + 0.5 * uDaylight) * (0.75 + 0.5 * bankStreak);
++        vec3 reflectionCol = mix(uSkyCol, bankRefl, bankMix);
++        baseWater = mix(baseWater, reflectionCol, clamp(fresnel * 0.42 + bankMix * 0.22, 0.0, 0.55));
+ 
+         // Irregular organic breaking surf near the rocky coast & lighthouse skerry + scattered whitecaps
+         float surfNoise = waterFbm3(vWaterWorldPos.xz * 0.085 + vec2(tOcean * 0.34, -tOcean * 0.22));
+@@ -493,7 +507,14 @@ function attachFlowingWaterShader(
+         float ripple = fA * 0.56 + fB * 0.44;
+         float fresnel = pow(1.0 - max(dot(viewDirW, vec3(0.0, 1.0, 0.0)), 0.0), 3.4);
+         vec3 baseWater = mix(uDeepCol, uShallowCol, clamp(ripple * 0.72 + 0.2, 0.0, 1.0));
+-        baseWater = mix(baseWater, uSkyCol, clamp(fresnel * 0.32, 0.0, 0.38));
++        // Water technique: a brook/loch reflects its green banks and tree
++        // line as much as the sky — dark green streaks elongated along
++        // the flow, sky reflection only in the open ripple patches.
++        float bankStreak = waterNoise(vec2(vWaterWorldPos.x * 0.3, vWaterWorldPos.z * 0.04) + vec2(tFlow * 0.06, 0.0));
++        float bankMix = clamp((0.5 + 0.5 * bankStreak) * ${ART_TECHNIQUES.bankReflection.toFixed(3)} * (0.45 + 0.55 * fresnel), 0.0, 0.75);
++        vec3 bankRefl = uBankCol * (0.32 + 0.5 * uDaylight) * (0.75 + 0.5 * bankStreak);
++        vec3 reflectionCol = mix(uSkyCol, bankRefl, bankMix);
++        baseWater = mix(baseWater, reflectionCol, clamp(fresnel * 0.36 + bankMix * 0.24, 0.0, 0.52));
+         float foamCrest = smoothstep(0.74, 0.92, ripple) * (0.4 + 0.6 * detailFade);
+         baseWater += vec3(0.24, 0.3, 0.34) * foamCrest;
+         vec3 halfVec = normalize(normalize(uSunDir) + viewDirW);
+@@ -504,7 +525,7 @@ function attachFlowingWaterShader(
+       );
+   };
+   material.customProgramCacheKey = () =>
+-    `water-v2-${isOcean ? 'ocean' : 'inland'}-${flowSpeed.toFixed(2)}-${waveScale.toFixed(2)}`;
++    `water-v3-bank-${isOcean ? 'ocean' : 'inland'}-${flowSpeed.toFixed(2)}-${waveScale.toFixed(2)}`;
+ }
+ 
+ /**
+@@ -535,6 +556,11 @@ export function createAmbientLifeSystem(
+     uShallowCol: { value: new THREE.Color(palette.waterShallow) },
+     uDeepCol: { value: new THREE.Color(palette.waterDeep) },
+     uSkyCol: { value: new THREE.Color(0x9bd3f5) },
++    // Bank reflection colour: woodland green darkened like a reflection.
++    uBankCol: {
++      value: new THREE.Color(palette.woodland).lerp(new THREE.Color(palette.meadow), 0.35),
++    },
++    uDaylight: { value: 1 },
+     uLighthousePos: {
+       value: new THREE.Vector2(
+         lighthousePlacement ? lighthousePlacement.x : -9999,
+@@ -1628,6 +1654,7 @@ export function createAmbientLifeSystem(
+         atmo.skyHorizon.g,
+         atmo.skyHorizon.b
+       );
++      waterUniforms.uDaylight.value = atmo.daylightFactor;
+ 
+       // Animate Coastal Lighthouse rotating beacon & dusk/fog intensity
+       if (lighthouseRotor) {
+diff --git a/src/game/artTechniques.test.ts b/src/game/artTechniques.test.ts
+new file mode 100644
+index 0000000..3acc217
+--- /dev/null
++++ b/src/game/artTechniques.test.ts
+@@ -0,0 +1,78 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import * as THREE from 'three';
++import {
++  applyPainterlyToObject,
++  attachPainterlyShader,
++  createPainterlyUniforms,
++  syncPainterlyUniforms,
++} from './artTechniques';
++import { computeAtmosphere } from './atmosphere';
++
++function mockShader() {
++  return {
++    uniforms: {} as Record<string, THREE.IUniform>,
++    vertexShader:
++      '#include <common>\n#include <begin_vertex>\n#include <beginnormal_vertex>\n#include <fog_vertex>',
++    fragmentShader: '#include <common>\n#include <opaque_fragment>\n#include <fog_fragment>',
++  };
++}
++
++test('painterly shader chains prior hooks and injects six-greens + night', () => {
++  let priorCalled = false;
++  const mat = new THREE.MeshStandardMaterial({ color: 0x448833 });
++  mat.onBeforeCompile = () => {
++    priorCalled = true;
++  };
++  attachPainterlyShader(mat, createPainterlyUniforms());
++  const shader = mockShader();
++  mat.onBeforeCompile(
++    shader as unknown as THREE.WebGLProgramParametersWithUniforms,
++    {} as THREE.WebGLRenderer
++  );
++  assert.equal(priorCalled, true, 'prior onBeforeCompile hook preserved');
++  assert.ok(shader.fragmentShader.includes('uArtStrengths'));
++  assert.ok(shader.fragmentShader.includes('artBacklit'), 'backlit term injected');
++  assert.ok(shader.fragmentShader.includes('artNightCol'), 'night compression injected');
++  assert.ok(
++    shader.fragmentShader.indexOf('artNightCol') <
++      shader.fragmentShader.indexOf('#include <opaque_fragment>'),
++    'painterly pass runs before opaque output (fog blends over it)'
++  );
++  assert.ok(shader.vertexShader.includes('vArtWorldNormal'));
++  mat.dispose();
++});
++
++test('painterly skips transparent and non-standard materials, idempotent', () => {
++  const uniforms = createPainterlyUniforms();
++  const glass = new THREE.MeshStandardMaterial({ transparent: true });
++  attachPainterlyShader(glass, uniforms);
++  assert.equal(glass.userData.painterlyAttached, undefined);
++  const basic = new THREE.MeshBasicMaterial();
++  attachPainterlyShader(basic as unknown as THREE.Material, uniforms);
++  assert.equal(basic.userData.painterlyAttached, undefined);
++
++  const group = new THREE.Group();
++  const mesh = new THREE.Mesh(
++    new THREE.BoxGeometry(1, 1, 1),
++    new THREE.MeshStandardMaterial()
++  );
++  group.add(mesh);
++  applyPainterlyToObject(group, uniforms, 0.45);
++  const key = (mesh.material as THREE.Material).customProgramCacheKey();
++  applyPainterlyToObject(group, uniforms, 0.45);
++  assert.equal((mesh.material as THREE.Material).customProgramCacheKey(), key);
++  mesh.geometry.dispose();
++  (mesh.material as THREE.Material).dispose();
++  glass.dispose();
++  basic.dispose();
++});
++
++test('uniform sync follows atmosphere day/night', () => {
++  const uniforms = createPainterlyUniforms();
++  syncPainterlyUniforms(uniforms, computeAtmosphere(12.5, 'clear'));
++  assert.ok(uniforms.uArtParams.value.x > 0.9, 'midday daylight');
++  assert.equal(uniforms.uArtParams.value.y, 0, 'no night compression at midday');
++  syncPainterlyUniforms(uniforms, computeAtmosphere(0.5, 'clear'));
++  assert.ok(uniforms.uArtParams.value.y > 0.9, 'full night compression at midnight');
++});
+diff --git a/src/game/artTechniques.ts b/src/game/artTechniques.ts
+new file mode 100644
+index 0000000..68936ef
+--- /dev/null
++++ b/src/game/artTechniques.ts
+@@ -0,0 +1,236 @@
++import * as THREE from 'three';
++import type { AtmosphereState } from './types';
++import { ART_TECHNIQUES, computeNightCompression } from './storybookStyle';
++
++/**
++ * Painterly art-techniques shader pass (Mike's reference cards):
++ *
++ * - Six greens / sunlight / open shade: lit greens shift towards yellow,
++ *   shade shifts towards blue sky colour, deep shade greys off, backlit
++ *   canopies glow yellower when looking towards the sun.
++ * - Night: colours are compressed towards a common deep blue (warm
++ *   bright areas — headlight pool, lamps — resist, keeping contrast).
++ *
++ * Injected into standard materials by chaining onBeforeCompile (the same
++ * pattern as distanceFog.ts) and applied to outgoingLight just before
++ * <opaque_fragment>, so the distance-fog aerial perspective still blends
++ * over the result. Strengths live in ART_TECHNIQUES (storybookStyle.ts);
++ * the pure colour maths there mirrors this GLSL and is unit-tested.
++ */
++
++export interface PainterlyUniforms {
++  uArtSunDir: { value: THREE.Vector3 };
++  uArtSkyColor: { value: THREE.Color };
++  /** x: daylight, y: night compression amount, z: per-material strength */
++  uArtParams: { value: THREE.Vector3 };
++  /** x: sunlit yellow, y: shade blue, z: deep-shade grey, w: backlit */
++  uArtStrengths: { value: THREE.Vector4 };
++}
++
++export function createPainterlyUniforms(): PainterlyUniforms {
++  return {
++    uArtSunDir: { value: new THREE.Vector3(0.4, 0.7, -0.5).normalize() },
++    uArtSkyColor: { value: new THREE.Color(0x8fd6ff) },
++    uArtParams: { value: new THREE.Vector3(1, 0, 1) },
++    uArtStrengths: {
++      value: new THREE.Vector4(
++        ART_TECHNIQUES.sunlitYellowShift,
++        ART_TECHNIQUES.shadeBlueShift,
++        ART_TECHNIQUES.deepShadeGrey,
++        ART_TECHNIQUES.backlitGlow
++      ),
++    },
++  };
++}
++
++export function syncPainterlyUniforms(
++  uniforms: PainterlyUniforms,
++  atmo: AtmosphereState
++): void {
++  uniforms.uArtSunDir.value
++    .set(atmo.sunDirection.x, atmo.sunDirection.y, atmo.sunDirection.z)
++    .normalize();
++  // Open shade is coloured by the sky: hemisphere sky colour is the
++  // atmosphere system's sky-ambient tint for this time/weather.
++  uniforms.uArtSkyColor.value.setRGB(
++    atmo.hemiSkyColor.r,
++    atmo.hemiSkyColor.g,
++    atmo.hemiSkyColor.b
++  );
++  uniforms.uArtParams.value.x = atmo.daylightFactor;
++  uniforms.uArtParams.value.y = computeNightCompression(atmo.daylightFactor);
++  const extra = (uniforms as unknown as { _extraParams?: THREE.Vector3[] })._extraParams;
++  if (extra) {
++    for (const v of extra) {
++      v.x = uniforms.uArtParams.value.x;
++      v.y = uniforms.uArtParams.value.y;
++    }
++  }
++}
++
++const PAINTERLY_GLSL = /* glsl */ `
++  {
++    vec3 artN = normalize( vArtWorldNormal );
++    // Faceted look: use the screen-space derivative normal where it is
++    // sane so hue shifts follow the flat facets, not smooth interpolation.
++    vec3 artDpdx = dFdx( vArtWorldPos );
++    vec3 artDpdy = dFdy( vArtWorldPos );
++    vec3 artFacetN = cross( artDpdx, artDpdy );
++    float artFacetLen = length( artFacetN );
++    if ( artFacetLen > 0.00001 ) {
++      artFacetN /= artFacetLen;
++      if ( dot( artFacetN, artN ) < 0.0 ) artFacetN = -artFacetN;
++      artN = artFacetN;
++    }
++    float artDaylight = uArtParams.x;
++    float artStrength = uArtParams.z;
++    vec3 artAlbedo = diffuseColor.rgb;
++    float artGreen = clamp( ( artAlbedo.g - max( artAlbedo.r, artAlbedo.b ) ) * 3.2, 0.0, 1.0 );
++    float artLit = clamp( dot( artN, uArtSunDir ) * 0.5 + 0.5, 0.0, 1.0 );
++    artLit = artLit * artLit * ( 3.0 - 2.0 * artLit );
++
++    // Six greens: sunlit -> yellow, open shade -> blue sky, deep -> grey.
++    float artW = artGreen * artDaylight * artStrength;
++    float artSun = artLit * uArtStrengths.x * artW;
++    float artShade = ( 1.0 - artLit ) * uArtStrengths.y * artW;
++    float artDeep = ( 1.0 - artLit ) * ( 1.0 - artLit ) * uArtStrengths.z * artW;
++    outgoingLight *= vec3(
++      ( 1.0 + artSun * 0.55 ) * ( 1.0 - artShade * 0.28 ),
++      ( 1.0 + artSun * 0.16 ) * ( 1.0 - artShade * 0.06 ),
++      ( 1.0 - artSun * 0.60 ) * ( 1.0 + artShade * 0.55 )
++    );
++    // Blue sky ambient settling into the shade side of foliage/terrain.
++    outgoingLight += uArtSkyColor * artAlbedo * artShade * 0.10;
++    float artLum = dot( outgoingLight, vec3( 0.2126, 0.7152, 0.0722 ) );
++    outgoingLight = mix( outgoingLight, vec3( artLum ), artDeep * 0.6 );
++
++    // Backlit: looking towards the sun through a canopy, leaves glow
++    // yellower and more vivid. Up-facing ground is excluded by normal.y.
++    vec3 artViewRay = normalize( vArtWorldPos - cameraPosition );
++    float artTowardSun = pow( max( dot( artViewRay, uArtSunDir ), 0.0 ), 3.0 );
++    float artBacklit = artTowardSun
++      * ( 0.5 - 0.5 * dot( artN, uArtSunDir ) )
++      * ( 1.0 - smoothstep( 0.55, 0.85, artN.y ) )
++      * uArtStrengths.w * artW;
++    outgoingLight += artAlbedo * vec3( 1.15, 1.05, 0.35 ) * artBacklit * 0.55;
++
++    // Night: bring different colours closer together towards deep blue,
++    // keeping luminance; warm bright pools (headlight, lamps) resist.
++    float artNight = uArtParams.y * ${ART_TECHNIQUES.nightCompression.toFixed(3)} * artStrength;
++    if ( artNight > 0.001 ) {
++      float artNightLum = dot( outgoingLight, vec3( 0.2126, 0.7152, 0.0722 ) );
++      float artWarmMask = clamp( ( outgoingLight.r - outgoingLight.b ) * 2.4, 0.0, 1.0 )
++        * clamp( artNightLum * 2.2, 0.0, 1.0 );
++      float artK = artNight * ( 1.0 - artWarmMask * 0.8 );
++      vec3 artNightCol = vec3( 0.05, 0.09, 0.20 ) + artNightLum * vec3( 0.35, 0.50, 0.85 );
++      outgoingLight = mix( outgoingLight, artNightCol, artK );
++    }
++  }
++`;
++
++/**
++ * Attach the painterly pass to one material, preserving any existing
++ * onBeforeCompile hook (wind sway, water, texture LOD, distance fog…).
++ * `strength` scales the whole effect (rider/peloton use ~0.45 so kit
++ * colours stay readable at night).
++ */
++export function attachPainterlyShader(
++  material: THREE.Material,
++  uniforms: PainterlyUniforms,
++  strength = 1
++): void {
++  const m = material as THREE.MeshStandardMaterial;
++  if (
++    !m.isMeshStandardMaterial ||
++    material.userData?.painterlyAttached ||
++    material.transparent
++  ) {
++    return;
++  }
++  material.userData = { ...material.userData, painterlyAttached: true };
++
++  // Strength 1 shares the synced params vector; other strengths get a
++  // clone whose x/y are mirrored by syncPainterlyUniforms.
++  const params =
++    strength === 1
++      ? uniforms.uArtParams
++      : { value: new THREE.Vector3(1, 0, strength) };
++  if (strength !== 1) {
++    (uniforms as unknown as { _extraParams?: THREE.Vector3[] })._extraParams ??= [];
++    (uniforms as unknown as { _extraParams: THREE.Vector3[] })._extraParams.push(
++      params.value
++    );
++  }
++
++  const prevCompile = material.onBeforeCompile;
++  const prevCacheKey =
++    typeof material.customProgramCacheKey === 'function'
++      ? material.customProgramCacheKey.bind(material)
++      : null;
++  material.customProgramCacheKey = () =>
++    `${prevCacheKey ? prevCacheKey() : 'std'}-painterly-v1`;
++
++  material.onBeforeCompile = (shader, renderer) => {
++    if (prevCompile) prevCompile.call(material, shader, renderer);
++    shader.uniforms.uArtSunDir = uniforms.uArtSunDir;
++    shader.uniforms.uArtSkyColor = uniforms.uArtSkyColor;
++    shader.uniforms.uArtParams = params;
++    shader.uniforms.uArtStrengths = uniforms.uArtStrengths;
++
++    shader.vertexShader = shader.vertexShader
++      .replace(
++        '#include <common>',
++        `#include <common>
++         varying vec3 vArtWorldPos;
++         varying vec3 vArtWorldNormal;`
++      )
++      .replace(
++        '#include <fog_vertex>',
++        `#include <fog_vertex>
++         vec4 artWp = vec4( transformed, 1.0 );
++         vec3 artNrm = objectNormal;
++         #ifdef USE_INSTANCING
++           artWp = instanceMatrix * artWp;
++           artNrm = mat3( instanceMatrix ) * artNrm;
++         #endif
++         artWp = modelMatrix * artWp;
++         vArtWorldPos = artWp.xyz;
++         vArtWorldNormal = normalize( mat3( modelMatrix ) * artNrm );`
++      );
++
++    shader.fragmentShader = shader.fragmentShader
++      .replace(
++        '#include <common>',
++        `#include <common>
++         varying vec3 vArtWorldPos;
++         varying vec3 vArtWorldNormal;
++         uniform vec3 uArtSunDir;
++         uniform vec3 uArtSkyColor;
++         uniform vec3 uArtParams;
++         uniform vec4 uArtStrengths;`
++      )
++      .replace(
++        '#include <opaque_fragment>',
++        `${PAINTERLY_GLSL}
++         #include <opaque_fragment>`
++      );
++  };
++  material.needsUpdate = true;
++}
++
++/** Apply to every eligible material in a hierarchy (idempotent). */
++export function applyPainterlyToObject(
++  root: THREE.Object3D,
++  uniforms: PainterlyUniforms,
++  strength = 1
++): void {
++  root.traverse((obj) => {
++    const mesh = obj as THREE.Mesh;
++    if (!mesh.material) return;
++    if (Array.isArray(mesh.material)) {
++      for (const mat of mesh.material) attachPainterlyShader(mat, uniforms, strength);
++    } else {
++      attachPainterlyShader(mesh.material, uniforms, strength);
++    }
++  });
++}
+diff --git a/src/game/distanceFog.ts b/src/game/distanceFog.ts
+index 8c1ebb5..34151a8 100644
+--- a/src/game/distanceFog.ts
++++ b/src/game/distanceFog.ts
+@@ -1,5 +1,6 @@
+ import * as THREE from 'three';
+ import type { AtmosphereState, RgbColor, WeatherMode } from './types';
++import { ART_TECHNIQUES } from './storybookStyle';
+ 
+ export interface DistanceFogParams {
+   /** Mid-to-far aerial perspective haze color separating layered hills */
+@@ -88,7 +89,7 @@ export function computeDistanceFogParams(
+   let edgeEnd = 1140;
+   let heightFalloff = 0.015;
+   let scatterStrength = 0.14;
+-  let maxFogOpacity = 0.40;
++  let maxFogOpacity = 0.48;
+ 
+   if (weather === 'sunny') {
+     density = 0.00042;
+@@ -96,7 +97,7 @@ export function computeDistanceFogParams(
+     edgeEnd = 1180;
+     heightFalloff = 0.016;
+     scatterStrength = 0.15;
+-    maxFogOpacity = 0.32;
++    maxFogOpacity = 0.38;
+   } else if (weather === 'cloudy') {
+     density = 0.00205;
+     edgeStart = 275;
+@@ -145,9 +146,18 @@ export function computeDistanceFogParams(
+     b: lerp(0.24, weather === 'sunny' ? 0.72 : 0.75, daylight),
+   };
+ 
++  // Distance technique: mix far hills towards the sky colour — lighter,
++  // greyer and bluer with distance (six greens: distant hills). The mix
++  // target is the sky itself (mid/horizon blend), not just fog colour,
++  // capped by ART_TECHNIQUES.distanceSkyMix so silhouettes stay readable.
++  const skyMixTarget = lerpColor(atmo.skyMid, atmo.skyHorizon, 0.45);
+   let aerialColor = isFairWeather
+-    ? lerpColor(crispMountainBlue, atmo.fogColor, 0.22 * daylight)
+-    : { ...atmo.fogColor };
++    ? lerpColor(
++        crispMountainBlue,
++        lerpColor(atmo.fogColor, skyMixTarget, 0.65),
++        ART_TECHNIQUES.distanceSkyMix * daylight
++      )
++    : lerpColor(atmo.fogColor, skyMixTarget, ART_TECHNIQUES.distanceSkyMix * 0.5);
+ 
+   const clearAirFactor = isFairWeather
+     ? 0.42
+diff --git a/src/game/engine.ts b/src/game/engine.ts
+index 8d77575..c7f1b04 100644
+--- a/src/game/engine.ts
++++ b/src/game/engine.ts
+@@ -51,6 +51,11 @@ import {
+ import { computeCameraTargetFov, getGraphicsConfig, normalizeAdvancedGraphics } from './graphics';
+ import { createMotionBlurPostProcessor } from './motionBlur';
+ import { storybookCanvasFilter } from './storybookStyle';
++import {
++  applyPainterlyToObject,
++  createPainterlyUniforms,
++  syncPainterlyUniforms,
++} from './artTechniques';
+ import {
+   buildPelotonMiniDots,
+   computeDraftingState,
+@@ -301,6 +306,14 @@ export function createDrivingGameEngine(
+   let activeTrack: TrackData = track;
+   const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
+   const distanceFogUniforms = createDistanceFogUniforms();
++  const painterlyUniforms = createPainterlyUniforms();
++  // Painterly art techniques (six greens, blue shade, night compression)
++  // ride along with distance fog on every world group; rider/peloton get
++  // reduced strength so kit colours stay readable after dark.
++  const applyWorldShaders = (root: THREE.Object3D, strength = 1) => {
++    applyPainterlyToObject(root, painterlyUniforms, strength);
++    applyDistanceFogToObject(root, distanceFogUniforms);
++  };
+   const _drawBufSize = new THREE.Vector2();
+   renderer.getDrawingBufferSize(_drawBufSize);
+   const skyWeather = createSkyAndWeatherSystem(
+@@ -327,11 +340,11 @@ export function createDrivingGameEngine(
+   const sunFlare = createSunFlareSystem();
+ 
+   // Attach custom distance-based atmospheric fog shader to terrain, hills, flora, ambient life, peloton & bike
+-  applyDistanceFogToObject(skyWeather.group, distanceFogUniforms);
+-  applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
+-  applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
+-  applyDistanceFogToObject(pelotonMesh.group, distanceFogUniforms);
+-  applyDistanceFogToObject(vehicleRig.root, distanceFogUniforms);
++  applyWorldShaders(skyWeather.group);
++  applyWorldShaders(worldFlora.group);
++  applyWorldShaders(ambientLife.group);
++  applyWorldShaders(pelotonMesh.group, 0.45);
++  applyWorldShaders(vehicleRig.root, 0.45);
+ 
+   let kaykitForest: KayKitForestLayer | null = null;
+   let downtownCity: DowntownCitySystem | null = null;
+@@ -405,7 +418,7 @@ export function createDrivingGameEngine(
+         getCachedAssetPack('downtown-city')
+       );
+       downtownCity = city;
+-      applyDistanceFogToObject(city.group, distanceFogUniforms);
++      applyWorldShaders(city.group);
+       scene.add(city.group);
+       applyPerfTogglesToScene();
+ 
+@@ -413,7 +426,7 @@ export function createDrivingGameEngine(
+         if (disposed || gen !== assetPackGeneration || downtownCity !== city) return;
+         if (pack.totalLoaded > 0) {
+           city.applyLoadedPack(pack);
+-          applyDistanceFogToObject(city.group, distanceFogUniforms);
++          applyWorldShaders(city.group);
+         }
+         finishRouteLoad();
+       });
+@@ -430,7 +443,7 @@ export function createDrivingGameEngine(
+       });
+       const landmarks = createCoastalLandmarksSystem(activeTrack, textures, currentGraphics);
+       coastalLandmarks = landmarks;
+-      applyDistanceFogToObject(landmarks.group, distanceFogUniforms);
++      applyWorldShaders(landmarks.group);
+       scene.add(landmarks.group);
+     } else if (routeId === 'winter') {
+       emitRouteLoadState({
+@@ -446,7 +459,7 @@ export function createDrivingGameEngine(
+         worldFlora.roadsideEdgeProfile
+       );
+       winterLandmarks = winterProps;
+-      applyDistanceFogToObject(winterProps.group, distanceFogUniforms);
++      applyWorldShaders(winterProps.group);
+       scene.add(winterProps.group);
+     } else {
+       emitRouteLoadState({
+@@ -464,7 +477,7 @@ export function createDrivingGameEngine(
+       worldFlora.roadsideEdgeProfile
+     );
+     kaykitForest = forest;
+-    applyDistanceFogToObject(forest.group, distanceFogUniforms);
++    applyWorldShaders(forest.group);
+     scene.add(forest.group);
+     applyPerfTogglesToScene();
+ 
+@@ -472,7 +485,7 @@ export function createDrivingGameEngine(
+       if (disposed || gen !== assetPackGeneration || kaykitForest !== forest) return;
+       if (pack.totalLoaded > 0) {
+         forest.applyLoadedPack(pack);
+-        applyDistanceFogToObject(forest.group, distanceFogUniforms);
++        applyWorldShaders(forest.group);
+       }
+       finishRouteLoad();
+     });
+@@ -1523,6 +1536,7 @@ export function createDrivingGameEngine(
+       atmo.hemiGroundColor.b
+     );
+     hemiLight.intensity = atmo.hemiIntensity;
++    syncPainterlyUniforms(painterlyUniforms, atmo);
+ 
+     sunLight.color.setRGB(atmo.sunColor.r, atmo.sunColor.g, atmo.sunColor.b);
+     sunLight.intensity = atmo.sunIntensity;
+@@ -2100,7 +2114,7 @@ export function createDrivingGameEngine(
+       scene.remove(worldFlora.group);
+       worldFlora.dispose();
+       worldFlora = createWorldFloraSystem(activeTrack, textures, currentGraphics);
+-      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
++      applyWorldShaders(worldFlora.group);
+       scene.add(worldFlora.group);
+ 
+       scene.remove(ambientLife.group);
+@@ -2111,7 +2125,7 @@ export function createDrivingGameEngine(
+         currentGraphics,
+         worldFlora.sampleTerrainMeshHeight
+       );
+-      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
++      applyWorldShaders(ambientLife.group);
+       scene.add(ambientLife.group);
+ 
+       // Reposition shared universal peloton riders without tearing down & rebuilding shared meshes
+@@ -2179,7 +2193,7 @@ export function createDrivingGameEngine(
+       scene.remove(worldFlora.group);
+       worldFlora.dispose();
+       worldFlora = createWorldFloraSystem(activeTrack, textures, nextCfg);
+-      applyDistanceFogToObject(worldFlora.group, distanceFogUniforms);
++      applyWorldShaders(worldFlora.group);
+       scene.add(worldFlora.group);
+ 
+       scene.remove(ambientLife.group);
+@@ -2190,7 +2204,7 @@ export function createDrivingGameEngine(
+         nextCfg,
+         worldFlora.sampleTerrainMeshHeight
+       );
+-      applyDistanceFogToObject(ambientLife.group, distanceFogUniforms);
++      applyWorldShaders(ambientLife.group);
+       scene.add(ambientLife.group);
+ 
+       audio.setTreeAnchors(worldFlora.treeAnchors);
+diff --git a/src/game/skyAndWeather.ts b/src/game/skyAndWeather.ts
+index c720799..e38a8d4 100644
+--- a/src/game/skyAndWeather.ts
++++ b/src/game/skyAndWeather.ts
+@@ -774,12 +774,15 @@ export function sampleMountainRingPoint(
+ }
+ 
+ /**
+- * Background fells: two merged ridge layers in one mesh (one draw call).
+- * Near layer (430-720m) is the shared sampleMountainRingPoint ring;
+- * far layer (720-980m, phase-shifted, taller) is pre-hazed blue-purple
+- * for aerial perspective. Colour is flat-shaded vertex colour only —
+- * saturated green slopes, sunlit patches, warm rock on steep crags —
+- * with no fine noise shader (the old granite speckle read as grey ash).
++ * Background fells: three merged ridge layers in one mesh (one draw call).
++ * Depth technique — overlap the silhouettes: a big, dark, saturated near
++ * fell layer (430-720m, the shared sampleMountainRingPoint ring) overlaps
++ * a mid ridge (580-860m, taller, half-hazed) which overlaps the far ridge
++ * (720-980m, tallest, pre-hazed blue-purple). Each layer is phase-shifted
++ * so its peaks sit in the nearer layer's saddles, and value steps
++ * (near darkest/most saturated -> far lightest/haziest) separate them.
++ * Colour is flat-shaded vertex colour only — saturated green slopes,
++ * sunlit patches, warm rock on steep crags — no fine noise shader.
+  */
+ function createMountainRing(): {
+   mesh: THREE.Mesh;
+@@ -789,13 +792,22 @@ function createMountainRing(): {
+   const radialSegs = 192;
+   const heightSegs = 18;
+   const layers = [
+-    { innerR: 430, outerR: 720, heightScale: 1, phase: 0, far: false },
++    { innerR: 430, outerR: 720, heightScale: 1, phase: 0, far: false, haze: 0 },
++    {
++      innerR: 580,
++      outerR: 860,
++      heightScale: FELL_TUNING.midRidgeHeightScale,
++      phase: -FELL_TUNING.farRidgePhase * 0.7,
++      far: false,
++      haze: 0.45,
++    },
+     {
+       innerR: 720,
+       outerR: 980,
+       heightScale: FELL_TUNING.farRidgeHeightScale,
+       phase: FELL_TUNING.farRidgePhase,
+       far: true,
++      haze: 1,
+     },
+   ] as const;
+   const vertsPerLayer = (heightSegs + 1) * (radialSegs + 1);
+@@ -838,9 +850,9 @@ function createMountainRing(): {
+     rt: number,
+     routeId: RouteId
+   ): { x: number; y: number; z: number; peakH: number } {
+-    if (!layer.far) return sampleMountainRingPoint(ang, rt, routeId);
+-    // Far ridge reuses the near ring's height field, phase-shifted so its
+-    // peaks sit in the near saddles, scaled up and pushed out.
++    if (layer.haze === 0) return sampleMountainRingPoint(ang, rt, routeId);
++    // Mid/far ridges reuse the near ring's height field, phase-shifted so
++    // their peaks sit in the nearer saddles, scaled up and pushed out.
+     const near = sampleMountainRingPoint(ang + layer.phase, rt, routeId);
+     const rad = layer.innerR + (layer.outerR - layer.innerR) * rt;
+     const peakH = near.peakH * layer.heightScale;
+@@ -883,9 +895,10 @@ function createMountainRing(): {
+           const patch = fellPatchNoise(ang + layer.phase, rt);
+ 
+           if (layer.far) {
+-            // Pre-hazed blue-purple; patch noise keeps faint fell shading.
++            // Pre-hazed blue-purple, lightest value step; patch noise
++            // keeps faint fell shading.
+             tempCol.copy(colFarLow).lerp(colFarHigh, hFrac);
+-            tempCol.offsetHSL(0, 0, (patch - 0.5) * 0.045);
++            tempCol.offsetHSL(0, -0.04, 0.05 + (patch - 0.5) * 0.045);
+           } else {
+             // Green fell bands by height, sunlit patches by large noise.
+             if (hFrac < 0.45) {
+@@ -913,6 +926,16 @@ function createMountainRing(): {
+               rockCol.copy(colRock).lerp(colRockLight, patch * 0.7);
+               tempCol.lerp(rockCol, rockWeight);
+             }
++            if (layer.haze > 0) {
++              // Mid ridge: half-hazed towards the far blue-purple, a
++              // clear value step behind the near fells.
++              rockCol.copy(colFarLow).lerp(colFarHigh, hFrac);
++              tempCol.lerp(rockCol, layer.haze);
++              tempCol.offsetHSL(0, -0.02, 0.02);
++            } else {
++              // Near fells: darkest, most saturated silhouette.
++              tempCol.offsetHSL(0, 0.05, -0.035);
++            }
+           }
+ 
+           colAttr.setXYZ(idx, tempCol.r, tempCol.g, tempCol.b);
+diff --git a/src/game/storybookStyle.test.ts b/src/game/storybookStyle.test.ts
+index 2c76e55..07b16d8 100644
+--- a/src/game/storybookStyle.test.ts
++++ b/src/game/storybookStyle.test.ts
+@@ -10,6 +10,11 @@ import {
+   computeStorybookGrade,
+   foliageVertexJitter,
+   storybookCanvasFilter,
++  applySixGreens,
++  greenDominance,
++  computeNightCompression,
++  compressNightColour,
++  computeBankReflectionMix,
+ } from './storybookStyle';
+ 
+ test('storybook grade is strongest in daylight and eases off at night', () => {
+@@ -79,3 +84,50 @@ test('fell ridgeline has peaks and saddles, patch noise is bounded', () => {
+   assert.ok(max > 0.7, 'ridge has real peaks');
+   assert.ok(min < 0.15, 'ridge has real saddles, not a uniform dome');
+ });
++
++test('six greens: sunlit shifts yellow, shade shifts blue, non-greens untouched', () => {
++  const leaf = { r: 0.2, g: 0.55, b: 0.15 };
++  const sunlit = applySixGreens(leaf, 1);
++  assert.ok(sunlit.r > leaf.r, 'sunlit green moves towards yellow (more red)');
++  assert.ok(sunlit.b < leaf.b, 'sunlit green loses blue');
++  const shade = applySixGreens(leaf, 0);
++  assert.ok(shade.b > leaf.b, 'open shade moves towards blue sky');
++  assert.ok(shade.b / shade.r > leaf.b / leaf.r, 'shade hue moves blue relative to red');
++  const autumn = { r: 0.85, g: 0.45, b: 0.15 };
++  assert.equal(greenDominance(autumn), 0);
++  assert.deepEqual(applySixGreens(autumn, 1), autumn, 'autumn orange untouched');
++  const snow = { r: 0.9, g: 0.94, b: 0.98 };
++  assert.deepEqual(applySixGreens(snow, 0), snow, 'snow untouched');
++  assert.deepEqual(applySixGreens(leaf, 1, 0), leaf, 'no shift at night');
++});
++
++test('night compression brings colours together, warm light resists', () => {
++  assert.equal(computeNightCompression(1), 0);
++  assert.equal(computeNightCompression(0), 1);
++  assert.ok(computeNightCompression(0.2) > 0.3 && computeNightCompression(0.2) < 0.9);
++  const green = compressNightColour({ r: 0.2, g: 0.6, b: 0.15 }, 1);
++  const red = compressNightColour({ r: 0.7, g: 0.15, b: 0.12 }, 1);
++  const dist = Math.hypot(green.r - red.r, green.g - red.g, green.b - red.b);
++  const rawDist = Math.hypot(0.2 - 0.7, 0.6 - 0.15, 0.15 - 0.12);
++  assert.ok(dist < rawDist * 0.75, 'different colours move closer together');
++  assert.ok(green.b > 0.15, 'compressed towards blue');
++  const lamp = compressNightColour({ r: 1.0, g: 0.75, b: 0.4 }, 1);
++  assert.ok(lamp.r > 0.85, 'warm bright headlight/lamp pool resists compression');
++  assert.deepEqual(
++    compressNightColour({ r: 0.2, g: 0.6, b: 0.15 }, 0),
++    { r: 0.2, g: 0.6, b: 0.15 },
++    'daytime colours unchanged'
++  );
++});
++
++test('water reflects the bank near shore, sky in open water', () => {
++  const shore = computeBankReflectionMix(1, 0.8, 0.8);
++  const open = computeBankReflectionMix(0, 0.8, 0.8);
++  assert.ok(shore > 0.4, 'bank reflection strong at the shore');
++  assert.equal(open, 0, 'open water reflects sky only');
++  assert.ok(
++    computeBankReflectionMix(1, 1, 0.5) > computeBankReflectionMix(1, 0, 0.5),
++    'grazing angles strengthen the reflection'
++  );
++  assert.ok(computeBankReflectionMix(5, 5, 5) <= 1, 'clamped');
++});
+diff --git a/src/game/storybookStyle.ts b/src/game/storybookStyle.ts
+index 83bbd66..0ddd3db 100644
+--- a/src/game/storybookStyle.ts
++++ b/src/game/storybookStyle.ts
+@@ -29,7 +29,9 @@ export interface StorybookGrade {
+ export function computeStorybookGrade(daylightFactor: number): StorybookGrade {
+   const day = Math.max(0, Math.min(1, Number.isFinite(daylightFactor) ? daylightFactor : 1));
+   return {
+-    saturation: 1.04 + day * 0.16, // 1.04 night -> 1.20 day
++    // Night technique: colours come closer together after dark, so the
++    // grade desaturates at night instead of merely easing off.
++    saturation: 0.88 + day * 0.32, // 0.88 night -> 1.20 day
+     contrast: 1.01 + day * 0.03, // 1.01 -> 1.04
+     brightness: 1.0 + day * 0.02,
+     warmth: day * 0.06, // warm key light feel in daylight only
+@@ -136,8 +138,10 @@ export const FELL_TUNING = {
+   rockSlopeFull: 0.32,
+   /** Maximum rock blend; even crags keep a hint of fell colour. */
+   rockMax: 0.85,
++  /** Mid ridge height relative to the near ring (overlap silhouettes). */
++  midRidgeHeightScale: 1.14,
+   /** Far ridge height relative to the near ring. */
+-  farRidgeHeightScale: 1.28,
++  farRidgeHeightScale: 1.4,
+   /** Angular phase shift so far peaks sit in near saddles. */
+   farRidgePhase: 0.42,
+ } as const;
+@@ -192,3 +196,110 @@ export function fellRidgeFactor(ang: number): number {
+     0.18 * Math.pow(ridged, 1.5);
+   return Math.max(0, Math.min(1, f));
+ }
++
++/**
++ * Painterly art techniques (Mike's reference cards, Dec 2026), mapped
++ * one-to-one onto shader/grade strengths. Each knob names the technique
++ * it implements so the look can be tuned against the cards directly.
++ */
++export const ART_TECHNIQUES = {
++  /** "Sunlight: shift lit greens towards yellow" (six greens: sunlit). */
++  sunlitYellowShift: 0.55,
++  /** "Open shade: let blue sky colour the shadows" (six greens: open shade). */
++  shadeBlueShift: 0.5,
++  /** Six greens: deep shade is darker and a little greyer (desaturated). */
++  deepShadeGrey: 0.45,
++  /** Six greens: backlit leaves are yellower and more vivid. */
++  backlitGlow: 0.6,
++  /** "Distance: mix far hills towards the sky colour" (aerial perspective). */
++  distanceSkyMix: 0.38,
++  /** "Night: bring different colours closer together" (palette compression). */
++  nightCompression: 0.55,
++  /** "Water: reflect the bank as well as the sky" (green shore reflection). */
++  bankReflection: 0.7,
++} as const;
++
++export interface ArtRgb {
++  r: number;
++  g: number;
++  b: number;
++}
++
++function clamp01(v: number): number {
++  return Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
++}
++
++/** How green-dominant a colour is (0 for orange/snow/rock, 1 for pure green). */
++export function greenDominance(c: ArtRgb): number {
++  return clamp01((c.g - Math.max(c.r, c.b)) * 3.2);
++}
++
++/**
++ * Six-greens lighting for one colour: `lit` is 1 on the sun side, 0 in
++ * shade. Sunlit greens move towards yellow and lighten; open shade moves
++ * towards blue; deep shade greys off. Non-greens (autumn orange, snow,
++ * rock) pass through almost untouched via greenDominance.
++ */
++export function applySixGreens(c: ArtRgb, lit: number, daylight = 1): ArtRgb {
++  const w = greenDominance(c) * clamp01(daylight);
++  if (w <= 0.001) return { ...c };
++  const l = clamp01(lit);
++  const sun = l * ART_TECHNIQUES.sunlitYellowShift * w;
++  const shade = (1 - l) * ART_TECHNIQUES.shadeBlueShift * w;
++  const deep = (1 - l) * (1 - l) * ART_TECHNIQUES.deepShadeGrey * w;
++  let r = c.r * (1 + sun * 0.55) * (1 - shade * 0.28);
++  let g = c.g * (1 + sun * 0.16) * (1 - shade * 0.06);
++  let b = c.b * (1 - sun * 0.6) * (1 + shade * 0.55);
++  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
++  r += (lum - r) * deep * 0.6;
++  g += (lum - g) * deep * 0.6;
++  b += (lum - b) * deep * 0.6;
++  return { r, g, b };
++}
++
++/** Night palette-compression amount from daylight (0 day, 1 deep night). */
++export function computeNightCompression(daylightFactor: number): number {
++  const day = clamp01(Number.isFinite(daylightFactor) ? daylightFactor : 1);
++  const t = clamp01((0.42 - day) / 0.42);
++  return t * t * (3 - 2 * t);
++}
++
++/**
++ * Night technique: pull a colour towards a common deep blue, keeping its
++ * luminance so shapes stay readable. Warm bright colours (headlight pool,
++ * lamps, lit windows) resist compression so they keep their contrast.
++ */
++export function compressNightColour(c: ArtRgb, amount: number): ArtRgb {
++  const a = clamp01(amount) * ART_TECHNIQUES.nightCompression;
++  if (a <= 0.001) return { ...c };
++  const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
++  const warmMask = clamp01((c.r - c.b) * 2.4) * clamp01(lum * 2.2);
++  const k = a * (1 - warmMask * 0.8);
++  const night: ArtRgb = {
++    r: 0.05 + lum * 0.35,
++    g: 0.09 + lum * 0.5,
++    b: 0.2 + lum * 0.85,
++  };
++  return {
++    r: c.r + (night.r - c.r) * k,
++    g: c.g + (night.g - c.g) * k,
++    b: c.b + (night.b - c.b) * k,
++  };
++}
++
++/**
++ * Water technique: fraction of the reflection that should be green bank
++ * rather than sky. Strong near shore/tree lines and in ripple streaks,
++ * weak in open water where the sky reflection takes over; grazing view
++ * angles (fresnel) strengthen whichever reflection is present.
++ */
++export function computeBankReflectionMix(
++  shoreProximity: number,
++  fresnel: number,
++  streak: number
++): number {
++  const shore = clamp01(shoreProximity);
++  const s = clamp01(streak);
++  const base = shore * (0.55 + 0.45 * s);
++  return clamp01(base * ART_TECHNIQUES.bankReflection * (0.45 + 0.55 * clamp01(fresnel)));
++}
+-- 
+2.43.0
+

@@ -232,14 +232,14 @@ function attachGrassFieldShading(
          float rockStrata = sin(vGrassWorldPos.y * 1.45 + rockNoiseCoarse * 5.2) * 0.5 + 0.5;
          float rockCracks = smoothstep(0.18, 0.84, rockNoiseFine * 0.62 + rockStrata * 0.38);
 
-         float slopeRockThreshold = ${isCoastal ? '0.055' : isHighland ? '0.095' : isWinter ? '0.165' : '0.135'};
+         float slopeRockThreshold = ${isCoastal ? '0.085' : isHighland ? '0.17' : isWinter ? '0.19' : '0.18'};
          float slopeRockMask = smoothstep(slopeRockThreshold, slopeRockThreshold + 0.14, hillSlope + (rockNoiseCoarse - 0.5) * 0.035);
          float summitRockMask = ${
            isHighland
-             ? 'smoothstep(38.0, 68.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 10.0) * 0.85'
+             ? 'smoothstep(58.0, 88.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 10.0) * 0.32'
              : isCoastal || isWinter
                ? '0.0'
-               : 'smoothstep(48.0, 78.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 8.0) * 0.52'
+               : 'smoothstep(62.0, 92.0, vGrassWorldPos.y + (rockNoiseCoarse - 0.5) * 8.0) * 0.25'
          };
          float rockBlend = clamp(max(slopeRockMask, summitRockMask), 0.0, 1.0);
 
@@ -306,27 +306,27 @@ function attachGrassFieldShading(
 
          // Blend stratified coastal chalk or weathered dark mountain granite onto steep faces & high rocky summits (linear RGB)
          if (rockBlend > 0.01) {
-           float microGrit = grassNoise2D(vGrassWorldPos.xz * 1.15 + vec2(vGrassWorldPos.y * 1.8, 0.0));
+           float microGrit = grassNoise2D(vGrassWorldPos.xz * 0.22 + vec2(vGrassWorldPos.y * 0.3, 0.0));
            vec3 rockDark = ${
              isCoastal
                ? 'vec3(0.14, 0.145, 0.125)'
                : isHighland || isWinter
-                 ? 'vec3(0.042, 0.047, 0.054)'
-                 : 'vec3(0.062, 0.066, 0.060)'
+                 ? 'vec3(0.11, 0.09, 0.07)'
+                 : 'vec3(0.12, 0.10, 0.078)'
            };
            vec3 rockLight = ${
              isCoastal
                ? 'vec3(0.36, 0.345, 0.295)'
                : isHighland || isWinter
-                 ? 'vec3(0.175, 0.185, 0.19)'
-                 : 'vec3(0.185, 0.19, 0.172)'
+                 ? 'vec3(0.30, 0.26, 0.20)'
+                 : 'vec3(0.32, 0.28, 0.22)'
            };
            vec3 rockCol = mix(rockDark, rockLight, rockCracks);
-           rockCol *= mix(0.82, 1.14, microGrit);
+           rockCol *= mix(0.92, 1.07, microGrit);
            // Sedimentary chalk/slate fracture seams
            float seamDark = 1.0 - smoothstep(0.84, 0.96, abs(sin(vGrassWorldPos.y * 2.1 + rockNoiseCoarse * 3.8))) * 0.28;
            rockCol *= seamDark;
-           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.88' : isWinter ? '0.78' : '0.86'});
+           diffuseColor.rgb = mix(diffuseColor.rgb, rockCol, rockBlend * ${isCoastal ? '0.82' : isWinter ? '0.72' : '0.78'});
          }`
       )
       .replace(
@@ -975,7 +975,7 @@ function buildTerrainMesh(
   const normAttr = geo.attributes.normal as THREE.BufferAttribute;
 
   const colChalk = new THREE.Color('#9c9888');
-  const colGranite = new THREE.Color('#4f555b');
+  const colGranite = new THREE.Color('#7d6e5a');
 
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
@@ -1008,28 +1008,28 @@ function buildTerrainMesh(
           : colRock;
     const summitStart =
       isHighlandRoute(track.routeId)
-        ? 40
+        ? 58
         : track.routeId === 'procedural'
-          ? 75
+          ? 85
           : track.routeId === 'coastal'
             ? 999
-            : 52;
+            : 62;
     if (y > summitStart) {
       const tSummit = Math.min(1, (y - summitStart) / 28);
       temp.lerp(
         rockTarget,
-        tSummit * (isHighlandRoute(track.routeId) || track.routeId === 'procedural' ? 0.82 : 0.5)
+        tSummit * (isHighlandRoute(track.routeId) || track.routeId === 'procedural' ? 0.28 : 0.22)
       );
     }
     const steepStart =
       track.routeId === 'coastal'
-        ? 0.06
+        ? 0.08
         : isHighlandRoute(track.routeId) || track.routeId === 'procedural'
-          ? 0.1
-          : 0.14;
+          ? 0.17
+          : 0.18;
     if (steep > steepStart) {
       const tSteep = Math.min(1, (steep - steepStart) / 0.14);
-      temp.lerp(rockTarget, tSteep * (track.routeId === 'coastal' ? 0.82 : 0.68));
+      temp.lerp(rockTarget, tSteep * (track.routeId === 'coastal' ? 0.75 : 0.6));
     }
 
     colors[i * 3] = temp.r;
@@ -3024,6 +3024,7 @@ export function createWorldFloraSystem(
   for (let k = 0; k < 280; k++) {
     const rx = -170 + hash2D(k, 211) * 580;
     const rz = -350 + hash2D(k, 223) * 620;
+    if (isCoastalRoute && rx > -84 && rx < -4 && rz > 74 && rz < 142) continue;
     const roadCheck = track.queryRoad(rx, rz);
     if (roadCheck.distance < WALL_OFFSET + 4.5) continue;
 

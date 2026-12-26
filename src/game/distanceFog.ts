@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { AtmosphereState, RgbColor, WeatherMode } from './types';
+import { ART_TECHNIQUES } from './storybookStyle';
 
 export interface DistanceFogParams {
   /** Mid-to-far aerial perspective haze color separating layered hills */
@@ -88,7 +89,7 @@ export function computeDistanceFogParams(
   let edgeEnd = 1140;
   let heightFalloff = 0.015;
   let scatterStrength = 0.14;
-  let maxFogOpacity = 0.40;
+  let maxFogOpacity = 0.48;
 
   if (weather === 'sunny') {
     density = 0.00042;
@@ -96,7 +97,7 @@ export function computeDistanceFogParams(
     edgeEnd = 1180;
     heightFalloff = 0.016;
     scatterStrength = 0.15;
-    maxFogOpacity = 0.32;
+    maxFogOpacity = 0.38;
   } else if (weather === 'cloudy') {
     density = 0.00205;
     edgeStart = 275;
@@ -145,9 +146,18 @@ export function computeDistanceFogParams(
     b: lerp(0.24, weather === 'sunny' ? 0.72 : 0.75, daylight),
   };
 
+  // Distance technique: mix far hills towards the sky colour — lighter,
+  // greyer and bluer with distance (six greens: distant hills). The mix
+  // target is the sky itself (mid/horizon blend), not just fog colour,
+  // capped by ART_TECHNIQUES.distanceSkyMix so silhouettes stay readable.
+  const skyMixTarget = lerpColor(atmo.skyMid, atmo.skyHorizon, 0.45);
   let aerialColor = isFairWeather
-    ? lerpColor(crispMountainBlue, atmo.fogColor, 0.22 * daylight)
-    : { ...atmo.fogColor };
+    ? lerpColor(
+        crispMountainBlue,
+        lerpColor(atmo.fogColor, skyMixTarget, 0.65),
+        ART_TECHNIQUES.distanceSkyMix * daylight
+      )
+    : lerpColor(atmo.fogColor, skyMixTarget, ART_TECHNIQUES.distanceSkyMix * 0.5);
 
   const clearAirFactor = isFairWeather
     ? 0.42

@@ -124,7 +124,7 @@ test('sunny and clear weather preserve distant hill color without white fog wash
     const atmo = computeAtmosphere(13.5, weather, 0);
     const fog = computeDistanceFogParams(atmo, weather, 13.5);
     assert.ok(fog.edgeStart >= 780, `${weather} edgeStart (${fog.edgeStart}) should sit past the mountain ring`);
-    assert.ok(fog.maxFogOpacity <= 0.45, `${weather} maxFogOpacity (${fog.maxFogOpacity}) must not wash out hills to white`);
+    assert.ok(fog.maxFogOpacity <= 0.50, `${weather} maxFogOpacity (${fog.maxFogOpacity}) must not wash out hills to white`);
   }
 
   // Fog weather must still dissolve distant hills cleanly
